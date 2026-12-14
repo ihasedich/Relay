@@ -23,7 +23,7 @@
 - **Multi-account** — Multiple Mullvad (with device kick) and PIA accounts side by side
 - **Split tunneling & kill switch** — Per-app and IP/CIDR exclusions + IPv6 leak protection
 - **Zero-prompt daemon** — 1-click background service (`systemd` / `launchd` / Task Scheduler)
-- **Customizable UI** — Obsidian themes, 4 backgrounds, dot-masked IP privacy toggle
+- **Customizable UI** — 5 accent themes, 4 backgrounds, and IP masking
 
 ---
 
