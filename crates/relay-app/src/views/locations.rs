@@ -1,14 +1,14 @@
 use crate::app::{RelayApp, Screen};
 use crate::theme::{
-    self, add_centered_singleline, back_button, centered_column, lerp_color, paint_chevron,
-    paint_close_icon, paint_provider_badge_at, paint_refresh_icon, paint_search_icon,
-    paint_star_icon, primary_action_button, section_heading, truncate_with_ellipsis, BG_CARD,
-    BG_CARD_ALT, BG_HOVER, BG_INPUT, BORDER_STRONG, BORDER_SUBTLE, MULLVAD_FG, PIA_FG, TEXT_DIM,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    self, add_centered_singleline, centered_column, lerp_color, paint_chevron, paint_close_icon,
+    paint_provider_badge_at, paint_refresh_icon, paint_search_icon, paint_star_icon,
+    primary_action_button, section_heading, truncate_with_ellipsis, BG_CARD, BG_CARD_ALT,
+    BG_HOVER, BG_INPUT, BORDER_STRONG, BORDER_SUBTLE, MULLVAD_FG, PIA_FG, TEXT_DIM, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Sense, Stroke,
-    StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui,
+    Vec2,
 };
 use relay_core::{Provider, ProviderFilter, Relay, ServerCatalog};
 
@@ -25,85 +25,20 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
     let accent = app.accent();
 
     centered_column(ui, content_w, 10.0, 6.0, |ui| {
-        // Sub-header row: [ <- Back ]  Select location   [ Refresh ]
-        ui.horizontal(|ui| {
-            if back_button(ui).clicked() {
-                app.navigate(Screen::Dashboard);
-            }
-
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("Select location")
-                    .size(15.0)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let (r_rect, r_resp) =
-                    ui.allocate_exact_size(Vec2::new(28.0, 28.0), Sense::click());
-                if ui.is_rect_visible(r_rect) {
-                    let hover_t = ui.ctx().animate_bool_with_time(
-                        r_resp.id.with("h"),
-                        r_resp.hovered(),
-                        0.14,
-                    );
-                    let bg = lerp_color(BG_CARD_ALT, BG_HOVER, hover_t);
-                    let border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t);
-                    ui.painter().rect(
-                        r_rect,
-                        CornerRadius::same(7),
-                        bg,
-                        Stroke::new(1.0_f32, border),
-                        StrokeKind::Inside,
-                    );
-                    let angle = if app.relays_loading {
-                        (ui.input(|i| i.time) * 5.5) as f32
-                    } else {
-                        hover_t * 0.5
-                    };
-                    paint_refresh_icon(
-                        ui.painter(),
-                        r_rect.center(),
-                        6.2,
-                        angle,
-                        lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t),
-                    );
-                }
-                if r_resp
-                    .on_hover_text("Refresh server lists")
-                    .clicked()
-                    && !app.relays_loading
-                {
-                    app.refresh_relays();
-                }
-            });
-        });
-
-        ui.add_space(10.0);
-
         if !mv_logged_in && !pia_logged_in {
             ui.add_space(64.0);
             ui.vertical_centered(|ui| {
                 ui.label(
                     egui::RichText::new("No accounts signed in")
-                        .size(16.0)
+                        .size(15.0)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Sign in to Mullvad, PIA, or both to browse and connect to servers.",
-                    )
-                    .size(12.0)
-                    .color(TEXT_SECONDARY),
-                );
-                ui.add_space(18.0);
-                ui.allocate_ui(Vec2::new(200.0, 44.0), |ui| {
+                ui.add_space(16.0);
+                ui.allocate_ui(Vec2::new(180.0, 44.0), |ui| {
                     if primary_action_button(
                         ui,
-                        "Manage accounts",
+                        "Add account",
                         accent,
                         Color32::from_rgb(8, 14, 10),
                         true,
@@ -117,8 +52,47 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
             return;
         }
 
-        // Vertically centered Search Input
-        render_search_bar(ui, &mut app.search_query, content_w);
+        // Compact search bar + inline refresh button
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let refresh_w = 34.0;
+            let search_w = (content_w - refresh_w - 6.0).max(160.0);
+            render_search_bar(ui, &mut app.search_query, search_w);
+
+            let (r_rect, r_resp) =
+                ui.allocate_exact_size(Vec2::new(refresh_w, 34.0), Sense::click());
+            if ui.is_rect_visible(r_rect) {
+                let hover_t = ui.ctx().animate_bool_with_time(
+                    r_resp.id.with("h"),
+                    r_resp.hovered(),
+                    0.14,
+                );
+                let bg = lerp_color(BG_CARD_ALT, BG_HOVER, hover_t);
+                let border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t);
+                ui.painter().rect(
+                    r_rect,
+                    CornerRadius::same(9),
+                    bg,
+                    Stroke::new(1.0_f32, border),
+                    StrokeKind::Inside,
+                );
+                let angle = if app.relays_loading {
+                    (ui.input(|i| i.time) * 5.5) as f32
+                } else {
+                    hover_t * 0.5
+                };
+                paint_refresh_icon(
+                    ui.painter(),
+                    r_rect.center(),
+                    6.2,
+                    angle,
+                    lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t),
+                );
+            }
+            if r_resp.on_hover_text("Refresh servers").clicked() && !app.relays_loading {
+                app.refresh_relays();
+            }
+        });
 
         // Reset user's search-collapse overrides ONLY when the search query actually changes
         if app.search_query != app.last_search_query {
@@ -127,7 +101,7 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
             app.last_search_query = app.search_query.clone();
         }
 
-        ui.add_space(8.0);
+        ui.add_space(7.0);
 
         if mv_logged_in && pia_logged_in {
             render_animated_provider_tabs(
@@ -138,7 +112,6 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                 app.catalog.pia_count,
                 content_w,
             );
-            ui.add_space(8.0);
         } else {
             let (prov, count) = if mv_logged_in {
                 (Provider::Mullvad, app.catalog.mullvad_count)
@@ -169,7 +142,6 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                     TEXT_SECONDARY,
                 );
             }
-            ui.add_space(8.0);
         }
     });
 
@@ -193,6 +165,7 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                 let list_w = content_w;
                 ui.spacing_mut().item_spacing.y = 5.0;
 
+                let mut shown_fav_ids: Vec<String> = Vec::new();
                 if !searching && !app.persisted.favorites.is_empty() {
                     let fav_relays: Vec<Relay> = app
                         .persisted
@@ -207,17 +180,54 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
 
                     if !fav_relays.is_empty() {
                         section_heading(ui, "Favorites");
-                        for relay in &fav_relays {
-                            let is_sel = active_id.as_deref() == Some(relay.id.as_str());
-                            let (clicked, fav_clicked) =
-                                relay_row(ui, relay, list_w, 0.0, true, is_sel, true, accent);
-                            if clicked {
-                                clicked_relay = Some(relay.clone());
+                        ui.push_id("favorites_section", |ui| {
+                            for relay in &fav_relays {
+                                shown_fav_ids.push(relay.id.clone());
+                                let is_sel = active_id.as_deref() == Some(relay.id.as_str());
+                                let (clicked, fav_clicked) =
+                                    relay_row(ui, relay, list_w, 0.0, true, is_sel, true, accent);
+                                if clicked {
+                                    clicked_relay = Some(relay.clone());
+                                }
+                                if fav_clicked {
+                                    toggle_fav_id = Some(relay.id.clone());
+                                }
                             }
-                            if fav_clicked {
-                                toggle_fav_id = Some(relay.id.clone());
+                        });
+                        ui.add_space(6.0);
+                    }
+                }
+
+                if !searching && !app.persisted.recent_relays.is_empty() {
+                    let recent_relays: Vec<Relay> = app
+                        .persisted
+                        .recent_relays
+                        .iter()
+                        .filter(|id| !shown_fav_ids.iter().any(|f| f == *id))
+                        .filter_map(|id| app.catalog.find_by_id(id).cloned())
+                        .filter(|r| {
+                            app.persisted.is_logged_in(r.provider)
+                                && effective_filter.matches(r.provider)
+                        })
+                        .take(3)
+                        .collect();
+
+                    if !recent_relays.is_empty() {
+                        section_heading(ui, "Recent");
+                        ui.push_id("recents_section", |ui| {
+                            for relay in &recent_relays {
+                                let is_sel = active_id.as_deref() == Some(relay.id.as_str());
+                                let is_fav = app.persisted.is_favorite(&relay.id);
+                                let (clicked, fav_clicked) =
+                                    relay_row(ui, relay, list_w, 0.0, is_fav, is_sel, true, accent);
+                                if clicked {
+                                    clicked_relay = Some(relay.clone());
+                                }
+                                if fav_clicked {
+                                    toggle_fav_id = Some(relay.id.clone());
+                                }
                             }
-                        }
+                        });
                         ui.add_space(6.0);
                     }
                 }
@@ -240,127 +250,130 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
 
                 section_heading(ui, "All locations");
 
-                for country in &groups {
-                    let c_expanded = if searching {
-                        !app.search_collapsed_countries.contains(&country.country_code)
-                    } else {
-                        app.expanded_countries.contains(&country.country_code)
-                    };
-
-                    let (row_clicked, expand_clicked) = country_row(
-                        ui,
-                        list_w,
-                        &country.country_code,
-                        &country.country_name,
-                        country.has_mullvad,
-                        country.has_pia,
-                        country.total_relays,
-                        c_expanded,
-                    );
-
-                    if expand_clicked {
-                        if searching {
-                            if app.search_collapsed_countries.contains(&country.country_code) {
-                                app.search_collapsed_countries.remove(&country.country_code);
-                            } else {
-                                app.search_collapsed_countries
-                                    .insert(country.country_code.clone());
-                            }
-                        } else if app.expanded_countries.contains(&country.country_code) {
-                            app.expanded_countries.remove(&country.country_code);
+                ui.push_id("all_locations_section", |ui| {
+                    for country in &groups {
+                        let c_expanded = if searching {
+                            !app.search_collapsed_countries.contains(&country.country_code)
                         } else {
-                            app.expanded_countries.insert(country.country_code.clone());
-                        }
-                    } else if row_clicked {
-                        let all_in_country: Vec<Relay> = country
-                            .cities
-                            .iter()
-                            .flat_map(|c| c.relays.iter().cloned())
-                            .collect();
-                        if let Some(pick) = ServerCatalog::pick_relay(
-                            &all_in_country,
-                            mv_logged_in,
-                            pia_logged_in,
-                        ) {
-                            clicked_relay = Some(pick);
-                        }
-                    }
+                            app.expanded_countries.contains(&country.country_code)
+                        };
 
-                    if c_expanded {
-                        for city in &country.cities {
-                            let city_key = format!("{}:{}", country.country_code, city.city);
-                            let city_expanded = if searching {
-                                !app.search_collapsed_cities.contains(&city_key)
-                            } else {
-                                app.expanded_cities.contains(&city_key)
-                            };
+                        let (row_clicked, expand_clicked) = country_row(
+                            ui,
+                            list_w,
+                            &country.country_code,
+                            &country.country_name,
+                            country.has_mullvad,
+                            country.has_pia,
+                            country.total_relays,
+                            c_expanded,
+                        );
 
-                            if city.relays.len() == 1 {
-                                let relay = &city.relays[0];
-                                let is_sel = active_id.as_deref() == Some(relay.id.as_str());
-                                let is_fav = app.persisted.is_favorite(&relay.id);
-                                let (clicked, fav_clicked) = relay_row(
-                                    ui, relay, list_w, 12.0, is_fav, is_sel, false, accent,
-                                );
-                                if clicked {
-                                    clicked_relay = Some(relay.clone());
+                        if expand_clicked {
+                            if searching {
+                                if app.search_collapsed_countries.contains(&country.country_code) {
+                                    app.search_collapsed_countries.remove(&country.country_code);
+                                } else {
+                                    app.search_collapsed_countries
+                                        .insert(country.country_code.clone());
                                 }
-                                if fav_clicked {
-                                    toggle_fav_id = Some(relay.id.clone());
-                                }
+                            } else if app.expanded_countries.contains(&country.country_code) {
+                                app.expanded_countries.remove(&country.country_code);
                             } else {
-                                let (city_clicked, city_exp_clicked) = city_row(
-                                    ui,
-                                    list_w,
-                                    &city_key,
-                                    &city.city,
-                                    city.has_mullvad,
-                                    city.has_pia,
-                                    city.relays.len(),
-                                    city_expanded,
-                                );
-                                if city_exp_clicked {
-                                    if searching {
-                                        if app.search_collapsed_cities.contains(&city_key) {
-                                            app.search_collapsed_cities.remove(&city_key);
+                                app.expanded_countries.insert(country.country_code.clone());
+                            }
+                        } else if row_clicked {
+                            let all_in_country: Vec<Relay> = country
+                                .cities
+                                .iter()
+                                .flat_map(|c| c.relays.iter().cloned())
+                                .collect();
+                            if let Some(pick) = ServerCatalog::pick_relay(
+                                &all_in_country,
+                                mv_logged_in,
+                                pia_logged_in,
+                            ) {
+                                clicked_relay = Some(pick);
+                            }
+                        }
+
+                        if c_expanded {
+                            for city in &country.cities {
+                                let city_key = format!("{}:{}", country.country_code, city.city);
+                                let city_expanded = if searching {
+                                    !app.search_collapsed_cities.contains(&city_key)
+                                } else {
+                                    app.expanded_cities.contains(&city_key)
+                                };
+
+                                if city.relays.len() == 1 {
+                                    let relay = &city.relays[0];
+                                    let is_sel = active_id.as_deref() == Some(relay.id.as_str());
+                                    let is_fav = app.persisted.is_favorite(&relay.id);
+                                    let (clicked, fav_clicked) = relay_row(
+                                        ui, relay, list_w, 12.0, is_fav, is_sel, false, accent,
+                                    );
+                                    if clicked {
+                                        clicked_relay = Some(relay.clone());
+                                    }
+                                    if fav_clicked {
+                                        toggle_fav_id = Some(relay.id.clone());
+                                    }
+                                } else {
+                                    let (city_clicked, city_exp_clicked) = city_row(
+                                        ui,
+                                        list_w,
+                                        &city_key,
+                                        &city.city,
+                                        city.has_mullvad,
+                                        city.has_pia,
+                                        city.relays.len(),
+                                        city_expanded,
+                                    );
+                                    if city_exp_clicked {
+                                        if searching {
+                                            if app.search_collapsed_cities.contains(&city_key) {
+                                                app.search_collapsed_cities.remove(&city_key);
+                                            } else {
+                                                app.search_collapsed_cities.insert(city_key);
+                                            }
+                                        } else if app.expanded_cities.contains(&city_key) {
+                                            app.expanded_cities.remove(&city_key);
                                         } else {
-                                            app.search_collapsed_cities.insert(city_key);
+                                            app.expanded_cities.insert(city_key);
                                         }
-                                    } else if app.expanded_cities.contains(&city_key) {
-                                        app.expanded_cities.remove(&city_key);
-                                    } else {
-                                        app.expanded_cities.insert(city_key);
+                                    } else if city_clicked {
+                                        if let Some(pick) = ServerCatalog::pick_relay(
+                                            &city.relays,
+                                            mv_logged_in,
+                                            pia_logged_in,
+                                        ) {
+                                            clicked_relay = Some(pick);
+                                        }
                                     }
-                                } else if city_clicked {
-                                    if let Some(pick) = ServerCatalog::pick_relay(
-                                        &city.relays,
-                                        mv_logged_in,
-                                        pia_logged_in,
-                                    ) {
-                                        clicked_relay = Some(pick);
-                                    }
-                                }
 
-                                if city_expanded {
-                                    for relay in &city.relays {
-                                        let is_sel =
-                                            active_id.as_deref() == Some(relay.id.as_str());
-                                        let is_fav = app.persisted.is_favorite(&relay.id);
-                                        let (clicked, fav_clicked) = relay_row(
-                                            ui, relay, list_w, 22.0, is_fav, is_sel, false, accent,
-                                        );
-                                        if clicked {
-                                            clicked_relay = Some(relay.clone());
-                                        }
-                                        if fav_clicked {
-                                            toggle_fav_id = Some(relay.id.clone());
+                                    if city_expanded {
+                                        for relay in &city.relays {
+                                            let is_sel =
+                                                active_id.as_deref() == Some(relay.id.as_str());
+                                            let is_fav = app.persisted.is_favorite(&relay.id);
+                                            let (clicked, fav_clicked) = relay_row(
+                                                ui, relay, list_w, 22.0, is_fav, is_sel, false,
+                                                accent,
+                                            );
+                                            if clicked {
+                                                clicked_relay = Some(relay.clone());
+                                            }
+                                            if fav_clicked {
+                                                toggle_fav_id = Some(relay.id.clone());
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
-                }
+                });
 
                 ui.add_space(12.0);
             });
@@ -378,11 +391,11 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
 
 /// Strictly width-constrained, EXACT vertically centered search bar with vector icons.
 fn render_search_bar(ui: &mut Ui, query: &mut String, width: f32) {
-    let height = 36.0;
+    let height = 34.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
 
     let has_text = !query.is_empty();
-    let icon_center = Pos2::new(rect.left() + 17.0, rect.center().y);
+    let icon_center = Pos2::new(rect.left() + 16.0, rect.center().y);
     let clear_rect = Rect::from_center_size(
         Pos2::new(rect.right() - 16.0, rect.center().y),
         Vec2::new(22.0, 22.0),
@@ -412,11 +425,11 @@ fn render_search_bar(ui: &mut Ui, query: &mut String, width: f32) {
     let _ = add_centered_singleline(
         ui,
         rect,
-        31.0,
+        30.0,
         right_pad,
         focus_id,
         query,
-        "Search country, city, server, or 'pf'...",
+        "Search servers...",
         FontId::new(12.5, FontFamily::Proportional),
         false,
     );
@@ -454,7 +467,7 @@ fn render_animated_provider_tabs(
     pia_count: usize,
     width: f32,
 ) {
-    let height = 32.0;
+    let height = 30.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
 
     ui.painter().rect(

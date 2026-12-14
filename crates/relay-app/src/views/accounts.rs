@@ -1,9 +1,9 @@
-use crate::app::{RelayApp, Screen};
+use crate::app::RelayApp;
 use crate::theme::{
-    add_centered_singleline, back_button, card_frame, centered_column, ip_or_dots, lerp_color,
-    paint_plus_icon, primary_action_button, provider_badge, subtle_button, with_alpha,
-    ACCENT_SECURED, ACCENT_UNSECURED, ACCENT_UNSECURED_BG, BG_CARD_ALT, BG_HOVER, BG_INPUT,
-    BORDER_STRONG, BORDER_SUBTLE, MULLVAD_FG, PIA_FG, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY,
+    add_centered_singleline, card_frame, centered_column, ip_or_dots, lerp_color, paint_plus_icon,
+    primary_action_button, provider_badge, subtle_button, with_alpha, ACCENT_SECURED,
+    ACCENT_UNSECURED, ACCENT_UNSECURED_BG, BG_CARD_ALT, BG_HOVER, BG_INPUT, BORDER_STRONG,
+    BORDER_SUBTLE, MULLVAD_FG, PIA_FG, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use chrono::Utc;
 use egui::{
@@ -15,44 +15,22 @@ use relay_core::{MullvadAccountState, Provider};
 
 pub fn render_accounts(app: &mut RelayApp, ui: &mut Ui) {
     let avail_w = ui.available_width();
-    let content_w = (avail_w - 28.0).clamp(260.0, 520.0);
-
-    centered_column(ui, content_w, 10.0, 8.0, |ui| {
-        // Sub-header
-        ui.horizontal(|ui| {
-            if back_button(ui).clicked() {
-                app.navigate(Screen::Dashboard);
-            }
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new("Accounts")
-                    .size(15.0)
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-        });
-
-        ui.add_space(4.0);
-        ui.label(
-            egui::RichText::new(
-                "Sign into multiple Mullvad and PIA accounts and switch seamlessly.",
-            )
-            .size(11.5)
-            .color(TEXT_SECONDARY),
-        );
-    });
+    let content_w = (avail_w - 28.0).clamp(280.0, 520.0);
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            centered_column(ui, content_w, 2.0, 14.0, |ui| {
-                let list_w = content_w;
-                render_mullvad_section(app, ui, list_w);
-                ui.add_space(12.0);
-                render_pia_section(app, ui, list_w);
-                ui.add_space(8.0);
+            centered_column(ui, content_w, 12.0, 14.0, |ui| {
+                render_accounts_content(app, ui, content_w);
             });
         });
+}
+
+pub fn render_accounts_content(app: &mut RelayApp, ui: &mut Ui, content_w: f32) {
+    render_mullvad_section(app, ui, content_w);
+    ui.add_space(10.0);
+    render_pia_section(app, ui, content_w);
+    ui.add_space(6.0);
 }
 
 fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
@@ -74,8 +52,8 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
         ui.horizontal(|ui| {
             provider_badge(ui, Provider::Mullvad);
             ui.label(
-                egui::RichText::new("Mullvad VPN")
-                    .size(14.0)
+                egui::RichText::new("Mullvad")
+                    .size(13.5)
                     .strong()
                     .color(TEXT_PRIMARY),
             );
@@ -86,39 +64,41 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                         app.mv_add_open = !app.mv_add_open;
                     }
                     ui.add_space(6.0);
+                    let status = if count == 1 {
+                        "Active".to_string()
+                    } else {
+                        format!("{count} active")
+                    };
                     ui.label(
-                        egui::RichText::new(format!("{count} signed in"))
+                        egui::RichText::new(status)
                             .size(11.0)
                             .color(ACCENT_SECURED),
                     );
                 } else {
-                    ui.label(
-                        egui::RichText::new("Signed out")
-                            .size(11.0)
-                            .color(TEXT_DIM),
-                    );
+                    ui.label(egui::RichText::new("Signed out").size(11.0).color(TEXT_DIM));
                 }
             });
         });
 
-        // Inline MAX_DEVICES_REACHED kick panel
+        // Inline 5-device limit recovery panel
         if let Some(pending) = &app.mv_pending_limit {
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             egui::Frame::new()
                 .fill(ACCENT_UNSECURED_BG)
                 .stroke(Stroke::new(1.0_f32, ACCENT_UNSECURED.linear_multiply(0.5)))
                 .corner_radius(CornerRadius::same(9))
-                .inner_margin(egui::Margin::same(10))
+                .inner_margin(egui::Margin::same(9))
                 .show(ui, |ui| {
-                    let pw = (inner_w - 20.0).max(160.0);
+                    let pw = (inner_w - 18.0).max(160.0);
                     ui.set_width(pw);
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(format!(
-                                "Device limit reached ({}/5)",
-                                pending.devices.len()
+                                "Device limit ({}/5) · {}",
+                                pending.devices.len(),
+                                pending.masked_account_number()
                             ))
-                            .size(12.5)
+                            .size(11.5)
                             .strong()
                             .color(ACCENT_UNSECURED),
                         );
@@ -128,31 +108,22 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                             }
                         });
                     });
-                    ui.add_space(3.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Account {} is full. Kick a device below to sign in on this machine:",
-                            pending.masked_account_number()
-                        ))
-                        .size(11.0)
-                        .color(TEXT_SECONDARY),
-                    );
-                    ui.add_space(8.0);
+                    ui.add_space(6.0);
 
                     for dev in &pending.devices {
                         egui::Frame::new()
                             .fill(Color32::from_rgb(16, 17, 23))
                             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                             .corner_radius(CornerRadius::same(7))
-                            .inner_margin(egui::Margin::symmetric(9, 7))
+                            .inner_margin(egui::Margin::symmetric(8, 6))
                             .show(ui, |ui| {
-                                ui.set_width((pw - 18.0).max(140.0));
+                                ui.set_width((pw - 16.0).max(140.0));
                                 ui.horizontal(|ui| {
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 1.0;
                                         ui.label(
                                             egui::RichText::new(&dev.name)
-                                                .size(12.0)
+                                                .size(11.5)
                                                 .strong()
                                                 .color(TEXT_PRIMARY),
                                         );
@@ -171,9 +142,7 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                                         );
                                     });
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if kick_pill_button(ui, "Kick & sign in", !app.mv_busy)
-                                            .clicked()
-                                        {
+                                        if kick_pill_button(ui, "Kick", !app.mv_busy).clicked() {
                                             action_kick_pending = Some(dev.id.clone());
                                         }
                                     });
@@ -184,9 +153,9 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                 });
         }
 
-        // Existing logged-in Mullvad accounts list
+        // Logged-in Mullvad accounts
         if !app.persisted.mullvad_accounts.is_empty() {
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             let active_idx = app.persisted.active_mullvad_idx;
             for (idx, acc) in app.persisted.mullvad_accounts.iter().enumerate() {
                 let is_active = idx == active_idx;
@@ -199,9 +168,9 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                     .fill(Color32::from_rgb(13, 15, 20))
                     .stroke(Stroke::new(1.0_f32, border_col))
                     .corner_radius(CornerRadius::same(9))
-                    .inner_margin(egui::Margin::same(10))
+                    .inner_margin(egui::Margin::same(9))
                     .show(ui, |ui| {
-                        let sub_w = (inner_w - 20.0).max(160.0);
+                        let sub_w = (inner_w - 18.0).max(160.0);
                         ui.set_width(sub_w);
 
                         ui.horizontal(|ui| {
@@ -218,7 +187,7 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                                     .color(TEXT_PRIMARY),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if small_text_button(ui, "Log out", ACCENT_UNSECURED).clicked()
+                                if small_text_button(ui, "Sign out", ACCENT_UNSECURED).clicked()
                                     && !app.mv_busy
                                 {
                                     action_logout = Some(acc.clone());
@@ -226,47 +195,42 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                             });
                         });
 
-                        ui.add_space(6.0);
+                        ui.add_space(5.0);
+                        ui.spacing_mut().item_spacing.y = 3.0;
                         info_row(ui, "Device", &acc.device_name);
                         ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Tunnel IP").size(11.5).color(TEXT_DIM));
+                            ui.label(egui::RichText::new("IP").size(11.0).color(TEXT_DIM));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let ip = acc
                                     .ipv4_address
                                     .split('/')
                                     .next()
                                     .unwrap_or(&acc.ipv4_address);
-                                ip_or_dots(ui, ip, hide_ips, 11.5, TEXT_PRIMARY);
+                                ip_or_dots(ui, ip, hide_ips, 11.0, TEXT_PRIMARY);
                             });
                         });
-                        info_row(ui, "WG key", &short_key_fingerprint(&acc.wg_public_key));
+                        info_row(ui, "Key", &short_key_fingerprint(&acc.wg_public_key));
                         if let Some(exp) = acc.account_expiry {
                             let days = exp.signed_duration_since(Utc::now()).num_days();
                             let exp_label = if days >= 0 {
-                                format!("{} ({days}d left)", exp.format("%Y-%m-%d"))
+                                format!("{} ({days}d)", exp.format("%Y-%m-%d"))
                             } else {
                                 format!("Expired ({})", exp.format("%Y-%m-%d"))
                             };
                             info_row(ui, "Expires", &exp_label);
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(6.0);
                         let devs_open =
                             app.mv_open_devices_for.as_deref() == Some(acc.device_id.as_str());
                         ui.horizontal(|ui| {
                             let half = (sub_w - 8.0) * 0.5;
-                            if subtle_button(ui, "Rotate key", Some(half)).clicked()
-                                && !app.mv_busy
-                            {
+                            if subtle_button(ui, "Rotate", Some(half)).clicked() && !app.mv_busy {
                                 action_rotate = Some(acc.clone());
                             }
                             if subtle_button(
                                 ui,
-                                if devs_open {
-                                    "Hide devices"
-                                } else {
-                                    "Kick / devices"
-                                },
+                                if devs_open { "Hide" } else { "Devices" },
                                 Some(half),
                             )
                             .clicked()
@@ -276,7 +240,7 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                         });
 
                         if devs_open {
-                            ui.add_space(8.0);
+                            ui.add_space(6.0);
                             egui::Frame::new()
                                 .fill(BG_INPUT)
                                 .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
@@ -287,7 +251,7 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                                     if let Some(devs) = app.mv_devices_map.get(&acc.device_id) {
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "Registered devices ({}/5)",
+                                                "Devices ({}/5)",
                                                 devs.len()
                                             ))
                                             .size(10.5)
@@ -304,7 +268,7 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                                                     } else {
                                                         dev.name.clone()
                                                     })
-                                                    .size(11.5)
+                                                    .size(11.0)
                                                     .color(if is_this {
                                                         MULLVAD_FG
                                                     } else {
@@ -330,7 +294,7 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                                         ui.horizontal(|ui| {
                                             ui.spinner();
                                             ui.label(
-                                                egui::RichText::new("Loading devices...")
+                                                egui::RichText::new("Loading...")
                                                     .size(11.0)
                                                     .color(TEXT_SECONDARY),
                                             );
@@ -345,22 +309,11 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
 
         if app.mv_add_open || app.persisted.mullvad_accounts.is_empty() {
             ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(if app.persisted.mullvad_accounts.is_empty() {
-                    "16-digit account number"
-                } else {
-                    "Add another Mullvad account (16 digits)"
-                })
-                .size(11.5)
-                .color(TEXT_SECONDARY),
-            );
-            ui.add_space(4.0);
-
             let enter = styled_text_input(
                 ui,
                 "mv_account_input",
                 &mut app.mv_account_input,
-                "1234 5678 9012 3456",
+                "16-digit account number",
                 inner_w,
                 true,
             );
@@ -368,13 +321,13 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                 action_login = Some(app.mv_account_input.clone());
             }
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             let btn_label = if app.mv_busy {
-                "Signing in & registering device..."
+                "Signing in..."
             } else if app.persisted.mullvad_accounts.is_empty() {
-                "Sign in to Mullvad"
+                "Sign in"
             } else {
-                "Add Mullvad account"
+                "Add"
             };
             if primary_action_button(
                 ui,
@@ -402,7 +355,7 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
     if let Some(idx) = action_select_idx {
         app.persisted.active_mullvad_idx = idx;
         app.save_state();
-        app.set_notice("Switched active Mullvad account");
+        app.set_notice("Switched Mullvad account");
     }
     if let Some(acc) = action_logout {
         app.logout_mullvad_account(acc);
@@ -435,8 +388,8 @@ fn render_pia_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
         ui.horizontal(|ui| {
             provider_badge(ui, Provider::Pia);
             ui.label(
-                egui::RichText::new("Private Internet Access")
-                    .size(14.0)
+                egui::RichText::new("PIA")
+                    .size(13.5)
                     .strong()
                     .color(TEXT_PRIMARY),
             );
@@ -447,23 +400,24 @@ fn render_pia_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                         app.pia_add_open = !app.pia_add_open;
                     }
                     ui.add_space(6.0);
+                    let status = if count == 1 {
+                        "Active".to_string()
+                    } else {
+                        format!("{count} active")
+                    };
                     ui.label(
-                        egui::RichText::new(format!("{count} signed in"))
+                        egui::RichText::new(status)
                             .size(11.0)
                             .color(ACCENT_SECURED),
                     );
                 } else {
-                    ui.label(
-                        egui::RichText::new("Signed out")
-                            .size(11.0)
-                            .color(TEXT_DIM),
-                    );
+                    ui.label(egui::RichText::new("Signed out").size(11.0).color(TEXT_DIM));
                 }
             });
         });
 
         if !app.persisted.pia_accounts.is_empty() {
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             let active_idx = app.persisted.active_pia_idx;
             for (idx, acc) in app.persisted.pia_accounts.iter().enumerate() {
                 let is_active = idx == active_idx;
@@ -476,9 +430,9 @@ fn render_pia_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                     .fill(Color32::from_rgb(13, 15, 20))
                     .stroke(Stroke::new(1.0_f32, border_col))
                     .corner_radius(CornerRadius::same(9))
-                    .inner_margin(egui::Margin::same(10))
+                    .inner_margin(egui::Margin::same(9))
                     .show(ui, |ui| {
-                        let sub_w = (inner_w - 20.0).max(160.0);
+                        let sub_w = (inner_w - 18.0).max(160.0);
                         ui.set_width(sub_w);
 
                         ui.horizontal(|ui| {
@@ -487,13 +441,13 @@ fn render_pia_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                             }
                             ui.label(
                                 egui::RichText::new(&acc.username)
-                                    .size(12.5)
+                                    .size(12.0)
                                     .monospace()
                                     .strong()
                                     .color(TEXT_PRIMARY),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if small_text_button(ui, "Log out", ACCENT_UNSECURED).clicked()
+                                if small_text_button(ui, "Sign out", ACCENT_UNSECURED).clicked()
                                     && !app.pia_busy
                                 {
                                     action_logout_user = Some(acc.username.clone());
@@ -501,14 +455,16 @@ fn render_pia_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                             });
                         });
 
-                        ui.add_space(6.0);
-                        if let Some(plan) = &acc.plan {
-                            info_row(ui, "Plan", plan);
+                        if acc.plan.is_some() || acc.days_remaining.is_some() {
+                            ui.add_space(4.0);
+                            ui.spacing_mut().item_spacing.y = 3.0;
+                            if let Some(plan) = &acc.plan {
+                                info_row(ui, "Plan", plan);
+                            }
+                            if let Some(days) = acc.days_remaining {
+                                info_row(ui, "Remaining", &format!("{days}d"));
+                            }
                         }
-                        if let Some(days) = acc.days_remaining {
-                            info_row(ui, "Remaining", &format!("{days} days"));
-                        }
-                        info_row(ui, "WireGuard", "Ephemeral key (auto /addKey)");
                     });
                 ui.add_space(6.0);
             }
@@ -516,17 +472,6 @@ fn render_pia_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
 
         if app.pia_add_open || app.persisted.pia_accounts.is_empty() {
             ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(if app.persisted.pia_accounts.is_empty() {
-                    "PIA username"
-                } else {
-                    "Add another PIA account"
-                })
-                .size(11.5)
-                .color(TEXT_SECONDARY),
-            );
-            ui.add_space(4.0);
-
             let _ = styled_text_input(
                 ui,
                 "pia_user_input",
@@ -536,14 +481,7 @@ fn render_pia_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                 false,
             );
 
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("Password")
-                    .size(11.5)
-                    .color(TEXT_SECONDARY),
-            );
-            ui.add_space(4.0);
-
+            ui.add_space(6.0);
             let enter = styled_password_input(
                 ui,
                 "pia_pass_input",
@@ -556,13 +494,13 @@ fn render_pia_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                 action_login = Some((app.pia_user_input.clone(), app.pia_pass_input.clone()));
             }
 
-            ui.add_space(10.0);
+            ui.add_space(8.0);
             let btn_label = if app.pia_busy {
-                "Signing in to PIA..."
+                "Signing in..."
             } else if app.persisted.pia_accounts.is_empty() {
-                "Sign in to PIA"
+                "Sign in"
             } else {
-                "Add PIA account"
+                "Add"
             };
             if primary_action_button(
                 ui,
@@ -584,7 +522,7 @@ fn render_pia_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
     if let Some(idx) = action_select_idx {
         app.persisted.active_pia_idx = idx;
         app.save_state();
-        app.set_notice("Switched active PIA account");
+        app.set_notice("Switched PIA account");
     }
     if let Some(user) = action_logout_user {
         app.logout_pia_account(&user);
@@ -599,7 +537,7 @@ fn styled_text_input(
     width: f32,
     monospace: bool,
 ) -> bool {
-    let height = 38.0;
+    let height = 36.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let focus_id = ui.id().with(id_salt);
     let focused = ui.memory(|m| m.has_focus(focus_id));
@@ -616,9 +554,9 @@ fn styled_text_input(
     );
 
     let font = if monospace {
-        FontId::monospace(13.0)
+        FontId::monospace(12.5)
     } else {
-        FontId::new(13.0, FontFamily::Proportional)
+        FontId::new(12.5, FontFamily::Proportional)
     };
     let (_, enter_pressed) =
         add_centered_singleline(ui, rect, 10.0, 10.0, focus_id, value, hint, font, false);
@@ -633,7 +571,7 @@ fn styled_password_input(
     hint: &str,
     width: f32,
 ) -> bool {
-    let height = 38.0;
+    let height = 36.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let focus_id = ui.id().with(id_salt);
     let focused = ui.memory(|m| m.has_focus(focus_id));
@@ -649,10 +587,10 @@ fn styled_password_input(
         StrokeKind::Inside,
     );
 
-    let toggle_w = 44.0;
+    let toggle_w = 42.0;
     let toggle_rect = Rect::from_center_size(
         Pos2::new(rect.right() - 6.0 - toggle_w * 0.5, rect.center().y),
-        Vec2::new(toggle_w, 24.0),
+        Vec2::new(toggle_w, 22.0),
     );
 
     let (_, enter_pressed) = add_centered_singleline(
@@ -663,7 +601,7 @@ fn styled_password_input(
         focus_id,
         value,
         hint,
-        FontId::new(13.0, FontFamily::Proportional),
+        FontId::new(12.5, FontFamily::Proportional),
         !*show_pass,
     );
 
@@ -740,7 +678,7 @@ fn add_account_pill(ui: &mut Ui, open: bool) -> egui::Response {
 
 fn active_selector_pill(ui: &mut Ui, active: bool, accent: Color32) -> egui::Response {
     let label = if active { "Active" } else { "Use" };
-    let w = if active { 48.0 } else { 36.0 };
+    let w = if active { 46.0 } else { 36.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 19.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let h = ui
@@ -786,7 +724,7 @@ fn kick_pill_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
         .layout_no_wrap(label.to_string(), font.clone(), ACCENT_UNSECURED);
     let w = (galley.size().x + 16.0).max(46.0);
     let (rect, resp) = ui.allocate_exact_size(
-        Vec2::new(w, 24.0),
+        Vec2::new(w, 23.0),
         if enabled { Sense::click() } else { Sense::hover() },
     );
     if ui.is_rect_visible(rect) {
@@ -842,11 +780,11 @@ fn small_text_button(ui: &mut Ui, label: &str, color: Color32) -> egui::Response
 
 fn info_row(ui: &mut Ui, label: &str, value: &str) {
     ui.horizontal(|ui| {
-        ui.label(egui::RichText::new(label).size(11.5).color(TEXT_DIM));
+        ui.label(egui::RichText::new(label).size(11.0).color(TEXT_DIM));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
                 egui::RichText::new(value)
-                    .size(11.5)
+                    .size(11.0)
                     .monospace()
                     .color(TEXT_PRIMARY),
             );

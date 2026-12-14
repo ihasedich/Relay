@@ -1,7 +1,7 @@
 use crate::desktop_apps::{scan_installed_apps, spawn_user_app, InstalledApp};
 use crate::theme::{
-    self, apply_obsidian_theme, lerp_color, paint_close_icon, paint_gear_icon, paint_shield_icon,
-    paint_split_icon, ACCENT_SECURED, ACCENT_SECURED_BG, ACCENT_UNSECURED, ACCENT_UNSECURED_BG,
+    self, apply_obsidian_theme, lerp_color, paint_close_icon, paint_shield_icon,
+    ACCENT_SECURED, ACCENT_SECURED_BG, ACCENT_UNSECURED, ACCENT_UNSECURED_BG,
     BG_BASE, BG_CARD_ALT, BG_HEADER, BG_HOVER, BORDER_STRONG, BORDER_SUBTLE, MULLVAD_FG, PIA_FG,
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
@@ -25,6 +25,13 @@ pub enum Screen {
     Accounts,
     SplitTunnel,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Appearance,
+    Accounts,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +100,7 @@ pub struct RelayApp {
     pub pia_add_open: bool,
 
     // Settings / diagnostics
+    pub settings_tab: SettingsTab,
     pub exported_conf: Option<(String, String)>,
     pub logs: Vec<String>,
     pub show_logs: bool,
@@ -153,6 +161,7 @@ impl RelayApp {
             pia_show_pass: false,
             pia_busy: false,
             pia_add_open,
+            settings_tab: SettingsTab::General,
             exported_conf: None,
             logs: Vec::new(),
             show_logs: false,
@@ -166,14 +175,20 @@ impl RelayApp {
     }
 
     pub fn navigate(&mut self, target: Screen) {
-        if self.screen != target {
-            if target == Screen::SplitTunnel {
+        let resolved = if target == Screen::Accounts {
+            self.settings_tab = SettingsTab::Accounts;
+            Screen::Settings
+        } else {
+            target
+        };
+        if self.screen != resolved {
+            if resolved == Screen::SplitTunnel {
                 self.installed_apps = scan_installed_apps();
             }
-            if target == Screen::Settings {
+            if resolved == Screen::Settings {
                 self.bridge.send(WorkerCmd::CheckServiceStatus);
             }
-            self.screen = target;
+            self.screen = resolved;
             self.screen_changed_at = Instant::now();
         }
     }
@@ -706,66 +721,26 @@ impl RelayApp {
                         if pia_on { PIA_FG } else { BORDER_STRONG },
                     );
                 }
-                if brand_resp.clicked() {
+                if brand_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                     self.navigate(Screen::Dashboard);
                 }
 
-                // Right-aligned header actions: [Accounts] [Split Tunnel] [Settings]
+                // Clean 1-click top navigation: no Back-button maze
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 4.0;
 
-                    let settings_active = self.screen == Screen::Settings;
-                    if header_icon_button(ui, settings_active, accent_col, false, |p, c, fg| {
-                        paint_gear_icon(p, c, 6.2, fg);
-                    })
-                    .on_hover_text("Settings & Appearance")
-                    .clicked()
-                    {
-                        self.navigate(if settings_active {
-                            Screen::Dashboard
-                        } else {
-                            Screen::Settings
-                        });
-                    }
-
-                    let split_active = self.screen == Screen::SplitTunnel;
-                    let split_enabled = self.persisted.settings.split_tunnel_enabled;
-                    if header_icon_button(
-                        ui,
-                        split_active,
-                        accent_col,
-                        split_enabled,
-                        |p, c, fg| {
-                            paint_split_icon(p, c, 5.8, fg);
-                        },
-                    )
-                    .on_hover_text(if split_enabled {
-                        "Split Tunneling (Active)"
-                    } else {
-                        "Split Tunneling"
-                    })
-                    .clicked()
-                    {
-                        self.navigate(if split_active {
-                            Screen::Dashboard
-                        } else {
-                            Screen::SplitTunnel
-                        });
-                    }
-
-                    let accounts_active = self.screen == Screen::Accounts;
-                    let total_acc = self.persisted.total_account_count();
-                    let acc_label = if total_acc == 0 {
-                        "Accounts".to_string()
-                    } else {
-                        format!("Accounts ({total_acc})")
-                    };
-                    if header_pill_button(ui, &acc_label, accounts_active).clicked() {
-                        self.navigate(if accounts_active {
-                            Screen::Dashboard
-                        } else {
-                            Screen::Accounts
-                        });
+                    let split_on = self.persisted.settings.split_tunnel_enabled;
+                    let nav_items: &[(Screen, &str, bool)] = &[
+                        (Screen::Settings, "Settings", false),
+                        (Screen::SplitTunnel, "Split", split_on),
+                        (Screen::Locations, "Servers", false),
+                        (Screen::Dashboard, "VPN", false),
+                    ];
+                    for &(scr, lbl, has_dot) in nav_items {
+                        let active = self.screen == scr;
+                        if header_nav_tab(ui, lbl, active, has_dot, accent_col).clicked() {
+                            self.navigate(scr);
+                        }
                     }
                 });
             });
@@ -853,6 +828,13 @@ impl eframe::App for RelayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_worker_events();
 
+        if self.screen != Screen::Dashboard
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+        {
+            self.navigate(Screen::Dashboard);
+        }
+
         let in_transition = self.screen_changed_at.elapsed() < Duration::from_millis(220);
         if in_transition
             || self.relays_loading
@@ -909,101 +891,62 @@ impl eframe::App for RelayApp {
     }
 }
 
-fn header_icon_button(
+fn header_nav_tab(
     ui: &mut Ui,
+    label: &str,
     active: bool,
-    accent: Color32,
     indicator_dot: bool,
-    paint_icon: impl FnOnce(&egui::Painter, Pos2, Color32),
+    accent: Color32,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 28.0), Sense::click());
+    let font = FontId::new(12.0, FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, TEXT_PRIMARY);
+    let dot_extra = if indicator_dot { 9.0 } else { 0.0 };
+    let w = (galley.size().x + 20.0 + dot_extra).max(46.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let hover_t = theme::ease_out_quint(
             ui.ctx()
-                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14),
+                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.13),
         );
         let active_t = theme::ease_out_quint(
             ui.ctx()
-                .animate_bool_with_time(resp.id.with("a"), active, 0.16),
+                .animate_bool_with_time(resp.id.with("a"), active, 0.15),
         );
-        let down = resp.is_pointer_button_down_on();
-        let press_t = theme::ease_out_quint(ui.ctx().animate_bool_with_time(
-            resp.id.with("p"),
-            down,
-            if down { 0.06 } else { 0.14 },
-        ));
-
-        let base_bg = lerp_color(BG_CARD_ALT, Color32::from_rgb(32, 38, 54), active_t);
-        let bg = lerp_color(base_bg, BG_HOVER, hover_t * (1.0 - active_t * 0.5));
-        let border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, active_t.max(hover_t));
-        let fg = if indicator_dot {
-            lerp_color(accent, TEXT_PRIMARY, hover_t * 0.3)
-        } else {
-            lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, active_t.max(hover_t))
-        };
-
-        let draw_rect =
-            egui::Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.04 * press_t));
-        ui.painter().rect(
-            draw_rect,
-            CornerRadius::same(7),
-            bg,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
+        let bg = lerp_color(
+            lerp_color(Color32::TRANSPARENT, BG_HOVER, hover_t * 0.7),
+            BG_CARD_ALT,
+            active_t,
         );
-        paint_icon(ui.painter(), draw_rect.center(), fg);
+        if active_t > 0.01 || hover_t > 0.01 {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(7), bg);
+        }
+        if active_t > 0.02 {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(7),
+                Stroke::new(1.0_f32, theme::with_alpha(BORDER_STRONG, (active_t * 210.0) as u8)),
+                StrokeKind::Inside,
+            );
+        }
 
+        let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, active_t.max(hover_t * 0.75));
+        let content_w = galley.size().x + dot_extra;
+        let start_x = rect.center().x - content_w * 0.5;
         if indicator_dot {
             ui.painter().circle_filled(
-                Pos2::new(draw_rect.right() - 5.0, draw_rect.top() + 5.0),
-                2.3,
+                Pos2::new(start_x + 2.5, rect.center().y),
+                2.5,
                 accent,
             );
         }
+        let text_pos = Pos2::new(
+            start_x + dot_extra,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, fg);
     }
-    resp
-}
-
-fn header_pill_button(ui: &mut Ui, label: &str, active: bool) -> egui::Response {
-    let font = FontId::new(11.5, FontFamily::Proportional);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), TEXT_PRIMARY);
-    let w = (galley.size().x + 20.0).max(70.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
-
-    if ui.is_rect_visible(rect) {
-        let hover_t = theme::ease_out_quint(
-            ui.ctx()
-                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14),
-        );
-        let active_t = theme::ease_out_quint(
-            ui.ctx()
-                .animate_bool_with_time(resp.id.with("a"), active, 0.16),
-        );
-        let down = resp.is_pointer_button_down_on();
-        let press_t = theme::ease_out_quint(ui.ctx().animate_bool_with_time(
-            resp.id.with("p"),
-            down,
-            if down { 0.06 } else { 0.14 },
-        ));
-
-        let base_bg = lerp_color(BG_CARD_ALT, Color32::from_rgb(32, 38, 54), active_t);
-        let bg = lerp_color(base_bg, BG_HOVER, hover_t * (1.0 - active_t * 0.5));
-        let border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, active_t.max(hover_t));
-        let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, active_t.max(hover_t));
-
-        let draw_rect =
-            egui::Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * press_t));
-        ui.painter().rect(
-            draw_rect,
-            CornerRadius::same(7),
-            bg,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
-        ui.painter()
-            .text(draw_rect.center(), Align2::CENTER_CENTER, label, font, fg);
-    }
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

@@ -20,9 +20,9 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
     let accent = app.accent();
 
     let (status_label, status_color, is_connected, is_connecting) = match &app.connection {
-        ConnectionState::Connected { .. } => ("Secured connection", accent, true, false),
+        ConnectionState::Connected { .. } => ("Secured", accent, true, false),
         ConnectionState::Connecting { .. } => ("Connecting", ACCENT_CONNECTING, false, true),
-        ConnectionState::Disconnected => ("Unsecured connection", ACCENT_UNSECURED, false, false),
+        ConnectionState::Disconnected => ("Unsecured", ACCENT_UNSECURED, false, false),
     };
 
     let active_relay: Option<Relay> = match &app.connection {
@@ -51,17 +51,17 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 if card_cfg.show_speeds || card_cfg.show_totals {
                     rows += 1.3;
                 }
-                238.0 + rows * 25.0
+                208.0 + rows * 25.0
             } else {
-                232.0
+                200.0
             }
         }
-        ConnectionState::Connecting { .. } => 278.0,
+        ConnectionState::Connecting { .. } => 252.0,
         ConnectionState::Disconnected => {
             if active_relay.is_some() {
-                232.0
+                200.0
             } else {
-                210.0
+                184.0
             }
         }
     };
@@ -69,12 +69,12 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
     let col_w = (available.width() - 32.0).clamp(240.0, 420.0);
 
     // Exact content rect starting right at the medallion's top pixel so `shield_center` is
-    // mathematically identical (0.0px drift) between background rings/glow and the medallion.
+    // mathematically identical (0.0px drift) between background rings/glow and the 96x96 medallion.
     let content_rect = Rect::from_min_max(
         Pos2::new(available.left(), available.top() + top_pad),
         available.max,
     );
-    let shield_center = Pos2::new(content_rect.center().x, content_rect.top() + 52.0);
+    let shield_center = Pos2::new(content_rect.center().x, content_rect.top() + 48.0);
 
     // Paint customizable obsidian background anchored directly on `shield_center`
     paint_dashboard_background(
@@ -94,9 +94,9 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
 
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_rect), |ui| {
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
-            // 1. Interactive machined obsidian medallion — exact center matches `shield_center`
+            // 1. Minimalist 96x96 focal toggle button — exact center matches `shield_center`
             let (shield_rect, shield_resp) =
-                ui.allocate_exact_size(Vec2::new(104.0, 104.0), Sense::click());
+                ui.allocate_exact_size(Vec2::new(96.0, 96.0), Sense::click());
             let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
                 shield_resp.id.with("h"),
                 shield_resp.hovered(),
@@ -120,11 +120,11 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 time,
             );
             let shield_tip = if is_connected {
-                "Click to disconnect"
+                "Disconnect"
             } else if is_connecting {
-                "Click to cancel"
+                "Cancel"
             } else {
-                "Click to secure connection"
+                "Connect"
             };
             if shield_resp
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -134,9 +134,9 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 medallion_clicked = true;
             }
 
-            ui.add_space(14.0);
+            ui.add_space(12.0);
 
-            // 2. Frosted status capsule pill
+            // 2. Clean borderless status dot + 1-word status
             paint_centered_status_row(
                 ui,
                 status_label,
@@ -145,39 +145,38 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 time,
             );
 
-            ui.add_space(14.0);
+            ui.add_space(8.0);
 
-            // 3. Location title + tight city lockup + interactive server metadata pill
+            // 3. Bold Country + single crisp inline subtitle (`[MV] Düsseldorf · de-dus-wg-101`)
             if let Some(relay) = &active_relay {
                 ui.label(
                     egui::RichText::new(&relay.country_name)
-                        .size(30.0)
+                        .size(28.0)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
-                if !relay.city.is_empty() && !relay.city.eq_ignore_ascii_case(&relay.country_name) {
-                    ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new(&relay.city)
-                            .size(14.5)
-                            .color(TEXT_SECONDARY),
-                    );
-                }
-
-                ui.add_space(10.0);
-                if paint_centered_provider_host(ui, relay.provider, &relay.display_label) {
+                ui.add_space(4.0);
+                let city = if !relay.city.is_empty()
+                    && !relay.city.eq_ignore_ascii_case(&relay.country_name)
+                {
+                    Some(relay.city.as_str())
+                } else {
+                    None
+                };
+                if paint_centered_location_subtitle(ui, relay.provider, city, &relay.display_label)
+                {
                     open_locations = true;
                 }
             } else if !app.persisted.has_any_account() {
                 ui.label(
-                    egui::RichText::new("Ready to connect")
-                        .size(22.0)
+                    egui::RichText::new("Not signed in")
+                        .size(24.0)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
                 ui.add_space(3.0);
                 ui.label(
-                    egui::RichText::new("Sign in to Mullvad or PIA to unlock servers")
+                    egui::RichText::new("Add Mullvad or PIA to connect")
                         .size(12.5)
                         .color(TEXT_SECONDARY),
                 );
@@ -186,9 +185,9 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                     egui::RichText::new(if app.relays_loading {
                         "Loading servers..."
                     } else {
-                        "Select a location"
+                        "Select location"
                     })
-                    .size(21.0)
+                    .size(22.0)
                     .strong()
                     .color(TEXT_PRIMARY),
                 );
@@ -236,7 +235,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                         .show(ui, |ui| {
                             ui.set_width((col_w - 26.0).max(220.0));
 
-                            // Card Header: Tunnel  [Eye toggle]   [Handshake OK · 01:18]
+                            // Card Header: Tunnel  [Eye toggle]   [Handshake · 01:18]
                             ui.horizontal(|ui| {
                                 ui.label(
                                     egui::RichText::new("Tunnel")
@@ -273,11 +272,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                     );
                                 }
                                 if eye_resp
-                                    .on_hover_text(if hide_ips {
-                                        "Show IP addresses"
-                                    } else {
-                                        "Hide IP addresses"
-                                    })
+                                    .on_hover_text(if hide_ips { "Show IPs" } else { "Hide IPs" })
                                     .clicked()
                                 {
                                     toggle_hide_ips = true;
@@ -295,9 +290,9 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                     }
                                     if card_cfg.show_handshake && *last_handshake_epoch_secs > 0 {
                                         let lbl = if card_cfg.show_uptime {
-                                            "Handshake OK ·"
+                                            "Handshake ·"
                                         } else {
-                                            "Handshake OK"
+                                            "Handshake"
                                         };
                                         ui.label(
                                             egui::RichText::new(lbl).size(10.0).color(TEXT_DIM),
@@ -306,7 +301,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                 });
                             });
 
-                            // Row 1: Public Exit IP (what websites see) + Local Tunnel IP
+                            // Row 1: Public Exit IP + Local Tunnel IP
                             if card_cfg.show_exit_ip || card_cfg.show_local_ip {
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
@@ -320,7 +315,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                             ip_or_dots(ui, pub_ip, hide_ips, 11.5, TEXT_PRIMARY);
                                         } else {
                                             ui.label(
-                                                egui::RichText::new("Checking...")
+                                                egui::RichText::new("Checking")
                                                     .size(11.0)
                                                     .color(TEXT_DIM),
                                             );
@@ -363,7 +358,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                 });
                             }
 
-                            // Row 2: WireGuard Entry Gateway Endpoint (distinct from Exit IP!)
+                            // Row 2: WireGuard Entry Gateway Endpoint
                             if card_cfg.show_entry_ip {
                                 ui.add_space(4.0);
                                 ui.horizontal(|ui| {
@@ -383,7 +378,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                             Layout::right_to_left(Align::Center),
                                             |ui| {
                                                 ui.label(
-                                                    egui::RichText::new("Split active")
+                                                    egui::RichText::new("Split")
                                                         .size(10.0)
                                                         .color(accent),
                                                 );
@@ -503,19 +498,19 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 2.0;
                             ui.label(
-                                egui::RichText::new("No VPN accounts signed in")
+                                egui::RichText::new("No account")
                                     .size(12.5)
                                     .strong()
                                     .color(TEXT_PRIMARY),
                             );
                             ui.label(
-                                egui::RichText::new("Add Mullvad, PIA, or both")
+                                egui::RichText::new("Add Mullvad or PIA")
                                     .size(11.0)
                                     .color(TEXT_SECONDARY),
                             );
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if subtle_arrow_button(ui, "Sign in", 86.0).clicked() {
+                            if subtle_arrow_button(ui, "Sign in", 82.0).clicked() {
                                 app.navigate(Screen::Accounts);
                             }
                         });
@@ -524,7 +519,7 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
 
             if primary_action_button(
                 ui,
-                "Add VPN account",
+                "Add account",
                 accent,
                 Color32::from_rgb(8, 12, 14),
                 true,
@@ -536,7 +531,7 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
             return;
         }
 
-        // Switch Location Selector Card
+        // Location Selector Card
         let selected = app.selected_relay().cloned();
         if switch_location_button(ui, selected.as_ref()).clicked() {
             app.navigate(Screen::Locations);
@@ -551,9 +546,9 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
                     .unwrap_or(false);
 
                 let label = if can_connect {
-                    "Secure my connection"
+                    "Connect"
                 } else {
-                    "Select a location"
+                    "Select location"
                 };
 
                 let btn_bg = if can_connect { accent } else { BG_CARD_ALT };
@@ -667,7 +662,7 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
                             TEXT_PRIMARY,
                         );
                     }
-                    if r_resp.on_hover_text("Reconnect / Refresh tunnel").clicked() {
+                    if r_resp.on_hover_text("Reconnect").clicked() {
                         if let Some(relay) = selected {
                             app.connect_to_relay(relay);
                         }
@@ -678,6 +673,7 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
     });
 }
 
+/// Minimal borderless status indicator: glowing dot + 1-word status (`Secured` / `Connecting` / `Unsecured`).
 fn paint_centered_status_row(
     ui: &mut Ui,
     label: &str,
@@ -685,34 +681,22 @@ fn paint_centered_status_row(
     live_pulse: bool,
     time: f64,
 ) {
-    let font = FontId::new(11.5, FontFamily::Proportional);
+    let font = FontId::new(12.5, FontFamily::Proportional);
     let text_col = lerp_color(TEXT_PRIMARY, color, 0.72);
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_string(), font, text_col);
     let dot_d = 6.0;
-    let gap = 7.5;
-    let pad_l = 10.5;
-    let pad_r = 12.0;
-    let total_w = pad_l + dot_d + gap + galley.size().x + pad_r;
-    let row_h = 24.0;
+    let gap = 7.0;
+    let total_w = dot_d + gap + galley.size().x + 4.0;
+    let row_h = 20.0;
 
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, row_h), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let pill_bg = with_alpha(lerp_color(BG_CARD, color, 0.08), 228);
-        let pill_border = with_alpha(color, if live_pulse { 82 } else { 58 });
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(12),
-            pill_bg,
-            Stroke::new(1.0_f32, pill_border),
-            StrokeKind::Inside,
-        );
-
-        let dot_center = Pos2::new(rect.left() + pad_l + dot_d * 0.5, rect.center().y);
+        let dot_center = Pos2::new(rect.left() + 2.0 + dot_d * 0.5, rect.center().y);
         let halo_r = if live_pulse {
             let p = ((time * 2.2).sin() as f32) * 0.5 + 0.5;
-            4.8 + p * 1.4
+            5.0 + p * 1.5
         } else {
             4.8
         };
@@ -721,32 +705,39 @@ fn paint_centered_status_row(
         ui.painter().circle_filled(dot_center, dot_d * 0.5, color);
 
         let text_pos = Pos2::new(
-            rect.left() + pad_l + dot_d + gap,
+            rect.left() + 2.0 + dot_d + gap,
             rect.center().y - galley.size().y * 0.5,
         );
         ui.painter().galley(text_pos, galley, text_col);
     }
 }
 
-/// Interactive frosted server metadata capsule (`[PIA] | de_berlin #1 >`).
-/// Returns `true` when clicked to jump straight to Locations.
-fn paint_centered_provider_host(ui: &mut Ui, provider: Provider, host: &str) -> bool {
-    let font = FontId::new(11.5, FontFamily::Monospace);
+/// Clean borderless location subtitle: `[MV] Düsseldorf · de-dus-wg-101`.
+/// Subtle hover tint invites clicking to open Locations without duplicating the dock button.
+fn paint_centered_location_subtitle(
+    ui: &mut Ui,
+    provider: Provider,
+    city: Option<&str>,
+    host: &str,
+) -> bool {
+    let subtitle = match city {
+        Some(c) => format!("{c} · {host}"),
+        None => host.to_string(),
+    };
+    let font = FontId::new(12.5, FontFamily::Proportional);
     let galley = ui
         .painter()
-        .layout_no_wrap(host.to_string(), font, TEXT_SECONDARY);
+        .layout_no_wrap(subtitle, font, TEXT_SECONDARY);
     let badge_w = if provider.short_tag().len() <= 2 {
-        26.0
+        24.0
     } else {
-        30.0
+        28.0
     };
-    let badge_h: f32 = 17.0;
-    let pad_l = 6.0;
-    let div_gap = 8.0;
-    let chev_w = 10.0;
-    let pad_r = 9.0;
-    let total_w = pad_l + badge_w + div_gap + 1.0 + div_gap + galley.size().x + 6.0 + chev_w + pad_r;
-    let row_h = 28.0;
+    let badge_h: f32 = 16.0;
+    let pad_x = 8.0;
+    let gap = 7.0;
+    let total_w = pad_x + badge_w + gap + galley.size().x + pad_x;
+    let row_h = 24.0;
 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, row_h), Sense::click());
     if ui.is_rect_visible(rect) {
@@ -754,62 +745,30 @@ fn paint_centered_provider_host(ui: &mut Ui, provider: Provider, host: &str) -> 
             ui.ctx()
                 .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14),
         );
-        let down = resp.is_pointer_button_down_on();
-        let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
-            resp.id.with("p"),
-            down,
-            if down { 0.06 } else { 0.14 },
-        ));
-        let draw_rect =
-            Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.024 * press_t));
-        let bg = with_alpha(lerp_color(BG_CARD, BG_HOVER, hover_t), 216);
-        let border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t);
-        ui.painter().rect(
-            draw_rect,
-            CornerRadius::same(9),
-            bg,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
+        if hover_t > 0.01 {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(7),
+                with_alpha(BG_HOVER, (hover_t * 145.0) as u8),
+            );
+        }
 
         let (fg, pbg) = theme::provider_colors(provider);
         let badge_rect = Rect::from_center_size(
-            Pos2::new(draw_rect.left() + pad_l + badge_w * 0.5, draw_rect.center().y),
+            Pos2::new(rect.left() + pad_x + badge_w * 0.5, rect.center().y),
             Vec2::new(badge_w, badge_h),
         );
         paint_provider_badge_at(ui.painter(), badge_rect, provider, fg, pbg);
 
-        let div_x = badge_rect.right() + div_gap;
-        ui.painter().line_segment(
-            [
-                Pos2::new(div_x, draw_rect.center().y - 6.0),
-                Pos2::new(div_x, draw_rect.center().y + 6.0),
-            ],
-            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
-        );
-
         let text_col = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t * 0.75);
         let text_pos = Pos2::new(
-            div_x + 1.0 + div_gap,
-            draw_rect.center().y - galley.size().y * 0.5,
+            badge_rect.right() + gap,
+            rect.center().y - galley.size().y * 0.5,
         );
         ui.painter().galley(text_pos, galley, text_col);
-
-        let chev_center = Pos2::new(
-            draw_rect.right() - pad_r - chev_w * 0.35 + hover_t * 1.6,
-            draw_rect.center().y,
-        );
-        paint_chevron(
-            ui.painter(),
-            chev_center,
-            3.6,
-            0.0,
-            lerp_color(TEXT_DIM, TEXT_PRIMARY, hover_t),
-        );
     }
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("Change server location")
         .clicked()
 }
 
@@ -858,7 +817,7 @@ fn switch_location_button(ui: &mut Ui, selected: Option<&Relay>) -> egui::Respon
             ui.painter().text(
                 Pos2::new(pill.right() + 10.0, draw_rect.center().y - 7.5),
                 Align2::LEFT_CENTER,
-                "Switch location",
+                "Location",
                 FontId::new(10.5, FontFamily::Proportional),
                 TEXT_DIM,
             );
@@ -873,7 +832,7 @@ fn switch_location_button(ui: &mut Ui, selected: Option<&Relay>) -> egui::Respon
             ui.painter().text(
                 Pos2::new(left_x, draw_rect.center().y),
                 Align2::LEFT_CENTER,
-                "Switch location",
+                "Location",
                 FontId::new(13.5, FontFamily::Proportional),
                 TEXT_PRIMARY,
             );
