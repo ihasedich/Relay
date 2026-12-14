@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+*.pdb
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*.swo
+.env
+*.conf

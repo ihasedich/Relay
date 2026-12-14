@@ -1,0 +1,1315 @@
+use egui::{
+    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Response, Sense,
+    Stroke, StrokeKind, Ui, Vec2,
+};
+use multivpn_core::{AccentTheme, BackgroundStyle, Provider};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+// Obsidian / Carbon Black-ish Palette (Mullvad-inspired clarity on deep black)
+pub const BG_BASE: Color32 = Color32::from_rgb(10, 11, 14); // #0A0B0E
+pub const BG_HEADER: Color32 = Color32::from_rgb(13, 15, 20); // #0D0F14
+pub const BG_CARD: Color32 = Color32::from_rgb(17, 19, 26); // #11131A
+pub const BG_CARD_ALT: Color32 = Color32::from_rgb(23, 26, 35); // #171A23
+pub const BG_HOVER: Color32 = Color32::from_rgb(30, 34, 46); // #1E222E
+pub const BG_INPUT: Color32 = Color32::from_rgb(12, 14, 19); // #0C0E13
+
+pub const BORDER_SUBTLE: Color32 = Color32::from_rgb(31, 35, 48); // #1F2330
+pub const BORDER_STRONG: Color32 = Color32::from_rgb(52, 59, 80); // #343B50
+
+pub const TEXT_PRIMARY: Color32 = Color32::from_rgb(242, 244, 248); // #F2F4F8
+pub const TEXT_SECONDARY: Color32 = Color32::from_rgb(148, 156, 178); // #949CB2
+pub const TEXT_DIM: Color32 = Color32::from_rgb(92, 99, 120); // #5C6378
+
+pub const ACCENT_SECURED: Color32 = Color32::from_rgb(44, 200, 115); // #2CC873
+pub const ACCENT_SECURED_BG: Color32 = Color32::from_rgb(18, 46, 32);
+pub const ACCENT_UNSECURED: Color32 = Color32::from_rgb(228, 86, 86); // #E45656
+pub const ACCENT_UNSECURED_BG: Color32 = Color32::from_rgb(52, 20, 24);
+pub const ACCENT_CONNECTING: Color32 = Color32::from_rgb(234, 170, 58); // #EAAA3A
+
+// Tasteful provider accents on obsidian
+pub const MULLVAD_FG: Color32 = Color32::from_rgb(230, 182, 84); // Warm Mullvad gold
+pub const MULLVAD_BG: Color32 = Color32::from_rgb(40, 33, 19);
+pub const PIA_FG: Color32 = Color32::from_rgb(66, 210, 130); // Crisp PIA emerald
+pub const PIA_BG: Color32 = Color32::from_rgb(17, 40, 29);
+
+pub fn accent_color(theme: AccentTheme) -> Color32 {
+    match theme {
+        AccentTheme::Emerald => Color32::from_rgb(44, 200, 115),
+        AccentTheme::OceanBlue => Color32::from_rgb(68, 156, 248),
+        AccentTheme::MullvadGold => Color32::from_rgb(232, 184, 78),
+        AccentTheme::Violet => Color32::from_rgb(156, 118, 245),
+        AccentTheme::Crimson => Color32::from_rgb(232, 96, 116),
+    }
+}
+
+pub fn provider_colors(provider: Provider) -> (Color32, Color32) {
+    match provider {
+        Provider::Mullvad => (MULLVAD_FG, MULLVAD_BG),
+        Provider::Pia => (PIA_FG, PIA_BG),
+    }
+}
+
+pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(
+        (a.r() as f32 + (b.r() as f32 - a.r() as f32) * t).round() as u8,
+        (a.g() as f32 + (b.g() as f32 - a.g() as f32) * t).round() as u8,
+        (a.b() as f32 + (b.b() as f32 - a.b() as f32) * t).round() as u8,
+        (a.a() as f32 + (b.a() as f32 - a.a() as f32) * t).round() as u8,
+    )
+}
+
+pub fn with_alpha(c: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+}
+
+pub fn apply_obsidian_theme(ctx: &egui::Context) {
+    let mut style = (*ctx.style()).clone();
+    style.spacing.item_spacing = Vec2::new(8.0, 8.0);
+    style.spacing.button_padding = Vec2::new(12.0, 8.0);
+    style.spacing.scroll.bar_width = 5.0;
+    style.spacing.scroll.floating = true;
+    style.animation_time = 0.16;
+
+    let mut v = egui::Visuals::dark();
+    v.override_text_color = Some(TEXT_PRIMARY);
+    v.panel_fill = BG_BASE;
+    v.window_fill = BG_CARD;
+    v.extreme_bg_color = BG_INPUT;
+    v.faint_bg_color = BG_CARD;
+    v.code_bg_color = BG_INPUT;
+    v.selection.bg_fill = Color32::from_rgb(44, 62, 92);
+    v.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(120, 155, 220));
+
+    v.widgets.noninteractive.bg_fill = BG_CARD;
+    v.widgets.noninteractive.weak_bg_fill = BG_CARD;
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    v.widgets.noninteractive.corner_radius = CornerRadius::same(8);
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+
+    v.widgets.inactive.bg_fill = BG_CARD_ALT;
+    v.widgets.inactive.weak_bg_fill = BG_CARD_ALT;
+    v.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_SUBTLE);
+    v.widgets.inactive.corner_radius = CornerRadius::same(8);
+    v.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+
+    v.widgets.hovered.bg_fill = BG_HOVER;
+    v.widgets.hovered.weak_bg_fill = BG_HOVER;
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, BORDER_STRONG);
+    v.widgets.hovered.corner_radius = CornerRadius::same(8);
+    v.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+
+    v.widgets.active.bg_fill = Color32::from_rgb(36, 41, 56);
+    v.widgets.active.weak_bg_fill = Color32::from_rgb(36, 41, 56);
+    v.widgets.active.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(80, 92, 120));
+    v.widgets.active.corner_radius = CornerRadius::same(8);
+    v.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
+
+    style.visuals = v;
+    ctx.set_style(style);
+}
+
+/// Renders a sleek dark obsidian card frame.
+pub fn card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(BG_CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(14))
+}
+
+/// Truncates `text` cleanly with `...` so it fits within `max_width` without clipping mid-letter.
+pub fn truncate_with_ellipsis(
+    painter: &egui::Painter,
+    text: &str,
+    font: &FontId,
+    max_width: f32,
+) -> String {
+    if max_width <= 12.0 {
+        return String::new();
+    }
+    let full = painter.layout_no_wrap(text.to_string(), font.clone(), TEXT_PRIMARY);
+    if full.size().x <= max_width {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let candidate: String = chars[..mid].iter().collect::<String>() + "...";
+        let w = painter
+            .layout_no_wrap(candidate, font.clone(), TEXT_PRIMARY)
+            .size()
+            .x;
+        if w <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo == 0 {
+        "...".to_string()
+    } else {
+        chars[..lo].iter().collect::<String>() + "..."
+    }
+}
+
+/// Vertically centers a borderless single-line `TextEdit` inside `outer_rect` using exact font metrics.
+/// Uses zero internal TextEdit margins so text & caret sit dead-center inside the pill container.
+/// Returns `(response, enter_pressed)`.
+#[allow(clippy::too_many_arguments)]
+pub fn add_centered_singleline(
+    ui: &mut Ui,
+    outer_rect: Rect,
+    left_pad: f32,
+    right_pad: f32,
+    id: egui::Id,
+    value: &mut String,
+    hint: &str,
+    font: FontId,
+    password: bool,
+) -> (Response, bool) {
+    let row_h = ui.fonts(|f| f.row_height(&font));
+    let x_min = outer_rect.left() + left_pad;
+    let x_max = (outer_rect.right() - right_pad).max(x_min + 24.0);
+    let hit_rect = Rect::from_min_max(
+        Pos2::new(x_min, outer_rect.top()),
+        Pos2::new(x_max, outer_rect.bottom()),
+    );
+    let y_min = (outer_rect.center().y - row_h * 0.5)
+        .clamp(outer_rect.top(), (outer_rect.bottom() - row_h).max(outer_rect.top()));
+    let text_rect = Rect::from_min_size(Pos2::new(x_min, y_min), Vec2::new(x_max - x_min, row_h));
+
+    // Clicking anywhere in the full vertical span of the input pill focuses the text box
+    let bg_hit = ui.interact(hit_rect, id.with("hit_bg"), Sense::click());
+    if bg_hit.clicked() {
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+
+    let mut out_resp = None;
+    let mut enter = false;
+    ui.allocate_new_ui(
+        egui::UiBuilder::new()
+            .max_rect(text_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+        |ui| {
+            let mut edit = egui::TextEdit::singleline(value)
+                .id(id)
+                .hint_text(hint)
+                .font(font)
+                .margin(egui::Margin::ZERO)
+                .vertical_align(Align::Center)
+                .frame(false)
+                .desired_width(text_rect.width());
+            if password {
+                edit = edit.password(true);
+            }
+            let resp = ui.add_sized(text_rect.size(), edit);
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                enter = true;
+            }
+            out_resp = Some(resp);
+        },
+    );
+
+    (out_resp.unwrap(), enter)
+}
+
+/// Renders either a monospace IP address or a sleek row of privacy dots (`●●●.●●●.●●●.●●●`)
+/// drawn with crisp vector circles (zero Unicode tofu risk).
+pub fn ip_or_dots(ui: &mut Ui, value: &str, hidden: bool, font_size: f32, color: Color32) {
+    if !hidden {
+        ui.label(
+            egui::RichText::new(value)
+                .size(font_size)
+                .monospace()
+                .color(color),
+        );
+        return;
+    }
+
+    let has_port = value.contains(':');
+    let groups = 4;
+    let dot_r = (font_size * 0.19).clamp(1.8, 2.5);
+    let dot_step = dot_r * 2.7;
+    let sep_w = 5.5;
+    let group_w = dot_step * 2.0 + dot_r * 2.0;
+    let base_w = groups as f32 * group_w + (groups - 1) as f32 * sep_w;
+    let port_w = if has_port { 28.0 } else { 0.0 };
+    let total_w = base_w + port_w;
+    let h = (font_size + 4.0).max(14.0);
+
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, h), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let mut x = rect.left() + dot_r;
+        let cy = rect.center().y;
+        let dot_col = with_alpha(color, 185);
+        for g in 0..groups {
+            for d in 0..3 {
+                ui.painter()
+                    .circle_filled(Pos2::new(x + d as f32 * dot_step, cy), dot_r, dot_col);
+            }
+            x += dot_step * 2.0 + dot_r;
+            if g + 1 < groups {
+                ui.painter().circle_filled(
+                    Pos2::new(x + sep_w * 0.5, cy + dot_r * 0.9),
+                    1.0,
+                    TEXT_DIM,
+                );
+                x += sep_w + dot_r;
+            }
+        }
+        if has_port {
+            ui.painter().text(
+                Pos2::new(x + 3.0, cy),
+                Align2::LEFT_CENTER,
+                ":",
+                FontId::monospace(font_size * 0.9),
+                TEXT_DIM,
+            );
+            let px = x + 10.0;
+            for d in 0..3 {
+                ui.painter().circle_filled(
+                    Pos2::new(px + d as f32 * dot_step, cy),
+                    dot_r * 0.9,
+                    TEXT_DIM,
+                );
+            }
+        }
+    }
+    resp.on_hover_text("IP hidden (click eye icon to reveal)");
+}
+
+/// Full-width primary pill button with smooth hover & press color animation.
+pub fn primary_action_button(
+    ui: &mut Ui,
+    label: &str,
+    fill: Color32,
+    text_color: Color32,
+    enabled: bool,
+) -> Response {
+    let desired = Vec2::new(ui.available_width(), 44.0);
+    let (rect, resp) = ui.allocate_exact_size(
+        desired,
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+
+    if ui.is_rect_visible(rect) {
+        let hover_t = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("h"), enabled && resp.hovered(), 0.14);
+        let press_t = ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            enabled && resp.is_pointer_button_down_on(),
+            0.08,
+        );
+
+        let bg = if !enabled {
+            Color32::from_rgb(26, 29, 38)
+        } else {
+            let hovered = lerp_color(fill, lighten(fill, 1.12), hover_t);
+            lerp_color(hovered, darken(fill, 0.86), press_t)
+        };
+        let fg = if enabled { text_color } else { TEXT_DIM };
+
+        let draw_rect = rect.shrink(press_t * 0.8);
+        ui.painter()
+            .rect_filled(draw_rect, CornerRadius::same(10), bg);
+        ui.painter().text(
+            draw_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::new(14.5, FontFamily::Proportional),
+            fg,
+        );
+    }
+
+    resp
+}
+
+/// Compact dark secondary button with smooth hover interpolation.
+pub fn subtle_button(ui: &mut Ui, label: &str, width: Option<f32>) -> Response {
+    let w = width.unwrap_or(ui.available_width());
+    let desired = Vec2::new(w, 34.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hover_t = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14);
+        let press_t = ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            resp.is_pointer_button_down_on(),
+            0.08,
+        );
+        let bg = lerp_color(
+            lerp_color(BG_CARD_ALT, BG_HOVER, hover_t),
+            Color32::from_rgb(36, 41, 56),
+            press_t,
+        );
+        let border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t);
+
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(8),
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::new(12.5, FontFamily::Proportional),
+            TEXT_PRIMARY,
+        );
+    }
+    resp
+}
+
+/// Secondary button with a crisp vector right-arrow icon (used for "Sign in ->").
+pub fn subtle_arrow_button(ui: &mut Ui, label: &str, width: f32) -> Response {
+    let desired = Vec2::new(width, 32.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hover_t = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14);
+        let bg = lerp_color(BG_CARD_ALT, BG_HOVER, hover_t);
+        let border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t);
+
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(8),
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+
+        let font = FontId::new(12.0, FontFamily::Proportional);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), font, TEXT_PRIMARY);
+        let icon_w = 10.0;
+        let gap = 6.0;
+        let total_w = galley.size().x + gap + icon_w;
+        let start_x = rect.center().x - total_w * 0.5;
+        let text_pos = Pos2::new(start_x, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, TEXT_PRIMARY);
+
+        let arrow_center = Pos2::new(
+            start_x + total_w - icon_w * 0.5 + hover_t * 2.0,
+            rect.center().y,
+        );
+        paint_arrow_right(ui.painter(), arrow_center, 4.5, TEXT_PRIMARY);
+    }
+    resp
+}
+
+/// Crisp vector Back button (`<- Back`) with animated arrow nudge on hover.
+pub fn back_button(ui: &mut Ui) -> Response {
+    let desired = Vec2::new(66.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hover_t = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14);
+        let bg = lerp_color(Color32::TRANSPARENT, BG_HOVER, hover_t);
+        let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t);
+        if hover_t > 0.01 {
+            ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+        }
+        let arrow_center = Pos2::new(rect.left() + 13.0 - hover_t * 2.0, rect.center().y);
+        paint_arrow_left(ui.painter(), arrow_center, 4.8, fg);
+        ui.painter().text(
+            Pos2::new(rect.left() + 24.0, rect.center().y),
+            Align2::LEFT_CENTER,
+            "Back",
+            FontId::new(12.5, FontFamily::Proportional),
+            fg,
+        );
+    }
+    resp
+}
+
+/// Compact pill badge identifying a VPN provider (`MV` or `PIA`).
+pub fn provider_badge(ui: &mut Ui, provider: Provider) {
+    let (fg, bg) = provider_colors(provider);
+    let text = provider.short_tag();
+    let w = if text.len() <= 2 { 28.0 } else { 32.0 };
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        paint_provider_badge_at(ui.painter(), rect, provider, fg, bg);
+    }
+}
+
+pub fn paint_provider_badge_at(
+    painter: &egui::Painter,
+    rect: Rect,
+    provider: Provider,
+    fg: Color32,
+    bg: Color32,
+) {
+    painter.rect(
+        rect,
+        CornerRadius::same(5),
+        bg,
+        Stroke::new(1.0_f32, fg.linear_multiply(0.45)),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        provider.short_tag(),
+        FontId::new(10.0, FontFamily::Proportional),
+        fg,
+    );
+}
+
+/// Minimalist rounded toggle switch with smooth animation and custom accent color.
+pub fn toggle_switch_colored(ui: &mut Ui, on: &mut bool, accent: Color32) -> Response {
+    let desired = Vec2::new(40.0, 22.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool_with_time(resp.id, *on, 0.15);
+        let hover_t = ui
+            .ctx()
+            .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+
+        let off_bg = lerp_color(
+            Color32::from_rgb(34, 38, 52),
+            Color32::from_rgb(44, 49, 66),
+            hover_t,
+        );
+        let bg = lerp_color(off_bg, accent, how_on);
+        let radius = rect.height() * 0.5;
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(radius as u8), bg);
+        let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        let knob_center = Pos2::new(knob_x, rect.center().y);
+        ui.painter()
+            .circle_filled(knob_center, radius - 3.0, Color32::WHITE);
+    }
+    resp
+}
+
+// ============================================================================
+// Customizable Obsidian Dashboard Backgrounds (World Map / Ambient / Topo / Flat)
+// ============================================================================
+
+/// Paints the stylized obsidian background behind the Dashboard hero canvas.
+pub fn paint_dashboard_background(
+    painter: &egui::Painter,
+    rect: Rect,
+    style: BackgroundStyle,
+    accent: Color32,
+    connected: bool,
+    relay_coords: Option<(f64, f64)>,
+    time: f64,
+) {
+    let clipped = painter.with_clip_rect(rect);
+
+    match style {
+        BackgroundStyle::PureObsidian => {}
+        BackgroundStyle::AmbientMesh => {
+            paint_ambient_mesh(&clipped, rect, accent, connected, time);
+        }
+        BackgroundStyle::TopoGrid => {
+            paint_topo_grid(&clipped, rect, accent, connected, time);
+        }
+        BackgroundStyle::WorldMap => {
+            paint_world_map_bg(&clipped, rect, accent, connected, relay_coords, time);
+        }
+    }
+}
+
+fn paint_ambient_mesh(
+    painter: &egui::Painter,
+    rect: Rect,
+    accent: Color32,
+    connected: bool,
+    time: f64,
+) {
+    let glow = if connected {
+        accent
+    } else {
+        Color32::from_rgb(72, 92, 148)
+    };
+    let drift_x = (time * 0.35).sin() as f32 * rect.width() * 0.08;
+    let drift_y = (time * 0.25).cos() as f32 * rect.height() * 0.05;
+
+    let c1 = Pos2::new(
+        rect.center().x + drift_x,
+        rect.top() + rect.height() * 0.32 + drift_y,
+    );
+    let max_r = rect.width().max(rect.height()) * 0.65;
+    for i in (1..=14).rev() {
+        let f = i as f32 / 14.0;
+        let alpha = ((1.0 - f).powf(2.1) * if connected { 28.0 } else { 18.0 }) as u8;
+        if alpha > 0 {
+            painter.circle_filled(c1, max_r * f, with_alpha(glow, alpha));
+        }
+    }
+
+    // Subtle secondary cool glow at bottom corner
+    let c2 = Pos2::new(
+        rect.right() - rect.width() * 0.15 - drift_x * 0.6,
+        rect.bottom() - rect.height() * 0.15,
+    );
+    let sec = Color32::from_rgb(56, 78, 138);
+    for i in (1..=8).rev() {
+        let f = i as f32 / 8.0;
+        let alpha = ((1.0 - f).powf(2.0) * 14.0) as u8;
+        if alpha > 0 {
+            painter.circle_filled(c2, max_r * 0.5 * f, with_alpha(sec, alpha));
+        }
+    }
+}
+
+fn paint_topo_grid(
+    painter: &egui::Painter,
+    rect: Rect,
+    accent: Color32,
+    connected: bool,
+    time: f64,
+) {
+    let tint = if connected {
+        accent
+    } else {
+        Color32::from_rgb(90, 108, 150)
+    };
+
+    // Subtle dot matrix
+    let step = 22.0;
+    let dot_col = Color32::from_rgba_unmultiplied(88, 100, 132, 26);
+    let mut y = rect.top() + 12.0;
+    while y < rect.bottom() {
+        let mut x = rect.left() + 12.0;
+        while x < rect.right() {
+            painter.circle_filled(Pos2::new(x, y), 1.05, dot_col);
+            x += step;
+        }
+        y += step;
+    }
+
+    // Concentric obsidian topographic radar rings centered in upper-middle
+    let center = Pos2::new(rect.center().x, rect.top() + rect.height() * 0.36);
+    let breathe = ((time * 0.8).sin() as f32) * 3.0;
+    for idx in 1..=6 {
+        let r = idx as f32 * 52.0 + breathe;
+        let alpha = (26 - idx * 3).max(6) as u8;
+        painter.circle_stroke(center, r, Stroke::new(1.0_f32, with_alpha(tint, alpha)));
+    }
+
+    // Soft glow behind center
+    for i in (1..=8).rev() {
+        let f = i as f32 / 8.0;
+        let a = ((1.0 - f).powf(2.0) * if connected { 20.0 } else { 11.0 }) as u8;
+        painter.circle_filled(center, 180.0 * f, with_alpha(tint, a));
+    }
+}
+
+/// Triangulates a simple (possibly concave) 2D polygon via ear-clipping so semi-transparent fills
+/// never overlap or cut across bays/peninsulas.
+fn fill_simple_polygon(painter: &egui::Painter, pts: &[Pos2], fill: Color32) {
+    if pts.len() < 3 {
+        return;
+    }
+    let cross = |a: Pos2, b: Pos2, c: Pos2| -> f32 {
+        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    };
+    let point_in_tri = |p: Pos2, a: Pos2, b: Pos2, c: Pos2| -> bool {
+        let c1 = cross(a, b, p);
+        let c2 = cross(b, c, p);
+        let c3 = cross(c, a, p);
+        let has_neg = (c1 < 0.0) || (c2 < 0.0) || (c3 < 0.0);
+        let has_pos = (c1 > 0.0) || (c2 > 0.0) || (c3 > 0.0);
+        !(has_neg && has_pos)
+    };
+
+    // Compute signed area to normalize winding order
+    let mut area2 = 0.0_f32;
+    for i in 0..pts.len() {
+        let p = pts[i];
+        let q = pts[(i + 1) % pts.len()];
+        area2 += p.x * q.y - q.x * p.y;
+    }
+    let mut indices: Vec<usize> = if area2 >= 0.0 {
+        (0..pts.len()).collect()
+    } else {
+        (0..pts.len()).rev().collect()
+    };
+
+    let mut mesh = egui::Mesh::default();
+    let base_idx = mesh.vertices.len() as u32;
+    for &p in pts {
+        mesh.colored_vertex(p, fill);
+    }
+
+    let mut guard = indices.len() * indices.len() + 8;
+    while indices.len() > 3 && guard > 0 {
+        guard -= 1;
+        let n = indices.len();
+        let mut clipped = false;
+        for i in 0..n {
+            let prev = indices[(i + n - 1) % n];
+            let curr = indices[i];
+            let next = indices[(i + 1) % n];
+            let (a, b, c) = (pts[prev], pts[curr], pts[next]);
+            if cross(a, b, c) <= 1e-4 {
+                continue;
+            }
+            let contains_other = indices
+                .iter()
+                .copied()
+                .filter(|&k| k != prev && k != curr && k != next)
+                .any(|k| point_in_tri(pts[k], a, b, c));
+            if !contains_other {
+                mesh.add_triangle(
+                    base_idx + prev as u32,
+                    base_idx + curr as u32,
+                    base_idx + next as u32,
+                );
+                indices.remove(i);
+                clipped = true;
+                break;
+            }
+        }
+        if !clipped {
+            break;
+        }
+    }
+    if indices.len() == 3 {
+        mesh.add_triangle(
+            base_idx + indices[0] as u32,
+            base_idx + indices[1] as u32,
+            base_idx + indices[2] as u32,
+        );
+    }
+    if !mesh.indices.is_empty() {
+        painter.add(egui::Shape::mesh(mesh));
+    }
+}
+
+/// Stylized dark obsidian vector World Map with subtle graticule + live server beacon.
+fn paint_world_map_bg(
+    painter: &egui::Painter,
+    rect: Rect,
+    accent: Color32,
+    connected: bool,
+    relay_coords: Option<(f64, f64)>,
+    time: f64,
+) {
+    let glow_tint = if connected {
+        accent
+    } else {
+        Color32::from_rgb(68, 92, 148)
+    };
+
+    // Subtle atmospheric radial horizon tint
+    let bg_glow_c = Pos2::new(rect.center().x, rect.top() + rect.height() * 0.38);
+    let bg_glow_r = rect.width().max(rect.height()) * 0.62;
+    for i in (1..=10).rev() {
+        let f = i as f32 / 10.0;
+        let alpha = ((1.0 - f).powf(2.2) * if connected { 20.0 } else { 12.0 }) as u8;
+        if alpha > 0 {
+            painter.circle_filled(bg_glow_c, bg_glow_r * f, with_alpha(glow_tint, alpha));
+        }
+    }
+
+    // Map viewport: subtly centers longitude near the selected/connected server so Europe/US/Asia
+    // always fill the compact portrait window gracefully!
+    let (center_lon, center_lat, zoom) = if let Some((lat, lon)) = relay_coords {
+        (lon as f32, (lat as f32).clamp(-35.0, 52.0) * 0.55 + 14.0, 1.45_f32)
+    } else {
+        (10.0_f32, 24.0_f32, 1.25_f32)
+    };
+
+    let scale = (rect.width().max(320.0) / 140.0) * zoom;
+    let map_origin = Pos2::new(rect.center().x, rect.top() + rect.height() * 0.44);
+
+    let project = |lon: f32, lat: f32| -> Pos2 {
+        let mut dlon = lon - center_lon;
+        while dlon > 180.0 {
+            dlon -= 360.0;
+        }
+        while dlon < -180.0 {
+            dlon += 360.0;
+        }
+        let dlat = lat - center_lat;
+        Pos2::new(
+            map_origin.x + dlon * scale * 0.85,
+            map_origin.y - dlat * scale * 1.05,
+        )
+    };
+
+    // Faint latitude / longitude graticule lines
+    let grid_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(46, 54, 76, 28));
+    for lat_i in (-60..=75).step_by(30) {
+        let p1 = project(center_lon - 175.0, lat_i as f32);
+        let p2 = project(center_lon + 175.0, lat_i as f32);
+        painter.line_segment([p1, p2], grid_stroke);
+    }
+    for lon_i in (-180..=180).step_by(30) {
+        let mut dlon = lon_i as f32 - center_lon;
+        while dlon > 180.0 {
+            dlon -= 360.0;
+        }
+        while dlon < -180.0 {
+            dlon += 360.0;
+        }
+        let x = map_origin.x + dlon * scale * 0.85;
+        if x >= rect.left() - 20.0 && x <= rect.right() + 20.0 {
+            painter.line_segment(
+                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                grid_stroke,
+            );
+        }
+    }
+
+    // Stylized vector continent outlines (lon, lat) in clean obsidian slate
+    const CONTINENTS: &[&[(f32, f32)]] = &[
+        // North America
+        &[
+            (-166.0, 60.0), (-150.0, 70.0), (-125.0, 70.0), (-95.0, 68.0),
+            (-78.0, 62.0), (-64.0, 58.0), (-54.0, 48.0), (-66.0, 44.0),
+            (-75.0, 35.0), (-81.0, 25.0), (-85.0, 30.0), (-97.0, 26.0),
+            (-90.0, 20.0), (-83.0, 10.0), (-78.0, 8.0), (-92.0, 14.0),
+            (-105.0, 20.0), (-117.0, 32.0), (-124.0, 42.0), (-125.0, 50.0),
+            (-138.0, 58.0), (-155.0, 57.0),
+        ],
+        // Greenland
+        &[
+            (-52.0, 60.0), (-42.0, 60.0), (-22.0, 70.0), (-18.0, 80.0),
+            (-45.0, 82.0), (-62.0, 76.0), (-54.0, 67.0),
+        ],
+        // South America
+        &[
+            (-78.0, 9.0), (-62.0, 10.0), (-50.0, 1.0), (-35.0, -6.0),
+            (-38.0, -14.0), (-42.0, -23.0), (-53.0, -33.0), (-65.0, -43.0),
+            (-68.0, -54.0), (-74.0, -50.0), (-72.0, -35.0), (-70.0, -18.0),
+            (-81.0, -5.0), (-79.0, 2.0),
+        ],
+        // Mainland Europe + Iberia + Italy + Balkans
+        &[
+            (-9.0, 37.0), (-9.0, 43.0), (-2.0, 43.0), (-4.0, 48.0),
+            (2.0, 51.0), (8.0, 54.0), (14.0, 54.0), (20.0, 55.0),
+            (28.0, 60.0), (40.0, 66.0), (58.0, 68.0), (60.0, 54.0),
+            (46.0, 46.0), (38.0, 44.0), (29.0, 41.0), (24.0, 38.0),
+            (20.0, 40.0), (16.0, 44.0), (13.0, 45.0), (16.0, 40.0),
+            (12.0, 41.0), (8.0, 44.0), (3.0, 42.0), (-5.0, 36.0),
+        ],
+        // Scandinavia
+        &[
+            (5.0, 59.0), (10.0, 59.0), (13.0, 56.0), (19.0, 60.0),
+            (21.0, 65.0), (28.0, 69.0), (30.0, 71.0), (18.0, 70.0),
+            (10.0, 64.0),
+        ],
+        // UK & Ireland
+        &[
+            (-6.0, 50.0), (1.5, 51.0), (1.0, 53.0), (-2.0, 56.0),
+            (-5.0, 58.5), (-7.0, 55.0), (-5.0, 52.0),
+        ],
+        // Africa
+        &[
+            (-17.0, 15.0), (-13.0, 28.0), (-6.0, 35.0), (10.0, 37.0),
+            (25.0, 32.0), (33.0, 31.0), (43.0, 12.0), (51.0, 11.0),
+            (41.0, -2.0), (40.0, -15.0), (33.0, -26.0), (20.0, -35.0),
+            (15.0, -26.0), (12.0, -12.0), (9.0, 4.0), (-8.0, 5.0),
+        ],
+        // Asia + Middle East + India + SE Asia
+        &[
+            (27.0, 41.0), (36.0, 37.0), (35.0, 31.0), (44.0, 13.0),
+            (59.0, 22.0), (50.0, 29.0), (66.0, 25.0), (73.0, 19.0),
+            (77.0, 8.0), (81.0, 16.0), (89.0, 22.0), (98.0, 16.0),
+            (101.0, 3.0), (104.0, 10.0), (109.0, 14.0), (108.0, 21.0),
+            (120.0, 25.0), (122.0, 32.0), (120.0, 40.0), (129.0, 35.0),
+            (131.0, 43.0), (141.0, 53.0), (160.0, 60.0), (175.0, 66.0),
+            (140.0, 72.0), (105.0, 75.0), (72.0, 71.0), (58.0, 68.0),
+            (60.0, 54.0), (46.0, 46.0), (38.0, 42.0),
+        ],
+        // Japan
+        &[
+            (130.0, 31.0), (136.0, 34.0), (141.0, 36.0), (142.0, 41.0),
+            (145.0, 44.0), (140.0, 43.0), (137.0, 37.0), (131.0, 34.0),
+        ],
+        // Australia
+        &[
+            (114.0, -22.0), (123.0, -16.0), (136.0, -12.0), (142.0, -11.0),
+            (153.0, -26.0), (150.0, -37.0), (138.0, -35.0), (125.0, -33.0),
+            (115.0, -34.0),
+        ],
+        // New Zealand
+        &[
+            (167.0, -45.0), (173.0, -41.0), (178.0, -37.0), (175.0, -35.0),
+            (172.0, -42.0), (168.0, -46.0),
+        ],
+    ];
+
+    let land_fill = Color32::from_rgba_unmultiplied(24, 29, 44, 155);
+    let land_stroke = Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(54, 64, 92, 115));
+
+    for poly in CONTINENTS {
+        let mut pts: Vec<Pos2> = Vec::with_capacity(poly.len() + 1);
+        let mut wraps = false;
+        let mut prev_x: Option<f32> = None;
+        for &(lon, lat) in *poly {
+            let p = project(lon, lat);
+            if let Some(px) = prev_x {
+                if (p.x - px).abs() > rect.width() * 0.9 {
+                    wraps = true;
+                }
+            }
+            prev_x = Some(p.x);
+            pts.push(p);
+        }
+        if wraps || pts.len() < 3 {
+            continue;
+        }
+
+        fill_simple_polygon(painter, &pts, land_fill);
+
+        let mut closed = pts;
+        closed.push(closed[0]);
+        painter.add(egui::Shape::line(closed, land_stroke));
+    }
+
+    // Glowing live server location beacon on the map
+    if let Some((lat, lon)) = relay_coords {
+        let beacon = project(lon as f32, lat as f32);
+        let beacon_col = if connected { accent } else { TEXT_SECONDARY };
+        if connected {
+            let pulse = ((time * 0.7) % 1.0) as f32;
+            let ring_r = 6.0 + pulse * 26.0;
+            let ring_a = ((1.0 - pulse).powf(1.5) * 110.0) as u8;
+            painter.circle_stroke(
+                beacon,
+                ring_r,
+                Stroke::new(1.3_f32, with_alpha(beacon_col, ring_a)),
+            );
+            painter.circle_filled(beacon, 10.0, with_alpha(beacon_col, 34));
+            painter.circle_filled(beacon, 4.0, beacon_col);
+        } else {
+            painter.circle_filled(beacon, 7.0, with_alpha(beacon_col, 24));
+            painter.circle_filled(beacon, 3.0, with_alpha(beacon_col, 140));
+        }
+    }
+
+    // Soft dark obsidian vignette behind center hero text so labels always pop with 100% clarity
+    let vig_center = Pos2::new(rect.center().x, rect.center().y - 10.0);
+    let vig_r = rect.width().min(rect.height()) * 0.56;
+    for i in (1..=6).rev() {
+        let f = i as f32 / 6.0;
+        let a = ((1.0 - f * 0.65) * 42.0) as u8;
+        painter.circle_filled(vig_center, vig_r * f, with_alpha(BG_BASE, a));
+    }
+}
+
+// ============================================================================
+// Crisp Custom Vector Icons (zero Unicode tofu fallback risk)
+// ============================================================================
+
+pub fn paint_shield_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    stroke_color: Color32,
+    fill_alpha: f32,
+) {
+    let r = size * 0.5;
+    let pts = vec![
+        Pos2::new(center.x, center.y - r),
+        Pos2::new(center.x + r * 0.82, center.y - r * 0.58),
+        Pos2::new(center.x + r * 0.72, center.y + r * 0.25),
+        Pos2::new(center.x, center.y + r),
+        Pos2::new(center.x - r * 0.72, center.y + r * 0.25),
+        Pos2::new(center.x - r * 0.82, center.y - r * 0.58),
+    ];
+    let fill = with_alpha(stroke_color, (fill_alpha * 255.0) as u8);
+    painter.add(egui::Shape::convex_polygon(
+        pts,
+        fill,
+        Stroke::new(1.8_f32, stroke_color),
+    ));
+}
+
+pub fn paint_arrow_left(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
+    let stroke = Stroke::new(1.6_f32, color);
+    painter.line_segment(
+        [
+            Pos2::new(center.x + r, center.y),
+            Pos2::new(center.x - r, center.y),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x - r, center.y),
+            Pos2::new(center.x - r * 0.1, center.y - r * 0.85),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x - r, center.y),
+            Pos2::new(center.x - r * 0.1, center.y + r * 0.85),
+        ],
+        stroke,
+    );
+}
+
+pub fn paint_arrow_right(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
+    let stroke = Stroke::new(1.6_f32, color);
+    painter.line_segment(
+        [
+            Pos2::new(center.x - r, center.y),
+            Pos2::new(center.x + r, center.y),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x + r, center.y),
+            Pos2::new(center.x + r * 0.1, center.y - r * 0.85),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x + r, center.y),
+            Pos2::new(center.x + r * 0.1, center.y + r * 0.85),
+        ],
+        stroke,
+    );
+}
+
+/// Animated chevron: `open_t = 0.0` points right (`>`), `open_t = 1.0` points down (`v`).
+pub fn paint_chevron(
+    painter: &egui::Painter,
+    center: Pos2,
+    size: f32,
+    open_t: f32,
+    color: Color32,
+) {
+    let angle = open_t.clamp(0.0, 1.0) * FRAC_PI_2;
+    let rot = |dx: f32, dy: f32| -> Pos2 {
+        let (s, c) = angle.sin_cos();
+        Pos2::new(center.x + dx * c - dy * s, center.y + dx * s + dy * c)
+    };
+    let p1 = rot(-size * 0.4, -size * 0.75);
+    let p2 = rot(size * 0.45, 0.0);
+    let p3 = rot(-size * 0.4, size * 0.75);
+    let stroke = Stroke::new(1.6_f32, color);
+    painter.line_segment([p1, p2], stroke);
+    painter.line_segment([p2, p3], stroke);
+}
+
+pub fn paint_search_icon(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
+    let lens_c = Pos2::new(center.x - r * 0.22, center.y - r * 0.22);
+    let lens_r = r * 0.72;
+    let stroke = Stroke::new(1.5_f32, color);
+    painter.circle_stroke(lens_c, lens_r, stroke);
+    let handle_start = Pos2::new(lens_c.x + lens_r * 0.72, lens_c.y + lens_r * 0.72);
+    let handle_end = Pos2::new(center.x + r * 0.95, center.y + r * 0.95);
+    painter.line_segment([handle_start, handle_end], stroke);
+}
+
+pub fn paint_close_icon(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
+    let stroke = Stroke::new(1.6_f32, color);
+    painter.line_segment(
+        [
+            Pos2::new(center.x - r, center.y - r),
+            Pos2::new(center.x + r, center.y + r),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x + r, center.y - r),
+            Pos2::new(center.x - r, center.y + r),
+        ],
+        stroke,
+    );
+}
+
+/// Clean geometric 275° clockwise circular refresh icon with a crisp tangent triangular arrowhead.
+pub fn paint_refresh_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    r: f32,
+    angle_offset: f32,
+    color: Color32,
+) {
+    let stroke = Stroke::new(1.65_f32, color);
+    let segs = 20;
+    let start = angle_offset + 0.55;
+    let end = angle_offset + TAU - 0.85;
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let a = start + (end - start) * (i as f32 / segs as f32);
+        pts.push(Pos2::new(center.x + a.cos() * r, center.y + a.sin() * r));
+    }
+    painter.add(egui::Shape::line(pts, stroke));
+
+    // Crisp filled triangular arrowhead aligned strictly along the clockwise tangent at `end`
+    let (se, ce) = end.sin_cos();
+    let tip_base = Pos2::new(center.x + ce * r, center.y + se * r);
+    let tx = -se;
+    let ty = ce;
+    let nx = ce;
+    let ny = se;
+
+    let tip = Pos2::new(tip_base.x + tx * (r * 0.42), tip_base.y + ty * (r * 0.42));
+    let outer = Pos2::new(
+        tip_base.x - tx * (r * 0.24) + nx * (r * 0.44),
+        tip_base.y - ty * (r * 0.24) + ny * (r * 0.44),
+    );
+    let inner = Pos2::new(
+        tip_base.x - tx * (r * 0.24) - nx * (r * 0.40),
+        tip_base.y - ty * (r * 0.24) - ny * (r * 0.40),
+    );
+    painter.add(egui::Shape::convex_polygon(
+        vec![tip, outer, inner],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// Crisp vector Eye icon (for Hide / Reveal IP privacy toggle).
+pub fn paint_eye_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    r: f32,
+    hidden: bool,
+    color: Color32,
+) {
+    let stroke = Stroke::new(1.4_f32, color);
+    let segs = 10;
+    let mut top = Vec::with_capacity(segs + 1);
+    let mut bot = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let t = (i as f32 / segs as f32) * 2.0 - 1.0;
+        let x = center.x + t * r;
+        let arch = (1.0 - t * t) * (r * 0.62);
+        top.push(Pos2::new(x, center.y - arch));
+        bot.push(Pos2::new(x, center.y + arch));
+    }
+    painter.add(egui::Shape::line(top, stroke));
+    painter.add(egui::Shape::line(bot, stroke));
+    painter.circle_filled(center, r * 0.26, color);
+
+    if hidden {
+        painter.line_segment(
+            [
+                Pos2::new(center.x - r * 0.85, center.y + r * 0.72),
+                Pos2::new(center.x + r * 0.85, center.y - r * 0.72),
+            ],
+            Stroke::new(1.5_f32, color),
+        );
+    }
+}
+
+/// Crisp vector split-tunnel branching icon.
+pub fn paint_split_icon(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
+    let stroke = Stroke::new(1.5_f32, color);
+    painter.line_segment(
+        [
+            Pos2::new(center.x, center.y + r * 0.9),
+            Pos2::new(center.x, center.y + r * 0.05),
+        ],
+        stroke,
+    );
+    let lt = Pos2::new(center.x - r * 0.75, center.y - r * 0.75);
+    painter.line_segment([Pos2::new(center.x, center.y + r * 0.05), lt], stroke);
+    painter.line_segment([lt, Pos2::new(lt.x + r * 0.45, lt.y)], stroke);
+    painter.line_segment([lt, Pos2::new(lt.x, lt.y + r * 0.45)], stroke);
+
+    let rt = Pos2::new(center.x + r * 0.75, center.y - r * 0.75);
+    painter.line_segment([Pos2::new(center.x, center.y + r * 0.05), rt], stroke);
+    painter.line_segment([rt, Pos2::new(rt.x - r * 0.45, rt.y)], stroke);
+    painter.line_segment([rt, Pos2::new(rt.x, rt.y + r * 0.45)], stroke);
+}
+
+pub fn paint_gear_icon(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
+    let stroke = Stroke::new(1.5_f32, color);
+    painter.circle_stroke(center, r * 0.56, stroke);
+    painter.circle_filled(center, r * 0.18, color);
+    let teeth = 8;
+    for i in 0..teeth {
+        let a = (i as f32 / teeth as f32) * TAU;
+        let inner = Pos2::new(
+            center.x + a.cos() * (r * 0.62),
+            center.y + a.sin() * (r * 0.62),
+        );
+        let outer = Pos2::new(
+            center.x + a.cos() * (r * 1.02),
+            center.y + a.sin() * (r * 1.02),
+        );
+        painter.line_segment([inner, outer], Stroke::new(1.8_f32, color));
+    }
+}
+
+pub fn paint_star_icon(
+    painter: &egui::Painter,
+    center: Pos2,
+    r: f32,
+    filled: bool,
+    color: Color32,
+) {
+    let mut pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let a = -FRAC_PI_2 + (i as f32) * (PI / 5.0);
+        let rad = if i % 2 == 0 { r } else { r * 0.44 };
+        pts.push(Pos2::new(center.x + a.cos() * rad, center.y + a.sin() * rad));
+    }
+    if filled {
+        for i in 0..10 {
+            let p1 = pts[i];
+            let p2 = pts[(i + 1) % 10];
+            painter.add(egui::Shape::convex_polygon(
+                vec![center, p1, p2],
+                color,
+                Stroke::NONE,
+            ));
+        }
+    } else {
+        pts.push(pts[0]);
+        painter.add(egui::Shape::line(pts, Stroke::new(1.3_f32, color)));
+    }
+}
+
+fn lighten(c: Color32, factor: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        ((c.r() as f32) * factor).min(255.0) as u8,
+        ((c.g() as f32) * factor).min(255.0) as u8,
+        ((c.b() as f32) * factor).min(255.0) as u8,
+        c.a(),
+    )
+}
+
+fn darken(c: Color32, factor: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(
+        ((c.r() as f32) * factor) as u8,
+        ((c.g() as f32) * factor) as u8,
+        ((c.b() as f32) * factor) as u8,
+        c.a(),
+    )
+}
+
+pub fn paint_plus_icon(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
+    let stroke = Stroke::new(1.5_f32, color);
+    painter.line_segment(
+        [
+            Pos2::new(center.x - r, center.y),
+            Pos2::new(center.x + r, center.y),
+        ],
+        stroke,
+    );
+    painter.line_segment(
+        [
+            Pos2::new(center.x, center.y - r),
+            Pos2::new(center.x, center.y + r),
+        ],
+        stroke,
+    );
+}
+
+/// Large dashboard hero shield emblem with smooth breathing pulse & connecting spinner arc.
+pub fn paint_shield_emblem_animated(
+    painter: &egui::Painter,
+    center: Pos2,
+    accent: Color32,
+    connected: bool,
+    connecting: bool,
+    time: f64,
+) {
+    let pulse = ((time * 1.4).sin() as f32) * 0.5 + 0.5;
+    let outer_r = if connected {
+        38.0 + pulse * 3.0
+    } else {
+        38.0
+    };
+    let ring_alpha = if connected {
+        (72.0 + pulse * 45.0) as u8
+    } else {
+        65
+    };
+    painter.circle_stroke(
+        center,
+        outer_r,
+        Stroke::new(1.4_f32, with_alpha(accent, ring_alpha)),
+    );
+
+    if connecting {
+        let start = (time as f32) * 3.4;
+        let sweep = PI * 0.9;
+        let segs = 20;
+        let mut pts = Vec::with_capacity(segs + 1);
+        for i in 0..=segs {
+            let a = start + sweep * (i as f32 / segs as f32);
+            pts.push(Pos2::new(
+                center.x + a.cos() * outer_r,
+                center.y + a.sin() * outer_r,
+            ));
+        }
+        painter.add(egui::Shape::line(pts, Stroke::new(2.2_f32, accent)));
+    }
+
+    let inner_alpha = if connected { 58 } else { 32 };
+    painter.circle_filled(center, 27.0, with_alpha(accent, inner_alpha));
+    paint_shield_icon(
+        painter,
+        center,
+        24.0,
+        accent,
+        if connected { 0.32 } else { 0.14 },
+    );
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub fn format_rate(bps: f64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bps >= MB {
+        format!("{:.1} MB/s", bps / MB)
+    } else if bps >= KB {
+        format!("{:.0} KB/s", bps / KB)
+    } else {
+        format!("{:.0} B/s", bps)
+    }
+}
+
+pub fn format_uptime(secs: u64) -> String {
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
