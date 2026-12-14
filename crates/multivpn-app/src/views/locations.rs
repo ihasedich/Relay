@@ -2,7 +2,7 @@ use crate::app::{MultiVpnApp, Screen};
 use crate::theme::{
     self, add_centered_singleline, back_button, lerp_color, paint_chevron, paint_close_icon,
     paint_provider_badge_at, paint_refresh_icon, paint_search_icon, paint_star_icon,
-    primary_action_button, truncate_with_ellipsis, BG_CARD, BG_CARD_ALT, BG_HOVER, BG_INPUT,
+    primary_action_button, section_heading, truncate_with_ellipsis, BG_CARD, BG_CARD_ALT, BG_HOVER, BG_INPUT,
     BORDER_STRONG, BORDER_SUBTLE, MULLVAD_FG, PIA_FG, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use egui::{
@@ -29,7 +29,7 @@ pub fn render_locations(app: &mut MultiVpnApp, ui: &mut Ui) {
             left: side_pad as i8,
             right: side_pad as i8,
             top: 10,
-            bottom: 10,
+            bottom: 6,
         })
         .show(ui, |ui| {
             ui.set_width(content_w);
@@ -181,19 +181,29 @@ pub fn render_locations(app: &mut MultiVpnApp, ui: &mut Ui) {
                 ui.add_space(8.0);
             }
 
-            let searching = !app.search_query.trim().is_empty();
-            let groups = app.catalog.grouped_allowed(
-                effective_filter,
-                &app.search_query,
-                mv_logged_in,
-                pia_logged_in,
-            );
-            let active_id = app.active_or_selected_relay_id();
+        });
 
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
+    let searching = !app.search_query.trim().is_empty();
+    let groups = app.catalog.grouped_allowed(
+        effective_filter,
+        &app.search_query,
+        mv_logged_in,
+        pia_logged_in,
+    );
+    let active_id = app.active_or_selected_relay_id();
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: side_pad as i8,
+                    right: side_pad as i8,
+                    top: 2,
+                    bottom: 14,
+                })
                 .show(ui, |ui| {
-                    let list_w = (ui.available_width() - 8.0).max(200.0);
+                    let list_w = content_w;
                     ui.set_width(list_w);
                     ui.spacing_mut().item_spacing.y = 5.0;
 
@@ -210,12 +220,7 @@ pub fn render_locations(app: &mut MultiVpnApp, ui: &mut Ui) {
                             .collect();
 
                         if !fav_relays.is_empty() {
-                            ui.label(
-                                egui::RichText::new("FAVORITES")
-                                    .size(10.0)
-                                    .strong()
-                                    .color(TEXT_DIM),
-                            );
+                            section_heading(ui, "Favorites");
                             for relay in &fav_relays {
                                 let is_sel = active_id.as_deref() == Some(relay.id.as_str());
                                 let (clicked, fav_clicked) =
@@ -247,12 +252,7 @@ pub fn render_locations(app: &mut MultiVpnApp, ui: &mut Ui) {
                         return;
                     }
 
-                    ui.label(
-                        egui::RichText::new("ALL LOCATIONS")
-                            .size(10.0)
-                            .strong()
-                            .color(TEXT_DIM),
-                    );
+                    section_heading(ui, "All locations");
 
                     for country in &groups {
                         // When searching: auto-expanded by default, AND freely collapsible by user!
@@ -801,7 +801,7 @@ fn relay_row(
             paint_tag(&mut right_cursor, "PF", PIA_FG);
         }
         if relay.owned {
-            paint_tag(&mut right_cursor, "OWN", MULLVAD_FG);
+            paint_tag(&mut right_cursor, "Owned", MULLVAD_FG);
         }
 
         // Cleanly ellipsis-truncated label so it NEVER cuts mid-letter!

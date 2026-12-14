@@ -684,8 +684,8 @@ impl MultiVpnApp {
                     ui.painter().text(
                         Pos2::new(brand_rect.left() + 24.0, brand_rect.center().y),
                         Align2::LEFT_CENTER,
-                        "MULTIVPN",
-                        FontId::new(13.0, FontFamily::Proportional),
+                        "MultiVPN",
+                        FontId::new(13.5, FontFamily::Proportional),
                         TEXT_PRIMARY,
                     );
 
@@ -693,12 +693,12 @@ impl MultiVpnApp {
                     let mv_on = self.persisted.is_logged_in(Provider::Mullvad);
                     let pia_on = self.persisted.is_logged_in(Provider::Pia);
                     ui.painter().circle_filled(
-                        Pos2::new(brand_rect.left() + 102.0, brand_rect.center().y),
+                        Pos2::new(brand_rect.left() + 94.0, brand_rect.center().y),
                         3.0,
                         if mv_on { MULLVAD_FG } else { BORDER_STRONG },
                     );
                     ui.painter().circle_filled(
-                        Pos2::new(brand_rect.left() + 111.0, brand_rect.center().y),
+                        Pos2::new(brand_rect.left() + 103.0, brand_rect.center().y),
                         3.0,
                         if pia_on { PIA_FG } else { BORDER_STRONG },
                     );
@@ -915,12 +915,20 @@ fn header_icon_button(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(30.0, 28.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let hover_t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14);
-        let active_t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("a"), active, 0.16);
+        let hover_t = theme::ease_out_quint(
+            ui.ctx()
+                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14),
+        );
+        let active_t = theme::ease_out_quint(
+            ui.ctx()
+                .animate_bool_with_time(resp.id.with("a"), active, 0.16),
+        );
+        let down = resp.is_pointer_button_down_on();
+        let press_t = theme::ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            down,
+            if down { 0.06 } else { 0.14 },
+        ));
 
         let base_bg = lerp_color(BG_CARD_ALT, Color32::from_rgb(32, 38, 54), active_t);
         let bg = lerp_color(base_bg, BG_HOVER, hover_t * (1.0 - active_t * 0.5));
@@ -931,18 +939,22 @@ fn header_icon_button(
             lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, active_t.max(hover_t))
         };
 
+        let draw_rect = egui::Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.04 * press_t));
         ui.painter().rect(
-            rect,
+            draw_rect,
             CornerRadius::same(7),
             bg,
             Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
-        paint_icon(ui.painter(), rect.center(), fg);
+        paint_icon(ui.painter(), draw_rect.center(), fg);
 
         if indicator_dot {
-            ui.painter()
-                .circle_filled(Pos2::new(rect.right() - 5.0, rect.top() + 5.0), 2.3, accent);
+            ui.painter().circle_filled(
+                Pos2::new(draw_rect.right() - 5.0, draw_rect.top() + 5.0),
+                2.3,
+                accent,
+            );
         }
     }
     resp
@@ -957,27 +969,36 @@ fn header_pill_button(ui: &mut Ui, label: &str, active: bool) -> egui::Response 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
 
     if ui.is_rect_visible(rect) {
-        let hover_t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14);
-        let active_t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("a"), active, 0.16);
+        let hover_t = theme::ease_out_quint(
+            ui.ctx()
+                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14),
+        );
+        let active_t = theme::ease_out_quint(
+            ui.ctx()
+                .animate_bool_with_time(resp.id.with("a"), active, 0.16),
+        );
+        let down = resp.is_pointer_button_down_on();
+        let press_t = theme::ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            down,
+            if down { 0.06 } else { 0.14 },
+        ));
 
         let base_bg = lerp_color(BG_CARD_ALT, Color32::from_rgb(32, 38, 54), active_t);
         let bg = lerp_color(base_bg, BG_HOVER, hover_t * (1.0 - active_t * 0.5));
         let border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, active_t.max(hover_t));
         let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, active_t.max(hover_t));
 
+        let draw_rect = egui::Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * press_t));
         ui.painter().rect(
-            rect,
+            draw_rect,
             CornerRadius::same(7),
             bg,
             Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
         ui.painter()
-            .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+            .text(draw_rect.center(), Align2::CENTER_CENTER, label, font, fg);
     }
     resp
 }

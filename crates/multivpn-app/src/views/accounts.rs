@@ -23,7 +23,7 @@ pub fn render_accounts(app: &mut MultiVpnApp, ui: &mut Ui) {
             left: side_pad as i8,
             right: side_pad as i8,
             top: 10,
-            bottom: 10,
+            bottom: 8,
         })
         .show(ui, |ui| {
             ui.set_width(content_w);
@@ -35,7 +35,7 @@ pub fn render_accounts(app: &mut MultiVpnApp, ui: &mut Ui) {
                 }
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new("MultiVPN Accounts")
+                    egui::RichText::new("Accounts")
                         .size(15.0)
                         .strong()
                         .color(TEXT_PRIMARY),
@@ -45,23 +45,31 @@ pub fn render_accounts(app: &mut MultiVpnApp, ui: &mut Ui) {
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(
-                    "Sign into multiple Mullvad and PIA accounts simultaneously and switch seamlessly.",
+                    "Sign into multiple Mullvad and PIA accounts and switch seamlessly.",
                 )
                 .size(11.5)
                 .color(TEXT_SECONDARY),
             );
-            ui.add_space(10.0);
+        });
 
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: side_pad as i8,
+                    right: side_pad as i8,
+                    top: 2,
+                    bottom: 14,
+                })
                 .show(ui, |ui| {
-                    let list_w = (ui.available_width() - 6.0).max(220.0);
+                    let list_w = content_w;
                     ui.set_width(list_w);
 
                     render_mullvad_section(app, ui, list_w);
                     ui.add_space(12.0);
                     render_pia_section(app, ui, list_w);
-                    ui.add_space(16.0);
+                    ui.add_space(8.0);
                 });
         });
 }
@@ -752,7 +760,7 @@ fn add_account_pill(ui: &mut Ui, open: bool) -> egui::Response {
 }
 
 fn active_selector_pill(ui: &mut Ui, active: bool, accent: Color32) -> egui::Response {
-    let label = if active { "ACTIVE" } else { "USE" };
+    let label = if active { "Active" } else { "Use" };
     let w = if active { 48.0 } else { 36.0 };
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 19.0), Sense::click());
     if ui.is_rect_visible(rect) {

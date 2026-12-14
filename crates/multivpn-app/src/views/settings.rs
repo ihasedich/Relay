@@ -1,7 +1,7 @@
 use crate::app::{MultiVpnApp, Screen};
 use crate::theme::{
     self, add_centered_singleline, back_button, card_frame, lerp_color, primary_action_button,
-    subtle_arrow_button, subtle_button, toggle_switch_colored, with_alpha, ACCENT_SECURED,
+    section_heading, subtle_arrow_button, subtle_button, toggle_switch_colored, with_alpha, ACCENT_SECURED,
     ACCENT_UNSECURED, BG_CARD_ALT, BG_HOVER, BG_INPUT, BORDER_STRONG, BORDER_SUBTLE, TEXT_DIM,
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
@@ -25,7 +25,7 @@ pub fn render_settings(app: &mut MultiVpnApp, ui: &mut Ui) {
             left: side_pad as i8,
             right: side_pad as i8,
             top: 10,
-            bottom: 10,
+            bottom: 8,
         })
         .show(ui, |ui| {
             ui.set_width(content_w);
@@ -42,13 +42,20 @@ pub fn render_settings(app: &mut MultiVpnApp, ui: &mut Ui) {
                         .color(TEXT_PRIMARY),
                 );
             });
+        });
 
-            ui.add_space(10.0);
-
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: side_pad as i8,
+                    right: side_pad as i8,
+                    top: 2,
+                    bottom: 14,
+                })
                 .show(ui, |ui| {
-                    let list_w = (ui.available_width() - 6.0).max(220.0);
+                    let list_w = content_w;
                     let inner_w = (list_w - 28.0).max(180.0);
                     ui.set_width(list_w);
 
@@ -56,12 +63,7 @@ pub fn render_settings(app: &mut MultiVpnApp, ui: &mut Ui) {
                     card_frame().show(ui, |ui| {
                         ui.set_width(inner_w);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("BACKGROUND SERVICE")
-                                    .size(10.0)
-                                    .strong()
-                                    .color(TEXT_DIM),
-                            );
+                            section_heading(ui, "Background service");
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let (lbl, col) = if app.service_active {
                                     ("Active · No prompts", ACCENT_SECURED)
@@ -136,12 +138,7 @@ pub fn render_settings(app: &mut MultiVpnApp, ui: &mut Ui) {
                     card_frame().show(ui, |ui| {
                         ui.set_width(inner_w);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("SPLIT TUNNELING")
-                                    .size(10.0)
-                                    .strong()
-                                    .color(TEXT_DIM),
-                            );
+                            section_heading(ui, "Split tunneling");
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 let apps_n = app
                                     .persisted
@@ -181,12 +178,7 @@ pub fn render_settings(app: &mut MultiVpnApp, ui: &mut Ui) {
                     // 3. Appearance, Background & Tunnel Card Customization
                     card_frame().show(ui, |ui| {
                         ui.set_width(inner_w);
-                        ui.label(
-                            egui::RichText::new("APPEARANCE & PRIVACY")
-                                .size(10.0)
-                                .strong()
-                                .color(TEXT_DIM),
-                        );
+                        section_heading(ui, "Appearance & privacy");
                         ui.add_space(8.0);
 
                         changed |= setting_toggle_row(
@@ -250,12 +242,7 @@ pub fn render_settings(app: &mut MultiVpnApp, ui: &mut Ui) {
                         ui.add_space(12.0);
                         ui.separator();
                         ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new("TUNNEL CARD FIELDS")
-                                .size(10.0)
-                                .strong()
-                                .color(TEXT_DIM),
-                        );
+                        section_heading(ui, "Tunnel card");
                         ui.add_space(6.0);
 
                         let tc = &mut app.persisted.settings.tunnel_card;
@@ -283,12 +270,7 @@ pub fn render_settings(app: &mut MultiVpnApp, ui: &mut Ui) {
                     // 4. Security & Routing Card
                     card_frame().show(ui, |ui| {
                         ui.set_width(inner_w);
-                        ui.label(
-                            egui::RichText::new("SECURITY & TUNNEL")
-                                .size(10.0)
-                                .strong()
-                                .color(TEXT_DIM),
-                        );
+                        section_heading(ui, "Security & tunnel");
                         ui.add_space(8.0);
 
                         changed |= setting_toggle_row(
@@ -321,12 +303,7 @@ pub fn render_settings(app: &mut MultiVpnApp, ui: &mut Ui) {
                     // 5. DNS Card
                     card_frame().show(ui, |ui| {
                         ui.set_width(inner_w);
-                        ui.label(
-                            egui::RichText::new("DNS RESOLUTION")
-                                .size(10.0)
-                                .strong()
-                                .color(TEXT_DIM),
-                        );
+                        section_heading(ui, "DNS resolution");
                         ui.add_space(8.0);
 
                         let modes = [
@@ -391,12 +368,7 @@ pub fn render_settings(app: &mut MultiVpnApp, ui: &mut Ui) {
                     // 6. WireGuard Port & Config Export
                     card_frame().show(ui, |ui| {
                         ui.set_width(inner_w);
-                        ui.label(
-                            egui::RichText::new("WIREGUARD")
-                                .size(10.0)
-                                .strong()
-                                .color(TEXT_DIM),
-                        );
+                        section_heading(ui, "WireGuard");
                         ui.add_space(8.0);
                         ui.label(
                             egui::RichText::new("Mullvad UDP Port (PIA always uses 1337)")
@@ -476,15 +448,7 @@ pub fn render_settings(app: &mut MultiVpnApp, ui: &mut Ui) {
                     card_frame().show(ui, |ui| {
                         ui.set_width(inner_w);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "ACTIVITY LOG ({})",
-                                    app.logs.len()
-                                ))
-                                .size(10.0)
-                                .strong()
-                                .color(TEXT_DIM),
-                            );
+                            section_heading(ui, &format!("Activity log ({})", app.logs.len()));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if subtle_button(
                                     ui,

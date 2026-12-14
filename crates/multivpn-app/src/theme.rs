@@ -63,12 +63,45 @@ pub fn with_alpha(c: Color32, alpha: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
 }
 
+/// Strong ease-out curve approximating `cubic-bezier(0.23, 1, 0.32, 1)` for crisp UI response.
+#[inline]
+pub fn ease_out_quint(t: f32) -> f32 {
+    let x = 1.0 - t.clamp(0.0, 1.0);
+    1.0 - x * x * x * x * x
+}
+
+/// Smooth ease-in-out cubic for on-screen spatial morphing (toggles, chevrons).
+#[inline]
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.5 {
+        4.0 * t * t * t
+    } else {
+        1.0 - (-2.0 * t + 2.0).powi(3) * 0.5
+    }
+}
+
+/// Calm sentence-case section heading (`apple-design`: hierarchy via weight + tone, not ALL CAPS).
+pub fn section_heading(ui: &mut Ui, title: &str) {
+    ui.label(
+        egui::RichText::new(title)
+            .size(12.0)
+            .strong()
+            .color(TEXT_SECONDARY),
+    );
+}
+
 pub fn apply_obsidian_theme(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = Vec2::new(8.0, 8.0);
     style.spacing.button_padding = Vec2::new(12.0, 8.0);
-    style.spacing.scroll.bar_width = 5.0;
     style.spacing.scroll.floating = true;
+    style.spacing.scroll.bar_width = 5.0;
+    style.spacing.scroll.floating_width = 3.5;
+    style.spacing.scroll.floating_allocated_width = 0.0;
+    style.spacing.scroll.bar_outer_margin = 3.0;
+    style.spacing.scroll.bar_inner_margin = 4.0;
+    style.spacing.scroll.foreground_color = false;
     style.animation_time = 0.16;
 
     let mut v = egui::Visuals::dark();
@@ -281,7 +314,7 @@ pub fn ip_or_dots(ui: &mut Ui, value: &str, hidden: bool, font_size: f32, color:
     resp.on_hover_text("IP hidden (click eye icon to reveal)");
 }
 
-/// Full-width primary pill button with smooth hover & press color animation.
+/// Full-width primary pill button with ease-out hover & tactile scale(0.97) active press feedback.
 pub fn primary_action_button(
     ui: &mut Ui,
     label: &str,
@@ -300,24 +333,27 @@ pub fn primary_action_button(
     );
 
     if ui.is_rect_visible(rect) {
-        let hover_t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("h"), enabled && resp.hovered(), 0.14);
-        let press_t = ui.ctx().animate_bool_with_time(
-            resp.id.with("p"),
-            enabled && resp.is_pointer_button_down_on(),
-            0.08,
+        let hover_t = ease_out_quint(
+            ui.ctx()
+                .animate_bool_with_time(resp.id.with("h"), enabled && resp.hovered(), 0.14),
         );
+        let down = enabled && resp.is_pointer_button_down_on();
+        let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            down,
+            if down { 0.06 } else { 0.15 },
+        ));
 
         let bg = if !enabled {
             Color32::from_rgb(26, 29, 38)
         } else {
-            let hovered = lerp_color(fill, lighten(fill, 1.12), hover_t);
+            let hovered = lerp_color(fill, lighten(fill, 1.10), hover_t);
             lerp_color(hovered, darken(fill, 0.86), press_t)
         };
         let fg = if enabled { text_color } else { TEXT_DIM };
 
-        let draw_rect = rect.shrink(press_t * 0.8);
+        let scale = 1.0 - 0.025 * press_t;
+        let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
         ui.painter()
             .rect_filled(draw_rect, CornerRadius::same(10), bg);
         ui.painter().text(
@@ -332,20 +368,22 @@ pub fn primary_action_button(
     resp
 }
 
-/// Compact dark secondary button with smooth hover interpolation.
+/// Compact dark secondary button with ease-out hover & tactile scale(0.97) press feedback.
 pub fn subtle_button(ui: &mut Ui, label: &str, width: Option<f32>) -> Response {
     let w = width.unwrap_or(ui.available_width());
     let desired = Vec2::new(w, 34.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
-        let hover_t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14);
-        let press_t = ui.ctx().animate_bool_with_time(
-            resp.id.with("p"),
-            resp.is_pointer_button_down_on(),
-            0.08,
+        let hover_t = ease_out_quint(
+            ui.ctx()
+                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14),
         );
+        let down = resp.is_pointer_button_down_on();
+        let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            down,
+            if down { 0.06 } else { 0.14 },
+        ));
         let bg = lerp_color(
             lerp_color(BG_CARD_ALT, BG_HOVER, hover_t),
             Color32::from_rgb(36, 41, 56),
@@ -353,15 +391,17 @@ pub fn subtle_button(ui: &mut Ui, label: &str, width: Option<f32>) -> Response {
         );
         let border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t);
 
+        let scale = 1.0 - 0.028 * press_t;
+        let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
         ui.painter().rect(
-            rect,
+            draw_rect,
             CornerRadius::same(8),
             bg,
             Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
         ui.painter().text(
-            rect.center(),
+            draw_rect.center(),
             Align2::CENTER_CENTER,
             label,
             FontId::new(12.5, FontFamily::Proportional),
@@ -371,19 +411,28 @@ pub fn subtle_button(ui: &mut Ui, label: &str, width: Option<f32>) -> Response {
     resp
 }
 
-/// Secondary button with a crisp vector right-arrow icon (used for "Sign in ->").
+/// Secondary button with a crisp vector right-arrow icon and tactile press feedback.
 pub fn subtle_arrow_button(ui: &mut Ui, label: &str, width: f32) -> Response {
     let desired = Vec2::new(width, 32.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
-        let hover_t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14);
+        let hover_t = ease_out_quint(
+            ui.ctx()
+                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14),
+        );
+        let down = resp.is_pointer_button_down_on();
+        let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            down,
+            if down { 0.06 } else { 0.14 },
+        ));
         let bg = lerp_color(BG_CARD_ALT, BG_HOVER, hover_t);
         let border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t);
 
+        let scale = 1.0 - 0.028 * press_t;
+        let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
         ui.painter().rect(
-            rect,
+            draw_rect,
             CornerRadius::same(8),
             bg,
             Stroke::new(1.0_f32, border),
@@ -397,36 +446,46 @@ pub fn subtle_arrow_button(ui: &mut Ui, label: &str, width: f32) -> Response {
         let icon_w = 10.0;
         let gap = 6.0;
         let total_w = galley.size().x + gap + icon_w;
-        let start_x = rect.center().x - total_w * 0.5;
-        let text_pos = Pos2::new(start_x, rect.center().y - galley.size().y * 0.5);
+        let start_x = draw_rect.center().x - total_w * 0.5;
+        let text_pos = Pos2::new(start_x, draw_rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(text_pos, galley, TEXT_PRIMARY);
 
         let arrow_center = Pos2::new(
             start_x + total_w - icon_w * 0.5 + hover_t * 2.0,
-            rect.center().y,
+            draw_rect.center().y,
         );
         paint_arrow_right(ui.painter(), arrow_center, 4.5, TEXT_PRIMARY);
     }
     resp
 }
 
-/// Crisp vector Back button (`<- Back`) with animated arrow nudge on hover.
+/// Crisp vector Back button (`<- Back`) with ease-out arrow nudge & tactile press feedback.
 pub fn back_button(ui: &mut Ui) -> Response {
     let desired = Vec2::new(66.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
-        let hover_t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14);
+        let hover_t = ease_out_quint(
+            ui.ctx()
+                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14),
+        );
+        let down = resp.is_pointer_button_down_on();
+        let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            down,
+            if down { 0.06 } else { 0.14 },
+        ));
         let bg = lerp_color(Color32::TRANSPARENT, BG_HOVER, hover_t);
         let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t);
+        let scale = 1.0 - 0.03 * press_t;
+        let draw_rect = Rect::from_center_size(rect.center(), rect.size() * scale);
         if hover_t > 0.01 {
-            ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+            ui.painter()
+                .rect_filled(draw_rect, CornerRadius::same(7), bg);
         }
-        let arrow_center = Pos2::new(rect.left() + 13.0 - hover_t * 2.0, rect.center().y);
+        let arrow_center = Pos2::new(draw_rect.left() + 13.0 - hover_t * 2.0, draw_rect.center().y);
         paint_arrow_left(ui.painter(), arrow_center, 4.8, fg);
         ui.painter().text(
-            Pos2::new(rect.left() + 24.0, rect.center().y),
+            Pos2::new(draw_rect.left() + 24.0, draw_rect.center().y),
             Align2::LEFT_CENTER,
             "Back",
             FontId::new(12.5, FontFamily::Proportional),
@@ -480,10 +539,16 @@ pub fn toggle_switch_colored(ui: &mut Ui, on: &mut bool, accent: Color32) -> Res
     }
 
     if ui.is_rect_visible(rect) {
-        let how_on = ui.ctx().animate_bool_with_time(resp.id, *on, 0.15);
-        let hover_t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12);
+        let how_on = ease_in_out_cubic(ui.ctx().animate_bool_with_time(resp.id, *on, 0.16));
+        let hover_t = ease_out_quint(
+            ui.ctx()
+                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12),
+        );
+        let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            resp.is_pointer_button_down_on(),
+            0.07,
+        ));
 
         let off_bg = lerp_color(
             Color32::from_rgb(34, 38, 52),
@@ -494,10 +559,15 @@ pub fn toggle_switch_colored(ui: &mut Ui, on: &mut bool, accent: Color32) -> Res
         let radius = rect.height() * 0.5;
         ui.painter()
             .rect_filled(rect, CornerRadius::same(radius as u8), bg);
+        let knob_r = radius - 3.0;
         let knob_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
-        let knob_center = Pos2::new(knob_x, rect.center().y);
+        let stretch = press_t * 2.4;
+        let knob_rect = Rect::from_center_size(
+            Pos2::new(knob_x, rect.center().y),
+            Vec2::new(knob_r * 2.0 + stretch, knob_r * 2.0),
+        );
         ui.painter()
-            .circle_filled(knob_center, radius - 3.0, Color32::WHITE);
+            .rect_filled(knob_rect, CornerRadius::same(knob_r as u8), Color32::WHITE);
     }
     resp
 }
@@ -537,24 +607,19 @@ fn paint_ambient_mesh(
     rect: Rect,
     accent: Color32,
     connected: bool,
-    time: f64,
+    _time: f64,
 ) {
     let glow = if connected {
         accent
     } else {
         Color32::from_rgb(72, 92, 148)
     };
-    let drift_x = (time * 0.35).sin() as f32 * rect.width() * 0.08;
-    let drift_y = (time * 0.25).cos() as f32 * rect.height() * 0.05;
 
-    let c1 = Pos2::new(
-        rect.center().x + drift_x,
-        rect.top() + rect.height() * 0.32 + drift_y,
-    );
+    let c1 = Pos2::new(rect.center().x, rect.top() + rect.height() * 0.32);
     let max_r = rect.width().max(rect.height()) * 0.65;
     for i in (1..=14).rev() {
         let f = i as f32 / 14.0;
-        let alpha = ((1.0 - f).powf(2.1) * if connected { 28.0 } else { 18.0 }) as u8;
+        let alpha = ((1.0 - f).powf(2.1) * if connected { 26.0 } else { 16.0 }) as u8;
         if alpha > 0 {
             painter.circle_filled(c1, max_r * f, with_alpha(glow, alpha));
         }
@@ -562,7 +627,7 @@ fn paint_ambient_mesh(
 
     // Subtle secondary cool glow at bottom corner
     let c2 = Pos2::new(
-        rect.right() - rect.width() * 0.15 - drift_x * 0.6,
+        rect.right() - rect.width() * 0.16,
         rect.bottom() - rect.height() * 0.15,
     );
     let sec = Color32::from_rgb(56, 78, 138);
@@ -580,7 +645,7 @@ fn paint_topo_grid(
     rect: Rect,
     accent: Color32,
     connected: bool,
-    time: f64,
+    _time: f64,
 ) {
     let tint = if connected {
         accent
@@ -601,11 +666,10 @@ fn paint_topo_grid(
         y += step;
     }
 
-    // Concentric obsidian topographic radar rings centered in upper-middle
+    // Concentric obsidian topographic rings centered in upper-middle (calm, non-oscillating)
     let center = Pos2::new(rect.center().x, rect.top() + rect.height() * 0.36);
-    let breathe = ((time * 0.8).sin() as f32) * 3.0;
     for idx in 1..=6 {
-        let r = idx as f32 * 52.0 + breathe;
+        let r = idx as f32 * 52.0;
         let alpha = (26 - idx * 3).max(6) as u8;
         painter.circle_stroke(center, r, Stroke::new(1.0_f32, with_alpha(tint, alpha)));
     }

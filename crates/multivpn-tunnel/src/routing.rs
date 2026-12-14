@@ -1,5 +1,5 @@
 //! Linux interface lifecycle, policy routing (fwmark 51820), DNS configuration,
-//! nftables Kill Switch / IPv6 leak protection, and cgroup v2 Split Tunneling.
+//! nftables Kill Switch / IPv6 leak protection, and net_cls / cgroup v2 Split Tunneling.
 
 use crate::netlink_wg::{configure_wireguard, get_device_stats, WgDeviceParams};
 use crate::protocol::TunnelStats;
@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const DEFAULT_IFACE: &str = "mvpn0";
@@ -18,9 +18,25 @@ const FWMARK: u32 = 51820;
 const ROUTE_TABLE: &str = "51820";
 const NFT_TABLE: &str = "multivpn_ks";
 const RESOLV_BACKUP_PATH: &str = "/run/multivpn-resolv.conf.bak";
+
+/// Unique `net_cls.classid` tag (`0x00133701` = 1259265) matched by core `nftables` `meta cgroup`.
+/// Built directly into `nf_tables` (`nft_meta`) with zero external kernel module dependency and
+/// without disturbing `systemd`'s unified cgroup v2 process hierarchy.
+const SPLIT_NET_CLS_CLASSID: u32 = 0x0013_3701;
 const SPLIT_CGROUP_NAME: &str = "multivpn_exclude";
-const SPLIT_CGROUP_DIR: &str = "/sys/fs/cgroup/multivpn_exclude";
-const ROOT_CGROUP_PROCS: &str = "/sys/fs/cgroup/cgroup.procs";
+const NET_CLS_SYS_ROOT: &str = "/sys/fs/cgroup/net_cls";
+const NET_CLS_FALLBACK_ROOT: &str = "/run/multivpn/net_cls";
+const CGROUP_V2_DIR: &str = "/sys/fs/cgroup/multivpn_exclude";
+const CGROUP_V2_ROOT_PROCS: &str = "/sys/fs/cgroup/cgroup.procs";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplitCgroupMode {
+    None,
+    /// Preferred: Linux `net_cls` cgroup + `meta cgroup 0x00133701` (zero external nft modules).
+    NetCls,
+    /// Fallback: unified cgroup v2 + `socket cgroupv2 level 1`.
+    CgroupV2,
+}
 
 fn run_cmd(program: &str, args: &[&str]) -> Result<String> {
     let out = Command::new(program)
@@ -75,61 +91,146 @@ fn validate_ifname(ifname: &str) -> Result<()> {
     Ok(())
 }
 
-/// Ensures the unified cgroup v2 directory `/sys/fs/cgroup/multivpn_exclude` exists.
-pub fn ensure_split_cgroup() -> bool {
-    if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
-        return false;
+/// Locates or mounts a `net_cls` cgroup root, returning `(root_dir, exclude_dir)`.
+fn resolve_net_cls_dirs() -> Option<(PathBuf, PathBuf)> {
+    // 1. Check standard system mount (`/sys/fs/cgroup/net_cls`)
+    let sys_root = PathBuf::from(NET_CLS_SYS_ROOT);
+    if sys_root.join("net_cls.classid").exists() {
+        return Some((sys_root.clone(), sys_root.join(SPLIT_CGROUP_NAME)));
     }
-    fs::create_dir_all(SPLIT_CGROUP_DIR).is_ok()
+
+    // 2. Check our dedicated fallback mount (`/run/multivpn/net_cls`)
+    let run_root = PathBuf::from(NET_CLS_FALLBACK_ROOT);
+    if run_root.join("net_cls.classid").exists() {
+        return Some((run_root.clone(), run_root.join(SPLIT_CGROUP_NAME)));
+    }
+
+    // 3. Try mounting `net_cls` at `/run/multivpn/net_cls`
+    if fs::create_dir_all(&run_root).is_ok() {
+        let mounted = Command::new("mount")
+            .args([
+                "-t",
+                "cgroup",
+                "-o",
+                "net_cls",
+                "net_cls",
+                NET_CLS_FALLBACK_ROOT,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if mounted && run_root.join("net_cls.classid").exists() {
+            return Some((run_root.clone(), run_root.join(SPLIT_CGROUP_NAME)));
+        }
+    }
+
+    None
 }
 
-/// Moves any processes in `multivpn_exclude` back to the root cgroup and removes the directory.
-pub fn cleanup_split_cgroup() {
-    let procs_path = Path::new(SPLIT_CGROUP_DIR).join("cgroup.procs");
-    if let Ok(contents) = fs::read_to_string(&procs_path) {
-        for line in contents.lines() {
-            let pid = line.trim();
-            if !pid.is_empty() {
-                let _ = fs::write(ROOT_CGROUP_PROCS, pid);
+/// Ensures the split-tunnel cgroup exists and returns which backend is active.
+/// Prefers `net_cls` (works everywhere with `CONFIG_CGROUP_NET_CLASSID=y`, zero `nft_socket` module).
+pub fn ensure_split_cgroup() -> SplitCgroupMode {
+    if let Some((_root, excl_dir)) = resolve_net_cls_dirs() {
+        if fs::create_dir_all(&excl_dir).is_ok() {
+            let classid_path = excl_dir.join("net_cls.classid");
+            if fs::write(&classid_path, SPLIT_NET_CLS_CLASSID.to_string()).is_ok() {
+                return SplitCgroupMode::NetCls;
             }
         }
     }
-    let _ = fs::remove_dir(SPLIT_CGROUP_DIR);
-}
 
-/// Moves a single PID into `/sys/fs/cgroup/multivpn_exclude` so it (and any children it spawns)
-/// bypass the VPN tunnel.
-pub fn exclude_pid_in_cgroup(pid: u32) -> Result<()> {
-    if !ensure_split_cgroup() {
-        return Err(anyhow!("Linux cgroup v2 is unavailable on /sys/fs/cgroup"));
+    if Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
+        && fs::create_dir_all(CGROUP_V2_DIR).is_ok()
+    {
+        return SplitCgroupMode::CgroupV2;
     }
-    let procs_path = Path::new(SPLIT_CGROUP_DIR).join("cgroup.procs");
-    fs::write(&procs_path, pid.to_string())
-        .with_context(|| format!("Failed to add PID {pid} to {SPLIT_CGROUP_DIR}"))?;
-    Ok(())
+
+    SplitCgroupMode::None
 }
 
-/// Scans `/proc` and ensures all running processes matching `binaries` are in `multivpn_exclude`.
-/// Any PID previously in `multivpn_exclude` that is neither matched nor in `pinned_pids` is
-/// returned to the root cgroup.
-pub fn sync_excluded_binaries(binaries: &[String], pinned_pids: &HashSet<u32>) {
-    if binaries.is_empty() && pinned_pids.is_empty() {
-        // Move everything back to root cgroup if nothing is excluded
-        let procs_path = Path::new(SPLIT_CGROUP_DIR).join("cgroup.procs");
-        if let Ok(contents) = fs::read_to_string(&procs_path) {
+fn active_cgroup_paths(mode: SplitCgroupMode) -> Option<(PathBuf, PathBuf)> {
+    match mode {
+        SplitCgroupMode::NetCls => {
+            let (root, excl) = resolve_net_cls_dirs()?;
+            Some((root.join("cgroup.procs"), excl.join("cgroup.procs")))
+        }
+        SplitCgroupMode::CgroupV2 => Some((
+            PathBuf::from(CGROUP_V2_ROOT_PROCS),
+            Path::new(CGROUP_V2_DIR).join("cgroup.procs"),
+        )),
+        SplitCgroupMode::None => None,
+    }
+}
+
+/// Returns any excluded processes back to the root cgroup and cleans up our exclusion directories.
+pub fn cleanup_split_cgroup() {
+    for root_str in [NET_CLS_SYS_ROOT, NET_CLS_FALLBACK_ROOT] {
+        let root = Path::new(root_str);
+        let excl = root.join(SPLIT_CGROUP_NAME);
+        let excl_procs = excl.join("cgroup.procs");
+        let root_procs = root.join("cgroup.procs");
+        if let Ok(contents) = fs::read_to_string(&excl_procs) {
             for line in contents.lines() {
                 let pid = line.trim();
                 if !pid.is_empty() {
-                    let _ = fs::write(ROOT_CGROUP_PROCS, pid);
+                    let _ = fs::write(&root_procs, pid);
+                }
+            }
+        }
+        let _ = fs::remove_dir(&excl);
+    }
+
+    let v2_procs = Path::new(CGROUP_V2_DIR).join("cgroup.procs");
+    if let Ok(contents) = fs::read_to_string(&v2_procs) {
+        for line in contents.lines() {
+            let pid = line.trim();
+            if !pid.is_empty() {
+                let _ = fs::write(CGROUP_V2_ROOT_PROCS, pid);
+            }
+        }
+    }
+    let _ = fs::remove_dir(CGROUP_V2_DIR);
+}
+
+/// Moves a single PID into the active split-tunnel exclusion cgroup so it (and any children it spawns)
+/// bypass the VPN tunnel.
+pub fn exclude_pid_in_cgroup(pid: u32) -> Result<()> {
+    let mode = ensure_split_cgroup();
+    let Some((_root_procs, excl_procs)) = active_cgroup_paths(mode) else {
+        return Err(anyhow!(
+            "Linux split-tunnel cgroup (net_cls / cgroup v2) is unavailable"
+        ));
+    };
+    fs::write(&excl_procs, pid.to_string())
+        .with_context(|| format!("Failed to add PID {pid} to {}", excl_procs.display()))?;
+    Ok(())
+}
+
+/// Scans `/proc` and ensures all running processes matching `binaries` are in the exclusion cgroup.
+/// Any PID previously excluded that is neither matched nor in `pinned_pids` is returned to root.
+pub fn sync_excluded_binaries(binaries: &[String], pinned_pids: &HashSet<u32>) {
+    if binaries.is_empty() && pinned_pids.is_empty() {
+        for mode in [SplitCgroupMode::NetCls, SplitCgroupMode::CgroupV2] {
+            if let Some((root_procs, excl_procs)) = active_cgroup_paths(mode) {
+                if let Ok(contents) = fs::read_to_string(&excl_procs) {
+                    for line in contents.lines() {
+                        let pid = line.trim();
+                        if !pid.is_empty() {
+                            let _ = fs::write(&root_procs, pid);
+                        }
+                    }
                 }
             }
         }
         return;
     }
 
-    if !ensure_split_cgroup() {
+    let mode = ensure_split_cgroup();
+    let Some((root_procs, excl_procs)) = active_cgroup_paths(mode) else {
         return;
-    }
+    };
 
     let targets: Vec<String> = binaries
         .iter()
@@ -137,8 +238,7 @@ pub fn sync_excluded_binaries(binaries: &[String], pinned_pids: &HashSet<u32>) {
         .filter(|b| !b.is_empty())
         .collect();
 
-    let procs_path = Path::new(SPLIT_CGROUP_DIR).join("cgroup.procs");
-    let currently_excluded: HashSet<u32> = fs::read_to_string(&procs_path)
+    let currently_excluded: HashSet<u32> = fs::read_to_string(&excl_procs)
         .unwrap_or_default()
         .lines()
         .filter_map(|l| l.trim().parse::<u32>().ok())
@@ -173,7 +273,7 @@ pub fn sync_excluded_binaries(binaries: &[String], pinned_pids: &HashSet<u32>) {
                 if is_match {
                     matched_pids.insert(pid);
                     if !currently_excluded.contains(&pid) {
-                        let _ = fs::write(&procs_path, pid.to_string());
+                        let _ = fs::write(&excl_procs, pid.to_string());
                     }
                 }
             }
@@ -183,7 +283,7 @@ pub fn sync_excluded_binaries(binaries: &[String], pinned_pids: &HashSet<u32>) {
     // Move back any PID that is no longer excluded and wasn't explicitly launched-excluded
     for pid in currently_excluded {
         if !matched_pids.contains(&pid) && !pinned_pids.contains(&pid) {
-            let _ = fs::write(ROOT_CGROUP_PROCS, pid.to_string());
+            let _ = fs::write(&root_procs, pid.to_string());
         }
     }
 }
@@ -227,13 +327,9 @@ pub fn teardown_tunnel(ifname: &str) {
         ifname
     };
 
-    // 1. Remove nftables kill-switch / split-tunnel / IPv6 leak rules
     run_cmd_ignore_err("nft", &["delete", "table", "inet", NFT_TABLE]);
-
-    // 2. Return any split-tunneled processes to root cgroup and clean directory
     cleanup_split_cgroup();
 
-    // 3. Restore /etc/resolv.conf if we backed it up (fallback mode)
     if Path::new(RESOLV_BACKUP_PATH).exists() {
         if let Ok(backup) = fs::read(RESOLV_BACKUP_PATH) {
             let _ = fs::write("/etc/resolv.conf", backup);
@@ -241,7 +337,6 @@ pub fn teardown_tunnel(ifname: &str) {
         let _ = fs::remove_file(RESOLV_BACKUP_PATH);
     }
 
-    // 4. Remove our policy routing rules (loop to clear any stale duplicates)
     let fwmark_str = FWMARK.to_string();
     for _ in 0..4 {
         let rc = Command::new("ip")
@@ -284,7 +379,6 @@ pub fn teardown_tunnel(ifname: &str) {
         }
     }
 
-    // 5. Delete WireGuard interface (also clears routes on table 51820 & resolvectl link state)
     run_cmd_ignore_err("ip", &["link", "del", "dev", iface]);
 }
 
@@ -298,7 +392,6 @@ pub fn bring_up_tunnel(cfg: &TunnelConfig, pinned_pids: &HashSet<u32>) -> Result
     };
     validate_ifname(ifname)?;
 
-    // Clean any previous tunnel first for seamless provider/server switching.
     teardown_tunnel(ifname);
 
     match bring_up_inner(cfg, ifname, pinned_pids) {
@@ -318,11 +411,9 @@ fn bring_up_inner(
     let private_key = decode_wg_key(&cfg.private_key)?;
     let peer_public_key = decode_wg_key(&cfg.peer_public_key)?;
 
-    // 1. Create kernel WireGuard link (automatically loads wireguard.ko via kernel request_module)
     run_cmd("ip", &["link", "add", "dev", ifname, "type", "wireguard"])
         .context("Failed to create kernel WireGuard interface (check kernel wireguard support)")?;
 
-    // 2. Configure WireGuard keys, endpoint, fwmark, AllowedIPs via pure-Rust Generic Netlink
     configure_wireguard(&WgDeviceParams {
         ifname: ifname.to_string(),
         private_key,
@@ -333,17 +424,14 @@ fn bring_up_inner(
         allow_ipv6: cfg.address_v6.is_some(),
     })?;
 
-    // 3. Assign tunnel IPv4 & optional IPv6 addresses
     run_cmd("ip", &["-4", "addr", "add", &cfg.address_v4, "dev", ifname])?;
     if let Some(addr_v6) = &cfg.address_v6 {
         run_cmd("ip", &["-6", "addr", "add", addr_v6, "dev", ifname])?;
     }
 
-    // 4. Bring interface up with configured MTU
     let mtu_str = cfg.mtu.to_string();
     run_cmd("ip", &["link", "set", "mtu", &mtu_str, "up", "dev", ifname])?;
 
-    // 5. Configure fwmark policy routing (zero routing loops, preserves LAN & dynamic gateway changes)
     let fwmark_str = FWMARK.to_string();
     run_cmd(
         "ip",
@@ -373,68 +461,16 @@ fn bring_up_inner(
         )?;
     }
 
-    // 6. Configure DNS (prefer systemd-resolved; fallback to /etc/resolv.conf backup)
     if !cfg.dns_servers.is_empty() {
         configure_dns(ifname, &cfg.dns_servers)?;
     }
 
-    // 7. Apply nftables Kill Switch, IPv6 leak protection, and Split Tunneling
     apply_firewall_and_split(cfg, ifname, pinned_pids)?;
 
     query_stats(ifname)
 }
 
-/// Live-updates nftables rules + cgroup PID exclusions without dropping the active tunnel.
-pub fn apply_firewall_and_split(
-    cfg: &TunnelConfig,
-    ifname: &str,
-    pinned_pids: &HashSet<u32>,
-) -> Result<()> {
-    let split_cgroup_ready = if cfg.split_tunnel_enabled {
-        let ok = ensure_split_cgroup();
-        if ok {
-            sync_excluded_binaries(&cfg.split_tunnel_binaries, pinned_pids);
-        }
-        ok
-    } else {
-        sync_excluded_binaries(&[], &HashSet::new());
-        false
-    };
-
-    // Always recreate our table atomically so rule updates are clean and idempotent
-    run_cmd_ignore_err("nft", &["delete", "table", "inet", NFT_TABLE]);
-
-    let (excl_v4, excl_v6) = if cfg.split_tunnel_enabled {
-        parse_excluded_ips(&cfg.split_tunnel_ips)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-    let need_split_rules =
-        cfg.split_tunnel_enabled && (split_cgroup_ready || !excl_v4.is_empty() || !excl_v6.is_empty());
-
-    if !cfg.kill_switch && !cfg.block_ipv6 && !need_split_rules {
-        return Ok(());
-    }
-
-    let tunnel_v4 = cfg
-        .address_v4
-        .split('/')
-        .next()
-        .unwrap_or(&cfg.address_v4)
-        .trim();
-
-    let ruleset = build_nft_ruleset(
-        ifname,
-        tunnel_v4,
-        cfg.kill_switch,
-        cfg.allow_lan,
-        cfg.block_ipv6,
-        need_split_rules,
-        split_cgroup_ready,
-        &excl_v4,
-        &excl_v6,
-    );
-
+fn apply_nft_ruleset(ruleset: &str) -> Result<()> {
     let mut child = Command::new("nft")
         .args(["-f", "-"])
         .stdin(Stdio::piped())
@@ -456,6 +492,88 @@ pub fn apply_firewall_and_split(
     Ok(())
 }
 
+/// Live-updates nftables rules + cgroup PID exclusions without dropping the active tunnel.
+pub fn apply_firewall_and_split(
+    cfg: &TunnelConfig,
+    ifname: &str,
+    pinned_pids: &HashSet<u32>,
+) -> Result<()> {
+    let split_mode = if cfg.split_tunnel_enabled {
+        let mode = ensure_split_cgroup();
+        if mode != SplitCgroupMode::None {
+            sync_excluded_binaries(&cfg.split_tunnel_binaries, pinned_pids);
+        }
+        mode
+    } else {
+        sync_excluded_binaries(&[], &HashSet::new());
+        SplitCgroupMode::None
+    };
+
+    run_cmd_ignore_err("nft", &["delete", "table", "inet", NFT_TABLE]);
+
+    let (excl_v4, excl_v6) = if cfg.split_tunnel_enabled {
+        parse_excluded_ips(&cfg.split_tunnel_ips)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let need_split_rules = cfg.split_tunnel_enabled
+        && (split_mode != SplitCgroupMode::None || !excl_v4.is_empty() || !excl_v6.is_empty());
+
+    if !cfg.kill_switch && !cfg.block_ipv6 && !need_split_rules {
+        return Ok(());
+    }
+
+    let tunnel_v4 = cfg
+        .address_v4
+        .split('/')
+        .next()
+        .unwrap_or(&cfg.address_v4)
+        .trim();
+
+    let ruleset = build_nft_ruleset(
+        ifname,
+        tunnel_v4,
+        cfg.kill_switch,
+        cfg.allow_lan,
+        cfg.block_ipv6,
+        need_split_rules,
+        split_mode,
+        &excl_v4,
+        &excl_v6,
+    );
+
+    if let Err(err) = apply_nft_ruleset(&ruleset) {
+        // If the cgroup matcher is unavailable on this kernel (e.g. unrebooted kernel update
+        // without nft_socket), fall back gracefully to IP/CIDR split + killswitch rules so the
+        // VPN tunnel itself still connects cleanly.
+        if split_mode != SplitCgroupMode::None {
+            run_cmd_ignore_err("nft", &["delete", "table", "inet", NFT_TABLE]);
+            let need_ip_split =
+                cfg.split_tunnel_enabled && (!excl_v4.is_empty() || !excl_v6.is_empty());
+            if !cfg.kill_switch && !cfg.block_ipv6 && !need_ip_split {
+                return Ok(());
+            }
+            let fallback = build_nft_ruleset(
+                ifname,
+                tunnel_v4,
+                cfg.kill_switch,
+                cfg.allow_lan,
+                cfg.block_ipv6,
+                need_ip_split,
+                SplitCgroupMode::None,
+                &excl_v4,
+                &excl_v6,
+            );
+            return apply_nft_ruleset(&fallback).with_context(|| {
+                format!("Fallback nftables setup also failed after cgroup error ({err})")
+            });
+        }
+        return Err(err);
+    }
+
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn build_nft_ruleset(
     ifname: &str,
@@ -464,7 +582,7 @@ pub fn build_nft_ruleset(
     allow_lan: bool,
     block_ipv6: bool,
     need_split_rules: bool,
-    split_cgroup_ready: bool,
+    split_mode: SplitCgroupMode,
     excl_v4: &[String],
     excl_v6: &[String],
 ) -> String {
@@ -472,14 +590,20 @@ pub fn build_nft_ruleset(
     ruleset.push_str(&format!("table inet {NFT_TABLE} {{\n"));
 
     if need_split_rules {
-        // Route hook marks packets from excluded apps/IPs with fwmark 51820, triggering
-        // Linux reroute (`ip_route_me_harder`) out the physical gateway instead of mvpn0.
         ruleset.push_str("  chain split_route {\n");
         ruleset.push_str("    type route hook output priority mangle; policy accept;\n");
-        if split_cgroup_ready {
-            ruleset.push_str(&format!(
-                "    socket cgroupv2 level 1 \"{SPLIT_CGROUP_NAME}\" meta mark set {FWMARK}\n"
-            ));
+        match split_mode {
+            SplitCgroupMode::NetCls => {
+                ruleset.push_str(&format!(
+                    "    meta cgroup 0x{SPLIT_NET_CLS_CLASSID:08x} meta mark set {FWMARK}\n"
+                ));
+            }
+            SplitCgroupMode::CgroupV2 => {
+                ruleset.push_str(&format!(
+                    "    socket cgroupv2 level 1 \"{SPLIT_CGROUP_NAME}\" meta mark set {FWMARK}\n"
+                ));
+            }
+            SplitCgroupMode::None => {}
         }
         if !excl_v4.is_empty() {
             ruleset.push_str(&format!(
@@ -495,8 +619,6 @@ pub fn build_nft_ruleset(
         }
         ruleset.push_str("  }\n");
 
-        // Masquerade any re-routed packet whose socket initially bound the tunnel's 10.x IP
-        // so the physical interface transmits with its real LAN source address.
         if tunnel_v4.parse::<Ipv4Addr>().is_ok() {
             ruleset.push_str("  chain split_nat {\n");
             ruleset.push_str("    type nat hook postrouting priority srcnat; policy accept;\n");
@@ -512,12 +634,10 @@ pub fn build_nft_ruleset(
         ruleset.push_str("    type filter hook output priority 0; policy drop;\n");
         ruleset.push_str("    oifname \"lo\" accept\n");
         if block_ipv6 {
-            // Even when split-tunneling, block IPv6 if IPv6 leak block is active
             ruleset.push_str("    meta nfproto ipv6 oifname != \"lo\" drop\n");
         }
         ruleset.push_str(&format!("    meta mark {FWMARK} accept\n"));
         ruleset.push_str(&format!("    oifname \"{ifname}\" accept\n"));
-        // Allow DHCP renewals so underlying physical link stays alive
         ruleset.push_str("    udp sport 68 udp dport 67 accept\n");
         if allow_lan {
             ruleset.push_str(
@@ -599,7 +719,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn generates_valid_split_tunnel_nft_ruleset() {
+    fn generates_valid_split_tunnel_nft_ruleset_net_cls() {
         let ruleset = build_nft_ruleset(
             "mvpn0",
             "10.101.9.157",
@@ -607,12 +727,12 @@ mod tests {
             true,
             true,
             true,
-            true,
+            SplitCgroupMode::NetCls,
             &["1.1.1.1".into(), "192.168.50.0/24".into()],
             &[],
         );
         assert!(ruleset.contains("type route hook output priority mangle"));
-        assert!(ruleset.contains("socket cgroupv2 level 1 \"multivpn_exclude\" meta mark set 51820"));
+        assert!(ruleset.contains("meta cgroup 0x00133701 meta mark set 51820"));
         assert!(ruleset.contains("ip daddr { 1.1.1.1, 192.168.50.0/24 } meta mark set 51820"));
         assert!(ruleset.contains("ip saddr 10.101.9.157 oifname != \"mvpn0\" oifname != \"lo\" masquerade"));
     }
@@ -620,13 +740,14 @@ mod tests {
     #[test]
     fn parses_valid_and_rejects_malformed_split_ips() {
         let (v4, v6) = parse_excluded_ips(&[
-            "8.8.8.8".into(),
+            "1.1.1.1".into(),
             "10.0.0.0/24".into(),
             "not-an-ip".into(),
-            "2606:4700::/32".into(),
-            "999.999.999.999".into(),
+            "999.1.1.1".into(),
+            "1.2.3.4/99".into(),
+            "2606:4700:4700::1111".into(),
         ]);
-        assert_eq!(v4, vec!["8.8.8.8", "10.0.0.0/24"]);
-        assert_eq!(v6, vec!["2606:4700::/32"]);
+        assert_eq!(v4, vec!["1.1.1.1", "10.0.0.0/24"]);
+        assert_eq!(v6, vec!["2606:4700:4700::1111"]);
     }
 }

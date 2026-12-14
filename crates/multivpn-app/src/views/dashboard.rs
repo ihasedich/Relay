@@ -19,9 +19,9 @@ pub fn render_dashboard_hero(app: &mut MultiVpnApp, ui: &mut Ui) {
     let accent = app.accent();
 
     let (status_label, status_color, is_connected, is_connecting) = match &app.connection {
-        ConnectionState::Connected { .. } => ("SECURED CONNECTION", accent, true, false),
-        ConnectionState::Connecting { .. } => ("CONNECTING", ACCENT_CONNECTING, false, true),
-        ConnectionState::Disconnected => ("UNSECURED CONNECTION", ACCENT_UNSECURED, false, false),
+        ConnectionState::Connected { .. } => ("Secured connection", accent, true, false),
+        ConnectionState::Connecting { .. } => ("Connecting", ACCENT_CONNECTING, false, true),
+        ConnectionState::Disconnected => ("Unsecured connection", ACCENT_UNSECURED, false, false),
     };
 
     let active_relay: Option<Relay> = match &app.connection {
@@ -189,13 +189,13 @@ pub fn render_dashboard_hero(app: &mut MultiVpnApp, ui: &mut Ui) {
                         .show(ui, |ui| {
                             ui.set_width((col_w - 26.0).max(220.0));
 
-                            // Card Header: TUNNEL  [Eye toggle]   [Handshake OK · 01:18]
+                            // Card Header: Tunnel  [Eye toggle]   [Handshake OK · 01:18]
                             ui.horizontal(|ui| {
                                 ui.label(
-                                    egui::RichText::new("TUNNEL")
-                                        .size(10.0)
+                                    egui::RichText::new("Tunnel")
+                                        .size(11.5)
                                         .strong()
-                                        .color(TEXT_DIM),
+                                        .color(TEXT_SECONDARY),
                                 );
 
                                 // Quick inline Hide/Show IP toggle button

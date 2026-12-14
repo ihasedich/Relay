@@ -1,7 +1,7 @@
 use crate::app::{MultiVpnApp, Screen};
 use crate::theme::{
     add_centered_singleline, back_button, card_frame, lerp_color, paint_close_icon,
-    paint_plus_icon, paint_refresh_icon, paint_search_icon, toggle_switch_colored,
+    paint_plus_icon, paint_refresh_icon, paint_search_icon, section_heading, toggle_switch_colored,
     truncate_with_ellipsis, with_alpha, ACCENT_SECURED, ACCENT_UNSECURED, BG_CARD_ALT, BG_HOVER,
     BG_INPUT, BORDER_STRONG, BORDER_SUBTLE, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY,
 };
@@ -25,7 +25,7 @@ pub fn render_split_tunnel(app: &mut MultiVpnApp, ui: &mut Ui) {
             left: side_pad as i8,
             right: side_pad as i8,
             top: 10,
-            bottom: 10,
+            bottom: 8,
         })
         .show(ui, |ui| {
             ui.set_width(content_w);
@@ -37,7 +37,7 @@ pub fn render_split_tunnel(app: &mut MultiVpnApp, ui: &mut Ui) {
                 }
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new("Split Tunneling")
+                    egui::RichText::new("Split tunneling")
                         .size(15.0)
                         .strong()
                         .color(TEXT_PRIMARY),
@@ -71,13 +71,20 @@ pub fn render_split_tunnel(app: &mut MultiVpnApp, ui: &mut Ui) {
                     }
                 });
             });
+        });
 
-            ui.add_space(10.0);
-
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin {
+                    left: side_pad as i8,
+                    right: side_pad as i8,
+                    top: 2,
+                    bottom: 14,
+                })
                 .show(ui, |ui| {
-                    let list_w = (ui.available_width() - 6.0).max(220.0);
+                    let list_w = content_w;
                     let inner_w = (list_w - 28.0).max(180.0);
                     ui.set_width(list_w);
 
@@ -121,14 +128,12 @@ pub fn render_split_tunnel(app: &mut MultiVpnApp, ui: &mut Ui) {
                     card_frame().show(ui, |ui| {
                         ui.set_width(inner_w);
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "BYPASSED APPS ({})",
+                            section_heading(
+                                ui,
+                                &format!(
+                                    "Bypassed apps ({})",
                                     app.persisted.settings.excluded_apps.len()
-                                ))
-                                .size(10.0)
-                                .strong()
-                                .color(TEXT_DIM),
+                                ),
                             );
                         });
                         ui.add_space(6.0);
@@ -221,12 +226,7 @@ pub fn render_split_tunnel(app: &mut MultiVpnApp, ui: &mut Ui) {
                     // 3. 1-Click App Picker (Installed + Running Linux Desktop Apps)
                     card_frame().show(ui, |ui| {
                         ui.set_width(inner_w);
-                        ui.label(
-                            egui::RichText::new("ADD APP (1-CLICK)")
-                                .size(10.0)
-                                .strong()
-                                .color(TEXT_DIM),
-                        );
+                        section_heading(ui, "Add application");
                         ui.add_space(6.0);
 
                         // Search bar for apps
@@ -437,12 +437,7 @@ pub fn render_split_tunnel(app: &mut MultiVpnApp, ui: &mut Ui) {
                     // 4. Excluded IP Addresses & Subnets Card
                     card_frame().show(ui, |ui| {
                         ui.set_width(inner_w);
-                        ui.label(
-                            egui::RichText::new("BYPASSED IPS & SUBNETS")
-                                .size(10.0)
-                                .strong()
-                                .color(TEXT_DIM),
-                        );
+                        section_heading(ui, "Bypassed IPs & subnets");
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(
