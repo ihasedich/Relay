@@ -1,0 +1,392 @@
+//! macOS WireGuard tunnel driver (`wireguard-go` utun + UAPI socket + `ifconfig` + `route` +
+//! `scutil`/`networksetup` DNS + `pfctl` Kill Switch & IPv6 leak blocking).
+
+use crate::protocol::TunnelStats;
+use anyhow::{anyhow, Context, Result};
+use relay_core::crypto::decode_wg_key;
+use relay_core::TunnelConfig;
+use std::collections::HashSet;
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::Duration;
+
+pub const DEFAULT_IFACE: &str = "utun";
+const STATE_DIR: &str = "/var/run/relay";
+const IFACE_FILE: &str = "/var/run/relay/active_iface";
+const GW_FILE: &str = "/var/run/relay/orig_gateway";
+const DNS_BACKUP_FILE: &str = "/var/run/relay/orig_dns.json";
+const PF_ANCHOR: &str = "dev.relayvpn";
+
+fn run_cmd(program: &str, args: &[&str]) -> Result<String> {
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .with_context(|| format!("Failed to execute `{program} {}`", args.join(" ")))?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "`{program} {}` failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn run_cmd_ignore_err(program: &str, args: &[&str]) {
+    let _ = Command::new(program)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn find_wireguard_go() -> Option<PathBuf> {
+    for candidate in [
+        "/opt/homebrew/bin/wireguard-go",
+        "/usr/local/bin/wireguard-go",
+        "/usr/bin/wireguard-go",
+    ] {
+        if Path::new(candidate).exists() {
+            return Some(PathBuf::from(candidate));
+        }
+    }
+    Command::new("which")
+        .arg("wireguard-go")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()))
+}
+
+fn current_default_gateway() -> Option<String> {
+    let out = run_cmd("route", &["-n", "get", "default"]).ok()?;
+    for line in out.lines() {
+        let t = line.trim();
+        if let Some(gw) = t.strip_prefix("gateway:") {
+            let gw = gw.trim();
+            if !gw.is_empty() {
+                return Some(gw.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn active_network_services() -> Vec<String> {
+    let Ok(out) = run_cmd("networksetup", &["-listallnetworkservices"]) else {
+        return Vec::new();
+    };
+    out.lines()
+        .skip(1)
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty() && !l.starts_with('*'))
+        .map(|l| l.to_string())
+        .collect()
+}
+
+fn hex_key(bytes: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+fn uapi_request(ifname: &str, payload: &str) -> Result<String> {
+    let sock_path = format!("/var/run/wireguard/{ifname}.sock");
+    let mut stream = UnixStream::connect(&sock_path)
+        .with_context(|| format!("Failed to connect to WireGuard UAPI socket {sock_path}"))?;
+    stream.write_all(payload.as_bytes())?;
+    stream.flush()?;
+
+    let mut reader = BufReader::new(stream);
+    let mut resp = String::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || line == "\n" {
+            break;
+        }
+        resp.push_str(&line);
+    }
+    Ok(resp)
+}
+
+fn pick_free_utun() -> String {
+    for idx in 8..32 {
+        let name = format!("utun{idx}");
+        let sock = format!("/var/run/wireguard/{name}.sock");
+        if !Path::new(&sock).exists() {
+            return name;
+        }
+    }
+    "utun9".to_string()
+}
+
+pub fn teardown_tunnel(_ifname: &str) {
+    // 1. Flush pf anchor
+    run_cmd_ignore_err("pfctl", &["-a", PF_ANCHOR, "-F", "all"]);
+
+    // 2. Restore DNS on network services
+    if let Ok(raw) = fs::read_to_string(DNS_BACKUP_FILE) {
+        if let Ok(saved) = serde_json::from_str::<Vec<(String, Vec<String>)>>(&raw) {
+            for (svc, servers) in saved {
+                if servers.is_empty() {
+                    run_cmd_ignore_err("networksetup", &["-setdnsservers", &svc, "Empty"]);
+                } else {
+                    let mut args = vec!["-setdnsservers".to_string(), svc];
+                    args.extend(servers);
+                    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                    run_cmd_ignore_err("networksetup", &refs);
+                }
+            }
+        }
+        let _ = fs::remove_file(DNS_BACKUP_FILE);
+    }
+
+    // 3. Remove split routes & stop wireguard-go socket
+    run_cmd_ignore_err("route", &["-n", "delete", "-net", "0.0.0.0/1"]);
+    run_cmd_ignore_err("route", &["-n", "delete", "-net", "128.0.0.0/1"]);
+
+    if let Ok(iface) = fs::read_to_string(IFACE_FILE) {
+        let iface = iface.trim();
+        if !iface.is_empty() {
+            let sock = format!("/var/run/wireguard/{iface}.sock");
+            let _ = fs::remove_file(&sock);
+            run_cmd_ignore_err("ifconfig", &[iface, "down"]);
+        }
+        let _ = fs::remove_file(IFACE_FILE);
+    }
+    let _ = fs::remove_file(GW_FILE);
+}
+
+pub fn bring_up_tunnel(cfg: &TunnelConfig, _pinned_pids: &HashSet<u32>) -> Result<TunnelStats> {
+    teardown_tunnel(DEFAULT_IFACE);
+    fs::create_dir_all(STATE_DIR)?;
+
+    let wg_go = find_wireguard_go().ok_or_else(|| {
+        anyhow!("`wireguard-go` not found. Install it with: brew install wireguard-go")
+    })?;
+
+    let orig_gw = current_default_gateway()
+        .ok_or_else(|| anyhow!("Could not determine macOS default gateway"))?;
+    let _ = fs::write(GW_FILE, &orig_gw);
+
+    let utun = pick_free_utun();
+    let _ = fs::write(IFACE_FILE, &utun);
+
+    // 1. Spawn wireguard-go daemon for utun
+    let status = Command::new(&wg_go)
+        .arg(&utun)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .context("Failed to start wireguard-go")?;
+    if !status.success() {
+        return Err(anyhow!("wireguard-go failed to create {utun}"));
+    }
+
+    // Wait briefly for UAPI socket to appear
+    let sock_path = format!("/var/run/wireguard/{utun}.sock");
+    for _ in 0..30 {
+        if Path::new(&sock_path).exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    // 2. Configure WireGuard via UAPI socket (pure Rust, zero `wg` CLI required!)
+    let priv_key = decode_wg_key(&cfg.private_key)?;
+    let peer_key = decode_wg_key(&cfg.peer_public_key)?;
+    let mut uapi = format!(
+        "set=1\nprivate_key={}\nreplace_peers=true\npublic_key={}\nendpoint={}:{}\nallowed_ip=0.0.0.0/0\n",
+        hex_key(&priv_key),
+        hex_key(&peer_key),
+        cfg.endpoint_ip,
+        cfg.endpoint_port
+    );
+    if cfg.address_v6.is_some() {
+        uapi.push_str("allowed_ip=::/0\n");
+    }
+    if cfg.persistent_keepalive > 0 {
+        uapi.push_str(&format!(
+            "persistent_keepalive_interval={}\n",
+            cfg.persistent_keepalive
+        ));
+    }
+    uapi.push('\n');
+
+    let resp = uapi_request(&utun, &uapi)?;
+    if !resp.contains("errno=0") {
+        teardown_tunnel(&utun);
+        return Err(anyhow!("WireGuard UAPI configuration error: {}", resp.trim()));
+    }
+
+    // 3. Configure utun IP & MTU
+    let local_v4 = cfg
+        .address_v4
+        .split('/')
+        .next()
+        .unwrap_or(&cfg.address_v4)
+        .trim();
+    run_cmd(
+        "ifconfig",
+        &[&utun, "inet", local_v4, local_v4, "mtu", &cfg.mtu.to_string(), "up"],
+    )?;
+
+    // 4. Pin WireGuard endpoint host route via original gateway, then route 0/1 + 128/1 via utun
+    let ep_str = cfg.endpoint_ip.to_string();
+    let _ = run_cmd("route", &["-n", "add", "-host", &ep_str, &orig_gw]);
+    run_cmd("route", &["-n", "add", "-net", "0.0.0.0/1", "-interface", &utun])?;
+    run_cmd("route", &["-n", "add", "-net", "128.0.0.0/1", "-interface", &utun])?;
+
+    // 5. Configure DNS on active macOS network services
+    if !cfg.dns_servers.is_empty() {
+        configure_dns_macos(&cfg.dns_servers);
+    }
+
+    // 6. Apply pf kill switch + IP split-tunnel bypass routes
+    apply_firewall_and_split(cfg, &utun, _pinned_pids)?;
+
+    query_stats(&utun)
+}
+
+fn configure_dns_macos(dns_servers: &[IpAddr]) {
+    let services = active_network_services();
+    let mut backup: Vec<(String, Vec<String>)> = Vec::new();
+    let dns_strs: Vec<String> = dns_servers.iter().map(|ip| ip.to_string()).collect();
+
+    for svc in services {
+        let existing = run_cmd("networksetup", &["-getdnsservers", &svc])
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().parse::<IpAddr>().ok().map(|ip| ip.to_string()))
+            .collect();
+        backup.push((svc.clone(), existing));
+
+        let mut args = vec!["-setdnsservers".to_string(), svc];
+        args.extend(dns_strs.clone());
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        run_cmd_ignore_err("networksetup", &refs);
+    }
+
+    if let Ok(json) = serde_json::to_string(&backup) {
+        let _ = fs::write(DNS_BACKUP_FILE, json);
+    }
+}
+
+pub fn apply_firewall_and_split(
+    cfg: &TunnelConfig,
+    ifname: &str,
+    _pinned_pids: &HashSet<u32>,
+) -> Result<()> {
+    let utun = fs::read_to_string(IFACE_FILE)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ifname.to_string());
+
+    // Route excluded IPs/CIDRs out original gateway
+    if cfg.split_tunnel_enabled {
+        if let Ok(gw) = fs::read_to_string(GW_FILE) {
+            let gw = gw.trim();
+            for raw in &cfg.split_tunnel_ips {
+                let s = raw.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                if s.contains('/') {
+                    run_cmd_ignore_err("route", &["-n", "add", "-net", s, gw]);
+                } else if s.parse::<Ipv4Addr>().is_ok() {
+                    run_cmd_ignore_err("route", &["-n", "add", "-host", s, gw]);
+                }
+            }
+        }
+    }
+
+    run_cmd_ignore_err("pfctl", &["-a", PF_ANCHOR, "-F", "all"]);
+    if !cfg.kill_switch && !cfg.block_ipv6 {
+        return Ok(());
+    }
+
+    let mut pf = String::new();
+    if cfg.kill_switch {
+        pf.push_str("pass quick on lo0 all\n");
+        pf.push_str(&format!("pass quick on {utun} all\n"));
+        pf.push_str(&format!(
+            "pass out quick proto udp to {} port {}\n",
+            cfg.endpoint_ip, cfg.endpoint_port
+        ));
+        if cfg.allow_lan {
+            pf.push_str("pass quick to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }\n");
+        }
+        if cfg.split_tunnel_enabled {
+            for ip in &cfg.split_tunnel_ips {
+                let s = ip.trim();
+                if !s.is_empty() {
+                    pf.push_str(&format!("pass out quick to {s}\n"));
+                }
+            }
+        }
+        pf.push_str("block drop out all\n");
+    } else if cfg.block_ipv6 {
+        pf.push_str("pass quick on lo0 all\n");
+        pf.push_str("block drop out inet6 all\n");
+    }
+
+    let mut child = Command::new("pfctl")
+        .args(["-a", PF_ANCHOR, "-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn pfctl")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(pf.as_bytes())?;
+    }
+    let _ = child.wait_with_output();
+    run_cmd_ignore_err("pfctl", &["-e"]);
+    Ok(())
+}
+
+pub fn sync_excluded_binaries(_binaries: &[String], _pinned_pids: &HashSet<u32>) {}
+
+pub fn exclude_pid_in_cgroup(_pid: u32) -> Result<()> {
+    Ok(())
+}
+
+pub fn query_stats(ifname: &str) -> Result<TunnelStats> {
+    let utun = fs::read_to_string(IFACE_FILE)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ifname.to_string());
+
+    let Ok(resp) = uapi_request(&utun, "get=1\n\n") else {
+        return Ok(TunnelStats::default());
+    };
+    let mut rx_bytes = 0u64;
+    let mut tx_bytes = 0u64;
+    let mut handshake = 0u64;
+    for line in resp.lines() {
+        if let Some(v) = line.strip_prefix("rx_bytes=") {
+            rx_bytes = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("tx_bytes=") {
+            tx_bytes = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("last_handshake_time_sec=") {
+            handshake = v.trim().parse().unwrap_or(0);
+        }
+    }
+    Ok(TunnelStats {
+        active: true,
+        interface_name: utun,
+        rx_bytes,
+        tx_bytes,
+        last_handshake_epoch_secs: handshake,
+    })
+}

@@ -1,101 +1,111 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 220" width="880" height="220" role="img" aria-label="MultiVPN — Unified Mullvad &amp; Private Internet Access WireGuard Client">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="Relay — Unified WireGuard Client for Mullvad and PIA">
   <defs>
-    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#0B0D13"/>
-      <stop offset="55%" stop-color="#0E1119"/>
-      <stop offset="100%" stop-color="#0A0B0F"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090A0D"/>
+      <stop offset="55%" stop-color="#0D1017"/>
+      <stop offset="100%" stop-color="#090B0F"/>
     </linearGradient>
-    <radialGradient id="emeraldGlow" cx="22%" cy="50%" r="42%">
+
+    <radialGradient id="emeraldGlow" cx="26%" cy="50%" r="42%">
       <stop offset="0%" stop-color="#2CC873" stop-opacity="0.22"/>
-      <stop offset="55%" stop-color="#2CC873" stop-opacity="0.06"/>
+      <stop offset="45%" stop-color="#2CC873" stop-opacity="0.06"/>
       <stop offset="100%" stop-color="#2CC873" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="goldGlow" cx="85%" cy="22%" r="38%">
-      <stop offset="0%" stop-color="#E6B654" stop-opacity="0.11"/>
-      <stop offset="100%" stop-color="#E6B654" stop-opacity="0"/>
+
+    <radialGradient id="goldGlow" cx="78%" cy="48%" r="44%">
+      <stop offset="0%" stop-color="#E6B654" stop-opacity="0.14"/>
+      <stop offset="50%" stop-color="#449CF8" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#090A0D" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="shieldFill" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#2CC873" stop-opacity="0.34"/>
-      <stop offset="100%" stop-color="#145834" stop-opacity="0.22"/>
+
+    <linearGradient id="shieldStroke" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#42D282"/>
+      <stop offset="100%" stop-color="#249E5B"/>
     </linearGradient>
-    <linearGradient id="accentLine" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#2CC873" stop-opacity="0"/>
-      <stop offset="30%" stop-color="#2CC873" stop-opacity="0.7"/>
-      <stop offset="70%" stop-color="#E6B654" stop-opacity="0.55"/>
-      <stop offset="100%" stop-color="#E6B654" stop-opacity="0"/>
+
+    <linearGradient id="shieldFill" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2CC873" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#2CC873" stop-opacity="0.06"/>
     </linearGradient>
-    <pattern id="dots" x="0" y="0" width="24" height="24" patternUnits="userSpaceOnUse">
-      <circle cx="2" cy="2" r="1" fill="#4E5978" fill-opacity="0.22"/>
+
+    <pattern id="dots" x="0" y="0" width="28" height="28" patternUnits="userSpaceOnUse">
+      <circle cx="14" cy="14" r="1.05" fill="#5C6888" fill-opacity="0.22"/>
     </pattern>
-    <clipPath id="cardClip">
-      <rect x="1" y="1" width="878" height="218" rx="18"/>
+
+    <radialGradient id="dotMaskGrad" cx="30%" cy="50%" r="60%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.9"/>
+      <stop offset="65%" stop-color="#ffffff" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <mask id="dotMask">
+      <rect width="1200" height="340" fill="url(#dotMaskGrad)"/>
+    </mask>
+
+    <clipPath id="frameClip">
+      <rect x="0.5" y="0.5" width="1199" height="339" rx="18"/>
     </clipPath>
   </defs>
 
-  <g clip-path="url(#cardClip)">
-    <!-- Base obsidian canvas -->
-    <rect width="880" height="220" fill="url(#bg)"/>
-    <rect width="880" height="220" fill="url(#dots)"/>
-    <rect width="880" height="220" fill="url(#emeraldGlow)"/>
-    <rect width="880" height="220" fill="url(#goldGlow)"/>
+  <g clip-path="url(#frameClip)">
+    <!-- Deep obsidian backdrop -->
+    <rect width="1200" height="340" fill="url(#bg)"/>
+    <rect width="1200" height="340" fill="url(#dots)" mask="url(#dotMask)"/>
+    <rect width="1200" height="340" fill="url(#emeraldGlow)"/>
+    <rect width="1200" height="340" fill="url(#goldGlow)"/>
 
-    <!-- Subtle radar rings behind shield -->
-    <g fill="none" stroke="#2CC873">
-      <circle cx="150" cy="110" r="56" stroke-opacity="0.30" stroke-width="1.4"/>
-      <circle cx="150" cy="110" r="82" stroke-opacity="0.14" stroke-width="1.1"/>
-      <circle cx="150" cy="110" r="112" stroke-opacity="0.07" stroke-width="1"/>
+    <!-- Centered hairline radar rings around the Relay emblem (290, 170) -->
+    <g transform="translate(290, 170)" fill="none">
+      <circle r="76" stroke="#2CC873" stroke-opacity="0.24" stroke-width="1"/>
+      <circle r="134" stroke="#2CC873" stroke-opacity="0.15" stroke-width="1"/>
+      <circle r="204" stroke="#2CC873" stroke-opacity="0.09" stroke-width="1"/>
+      <circle r="286" stroke="#5C6888" stroke-opacity="0.08" stroke-width="1"/>
+
+      <!-- Cardinal instrument ticks on r=134 -->
+      <line x1="129" y1="0" x2="139" y2="0" stroke="#2CC873" stroke-opacity="0.48" stroke-width="1.2"/>
+      <line x1="-139" y1="0" x2="-129" y2="0" stroke="#2CC873" stroke-opacity="0.48" stroke-width="1.2"/>
+      <line x1="0" y1="129" x2="0" y2="139" stroke="#2CC873" stroke-opacity="0.48" stroke-width="1.2"/>
+      <line x1="0" y1="-139" x2="0" y2="-129" stroke="#2CC873" stroke-opacity="0.48" stroke-width="1.2"/>
+
+      <!-- Outer breathing ring -->
+      <circle r="52" stroke="#2CC873" stroke-opacity="0.55" stroke-width="1.5"/>
+      <!-- Inner badge disc -->
+      <circle r="37" fill="#2CC873" fill-opacity="0.18" stroke="#2CC873" stroke-opacity="0.42" stroke-width="1"/>
+      <!-- Shield polygon -->
+      <polygon
+        points="0,-22 18,-12.8 15.8,5.5 0,22 -15.8,5.5 -18,-12.8"
+        fill="url(#shieldFill)"
+        stroke="url(#shieldStroke)"
+        stroke-width="2.4"
+        stroke-linejoin="round"/>
     </g>
 
-    <!-- Stylized abstract map arcs on far right -->
-    <g fill="none" stroke="#445070" stroke-opacity="0.22" stroke-width="1.1">
-      <path d="M 610 215 Q 690 120 875 135"/>
-      <path d="M 650 220 Q 735 75 880 65"/>
-      <path d="M 560 0 Q 670 85 880 25"/>
-      <circle cx="775" cy="92" r="4" fill="#2CC873" fill-opacity="0.85" stroke="none"/>
-      <circle cx="775" cy="92" r="12" stroke="#2CC873" stroke-opacity="0.35" stroke-width="1.2"/>
-      <circle cx="775" cy="92" r="22" stroke="#2CC873" stroke-opacity="0.14" stroke-width="1"/>
-      <circle cx="826" cy="54" r="2.5" fill="#E6B654" fill-opacity="0.7" stroke="none"/>
-      <path d="M 775 92 Q 800 66 826 54" stroke="#2CC873" stroke-opacity="0.35" stroke-dasharray="3 4"/>
+    <!-- Right-side typography block -->
+    <g transform="translate(410, 118)">
+      <!-- Provider status pills -->
+      <g>
+        <rect x="0" y="-28" width="96" height="22" rx="6" fill="#282113" stroke="#E6B654" stroke-opacity="0.45" stroke-width="1"/>
+        <circle cx="14" cy="-17" r="3.2" fill="#E6B654"/>
+        <text x="24" y="-13" fill="#E6B654" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="11" font-weight="600" letter-spacing="0.3">Mullvad</text>
+
+        <rect x="106" y="-28" width="66" height="22" rx="6" fill="#11281D" stroke="#42D282" stroke-opacity="0.45" stroke-width="1"/>
+        <circle cx="120" cy="-17" r="3.2" fill="#42D282"/>
+        <text x="130" y="-13" fill="#42D282" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="11" font-weight="600" letter-spacing="0.3">PIA</text>
+
+        <rect x="182" y="-28" width="170" height="22" rx="6" fill="#151822" stroke="#343B50" stroke-width="1"/>
+        <text x="267" y="-13" text-anchor="middle" fill="#949CB2" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="11" font-weight="500">Linux · macOS · Windows</text>
+      </g>
+
+      <!-- Main Wordmark -->
+      <text x="0" y="54" fill="#F2F4F8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="68" font-weight="700" letter-spacing="-2.2">Relay</text>
+
+      <!-- Tagline -->
+      <text x="2" y="92" fill="#949CB2" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="19" font-weight="400">Unified native WireGuard client for Mullvad &amp; Private Internet Access.</text>
+
+      <!-- Subtle technical meta line -->
+      <text x="2" y="124" fill="#5C6378" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, monospace" font-size="12.5">pure-rust · netlink / wireguard-go / wireguardnt · split tunneling · zero-prompt daemon</text>
     </g>
-
-    <!-- Hero Shield Emblem -->
-    <circle cx="150" cy="110" r="42" fill="#2CC873" fill-opacity="0.14"/>
-    <path d="M 150 74 L 179 89 L 175 119 C 173 133 163 142 150 148 C 137 142 127 133 125 119 L 121 89 Z"
-          fill="url(#shieldFill)" stroke="#2CC873" stroke-width="2.6" stroke-linejoin="round"/>
-    <path d="M 139 111 L 147 119 L 163 101"
-          fill="none" stroke="#F2F4F8" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
-
-    <!-- Typography -->
-    <text x="236" y="96" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
-          font-size="44" font-weight="800" letter-spacing="3" fill="#F2F4F8">MULTIVPN</text>
-    <text x="238" y="128" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif"
-          font-size="15.5" font-weight="400" fill="#949CB2">Unified Linux Kernel WireGuard Client for Mullvad &amp; Private Internet Access</text>
-
-    <!-- Provider & Feature Pills -->
-    <g font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="11.5" font-weight="600">
-      <!-- Mullvad Pill -->
-      <rect x="238" y="148" width="96" height="26" rx="7" fill="#282113" stroke="#E6B654" stroke-opacity="0.5" stroke-width="1"/>
-      <circle cx="253" cy="161" r="3.5" fill="#E6B654"/>
-      <text x="264" y="165" fill="#E6B654">MULLVAD</text>
-
-      <!-- PIA Pill -->
-      <rect x="344" y="148" width="64" height="26" rx="7" fill="#11281D" stroke="#42D282" stroke-opacity="0.5" stroke-width="1"/>
-      <circle cx="359" cy="161" r="3.5" fill="#42D282"/>
-      <text x="370" y="165" fill="#42D282">PIA</text>
-
-      <!-- Pure Rust Netlink Pill -->
-      <rect x="418" y="148" width="132" height="26" rx="7" fill="#151823" stroke="#343B50" stroke-width="1"/>
-      <text x="484" y="165" text-anchor="middle" fill="#C2CADF">Kernel WireGuard</text>
-
-      <!-- Split Tunnel Pill -->
-      <rect x="560" y="148" width="112" height="26" rx="7" fill="#151823" stroke="#343B50" stroke-width="1"/>
-      <text x="616" y="165" text-anchor="middle" fill="#C2CADF">Split Tunneling</text>
-    </g>
-
-    <!-- Bottom accent shimmer line -->
-    <rect x="40" y="217" width="800" height="2" fill="url(#accentLine)"/>
   </g>
 
   <!-- Crisp outer border -->
-  <rect x="1" y="1" width="878" height="218" rx="18" fill="none" stroke="#1F2330" stroke-width="1.5"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="338.5" rx="18" fill="none" stroke="#1F2330" stroke-width="1.5"/>
 </svg>
