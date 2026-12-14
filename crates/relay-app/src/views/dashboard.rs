@@ -51,30 +51,30 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 if card_cfg.show_speeds || card_cfg.show_totals {
                     rows += 1.3;
                 }
-                195.0 + rows * 25.0
+                238.0 + rows * 25.0
             } else {
-                190.0
+                232.0
             }
         }
-        ConnectionState::Connecting { .. } => 235.0,
+        ConnectionState::Connecting { .. } => 278.0,
         ConnectionState::Disconnected => {
             if active_relay.is_some() {
-                188.0
+                232.0
             } else {
-                172.0
+                210.0
             }
         }
     };
     let top_pad = ((available.height() - content_h) * 0.44).max(16.0);
     let col_w = (available.width() - 32.0).clamp(240.0, 420.0);
 
-    // Exact content rect starting right at the shield's top pixel so `shield_center` is
-    // mathematically identical (0.0px drift) between background rings/glow and the shield widget.
+    // Exact content rect starting right at the medallion's top pixel so `shield_center` is
+    // mathematically identical (0.0px drift) between background rings/glow and the medallion.
     let content_rect = Rect::from_min_max(
         Pos2::new(available.left(), available.top() + top_pad),
         available.max,
     );
-    let shield_center = Pos2::new(content_rect.center().x, content_rect.top() + 44.0);
+    let shield_center = Pos2::new(content_rect.center().x, content_rect.top() + 52.0);
 
     // Paint customizable obsidian background anchored directly on `shield_center`
     paint_dashboard_background(
@@ -89,46 +89,85 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
     );
 
     let mut toggle_hide_ips = false;
+    let mut medallion_clicked = false;
+    let mut open_locations = false;
 
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_rect), |ui| {
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
-            // 1. Clean animated shield emblem — exact center matches `shield_center`
-            let (shield_rect, _) = ui.allocate_exact_size(Vec2::new(88.0, 88.0), Sense::hover());
+            // 1. Interactive machined obsidian medallion — exact center matches `shield_center`
+            let (shield_rect, shield_resp) =
+                ui.allocate_exact_size(Vec2::new(104.0, 104.0), Sense::click());
+            let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+                shield_resp.id.with("h"),
+                shield_resp.hovered(),
+                0.15,
+            ));
+            let down = shield_resp.is_pointer_button_down_on();
+            let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+                shield_resp.id.with("p"),
+                down,
+                if down { 0.06 } else { 0.16 },
+            ));
             paint_shield_emblem_animated(
                 ui.painter(),
                 shield_rect.center(),
                 status_color,
+                accent,
                 is_connected,
                 is_connecting,
+                hover_t,
+                press_t,
+                time,
+            );
+            let shield_tip = if is_connected {
+                "Click to disconnect"
+            } else if is_connecting {
+                "Click to cancel"
+            } else {
+                "Click to secure connection"
+            };
+            if shield_resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(shield_tip)
+                .clicked()
+            {
+                medallion_clicked = true;
+            }
+
+            ui.add_space(14.0);
+
+            // 2. Frosted status capsule pill
+            paint_centered_status_row(
+                ui,
+                status_label,
+                status_color,
+                is_connected || is_connecting,
                 time,
             );
 
-            ui.add_space(12.0);
+            ui.add_space(14.0);
 
-            // 2. Pixel-perfect centered Status Pill
-            paint_centered_status_row(ui, status_label, status_color);
-
-            ui.add_space(6.0);
-
-            // 3. Location title + city + provider badge
+            // 3. Location title + tight city lockup + interactive server metadata pill
             if let Some(relay) = &active_relay {
                 ui.label(
                     egui::RichText::new(&relay.country_name)
-                        .size(26.0)
+                        .size(30.0)
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
                 if !relay.city.is_empty() && !relay.city.eq_ignore_ascii_case(&relay.country_name) {
-                    ui.add_space(1.0);
+                    ui.add_space(2.0);
                     ui.label(
                         egui::RichText::new(&relay.city)
-                            .size(15.5)
+                            .size(14.5)
                             .color(TEXT_SECONDARY),
                     );
                 }
 
-                ui.add_space(7.0);
-                paint_centered_provider_host(ui, relay.provider, &relay.display_label);
+                ui.add_space(10.0);
+                if paint_centered_provider_host(ui, relay.provider, &relay.display_label) {
+                    open_locations = true;
+                }
             } else if !app.persisted.has_any_account() {
                 ui.label(
                     egui::RichText::new("Ready to connect")
@@ -410,6 +449,28 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
         app.persisted.settings.hide_ips = !app.persisted.settings.hide_ips;
         app.save_state();
     }
+    if open_locations {
+        app.navigate(Screen::Locations);
+    } else if medallion_clicked {
+        match &app.connection {
+            ConnectionState::Connected { .. } | ConnectionState::Connecting { .. } => {
+                app.disconnect();
+            }
+            ConnectionState::Disconnected => {
+                if !app.persisted.has_any_account() {
+                    app.navigate(Screen::Accounts);
+                } else if let Some(relay) = active_relay {
+                    if app.persisted.is_logged_in(relay.provider) {
+                        app.connect_to_relay(relay);
+                    } else {
+                        app.navigate(Screen::Accounts);
+                    }
+                } else {
+                    app.navigate(Screen::Locations);
+                }
+            }
+        }
+    }
 }
 
 /// Renders the bottom action dock inside its own TopBottomPanel, strictly centered at ANY
@@ -617,58 +678,139 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
     });
 }
 
-fn paint_centered_status_row(ui: &mut Ui, label: &str, color: Color32) {
+fn paint_centered_status_row(
+    ui: &mut Ui,
+    label: &str,
+    color: Color32,
+    live_pulse: bool,
+    time: f64,
+) {
     let font = FontId::new(11.5, FontFamily::Proportional);
+    let text_col = lerp_color(TEXT_PRIMARY, color, 0.72);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), font, color);
-    let dot_d = 7.0;
-    let gap = 7.0;
-    let total_w = dot_d + gap + galley.size().x;
-    let row_h = galley.size().y.max(16.0);
+        .layout_no_wrap(label.to_string(), font, text_col);
+    let dot_d = 6.0;
+    let gap = 7.5;
+    let pad_l = 10.5;
+    let pad_r = 12.0;
+    let total_w = pad_l + dot_d + gap + galley.size().x + pad_r;
+    let row_h = 24.0;
 
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, row_h), Sense::hover());
     if ui.is_rect_visible(rect) {
-        let dot_center = Pos2::new(rect.left() + dot_d * 0.5, rect.center().y);
+        let pill_bg = with_alpha(lerp_color(BG_CARD, color, 0.08), 228);
+        let pill_border = with_alpha(color, if live_pulse { 82 } else { 58 });
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(12),
+            pill_bg,
+            Stroke::new(1.0_f32, pill_border),
+            StrokeKind::Inside,
+        );
+
+        let dot_center = Pos2::new(rect.left() + pad_l + dot_d * 0.5, rect.center().y);
+        let halo_r = if live_pulse {
+            let p = ((time * 2.2).sin() as f32) * 0.5 + 0.5;
+            4.8 + p * 1.4
+        } else {
+            4.8
+        };
+        ui.painter()
+            .circle_filled(dot_center, halo_r, with_alpha(color, 44));
         ui.painter().circle_filled(dot_center, dot_d * 0.5, color);
+
         let text_pos = Pos2::new(
-            rect.left() + dot_d + gap,
+            rect.left() + pad_l + dot_d + gap,
             rect.center().y - galley.size().y * 0.5,
         );
-        ui.painter().galley(text_pos, galley, color);
+        ui.painter().galley(text_pos, galley, text_col);
     }
 }
 
-fn paint_centered_provider_host(ui: &mut Ui, provider: Provider, host: &str) {
-    let font = FontId::new(12.0, FontFamily::Monospace);
+/// Interactive frosted server metadata capsule (`[PIA] | de_berlin #1 >`).
+/// Returns `true` when clicked to jump straight to Locations.
+fn paint_centered_provider_host(ui: &mut Ui, provider: Provider, host: &str) -> bool {
+    let font = FontId::new(11.5, FontFamily::Monospace);
     let galley = ui
         .painter()
         .layout_no_wrap(host.to_string(), font, TEXT_SECONDARY);
     let badge_w = if provider.short_tag().len() <= 2 {
-        28.0
+        26.0
     } else {
-        32.0
+        30.0
     };
-    let badge_h: f32 = 18.0;
-    let gap = 8.0;
-    let total_w = badge_w + gap + galley.size().x;
-    let row_h = badge_h.max(galley.size().y);
+    let badge_h: f32 = 17.0;
+    let pad_l = 6.0;
+    let div_gap = 8.0;
+    let chev_w = 10.0;
+    let pad_r = 9.0;
+    let total_w = pad_l + badge_w + div_gap + 1.0 + div_gap + galley.size().x + 6.0 + chev_w + pad_r;
+    let row_h = 28.0;
 
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, row_h), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, row_h), Sense::click());
     if ui.is_rect_visible(rect) {
-        let (fg, bg) = theme::provider_colors(provider);
+        let hover_t = ease_out_quint(
+            ui.ctx()
+                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14),
+        );
+        let down = resp.is_pointer_button_down_on();
+        let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            down,
+            if down { 0.06 } else { 0.14 },
+        ));
+        let draw_rect =
+            Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.024 * press_t));
+        let bg = with_alpha(lerp_color(BG_CARD, BG_HOVER, hover_t), 216);
+        let border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t);
+        ui.painter().rect(
+            draw_rect,
+            CornerRadius::same(9),
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+
+        let (fg, pbg) = theme::provider_colors(provider);
         let badge_rect = Rect::from_center_size(
-            Pos2::new(rect.left() + badge_w * 0.5, rect.center().y),
+            Pos2::new(draw_rect.left() + pad_l + badge_w * 0.5, draw_rect.center().y),
             Vec2::new(badge_w, badge_h),
         );
-        paint_provider_badge_at(ui.painter(), badge_rect, provider, fg, bg);
+        paint_provider_badge_at(ui.painter(), badge_rect, provider, fg, pbg);
 
-        let text_pos = Pos2::new(
-            badge_rect.right() + gap,
-            rect.center().y - galley.size().y * 0.5,
+        let div_x = badge_rect.right() + div_gap;
+        ui.painter().line_segment(
+            [
+                Pos2::new(div_x, draw_rect.center().y - 6.0),
+                Pos2::new(div_x, draw_rect.center().y + 6.0),
+            ],
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
         );
-        ui.painter().galley(text_pos, galley, TEXT_SECONDARY);
+
+        let text_col = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t * 0.75);
+        let text_pos = Pos2::new(
+            div_x + 1.0 + div_gap,
+            draw_rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, text_col);
+
+        let chev_center = Pos2::new(
+            draw_rect.right() - pad_r - chev_w * 0.35 + hover_t * 1.6,
+            draw_rect.center().y,
+        );
+        paint_chevron(
+            ui.painter(),
+            chev_center,
+            3.6,
+            0.0,
+            lerp_color(TEXT_DIM, TEXT_PRIMARY, hover_t),
+        );
     }
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Change server location")
+        .clicked()
 }
 
 fn switch_location_button(ui: &mut Ui, selected: Option<&Relay>) -> egui::Response {

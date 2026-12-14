@@ -793,12 +793,12 @@ fn paint_topo_grid(
                 continue;
             }
             let dist = ((x - shield_center.x).hypot(y - shield_center.y)).max(0.0);
-            // Keep dots clear of the immediate shield badge area, fade gently toward viewport edges
-            if dist < 50.0 {
+            // Keep dots clear of the immediate medallion area, fade gently toward viewport edges
+            if dist < 58.0 {
                 continue;
             }
             let edge_fade = (1.0 - (dist / max_fade_r).powf(1.6)).clamp(0.0, 1.0);
-            let inner_fade = ((dist - 50.0) / 36.0).clamp(0.0, 1.0);
+            let inner_fade = ((dist - 58.0) / 36.0).clamp(0.0, 1.0);
             let alpha = (edge_fade * inner_fade * 34.0) as u8;
             if alpha >= 4 {
                 let col_c = if connected && dist < 190.0 {
@@ -812,7 +812,7 @@ fn paint_topo_grid(
     }
 
     // 3. Four crisp hairline radar rings starting cleanly outside the shield emblem, dead-centered
-    const RADII: [f32; 4] = [74.0, 134.0, 206.0, 290.0];
+    const RADII: [f32; 4] = [78.0, 138.0, 210.0, 294.0];
     const ALPHAS: [u8; 4] = [28, 19, 12, 7];
     for (&r, &base_a) in RADII.iter().zip(ALPHAS.iter()) {
         let a = if connected {
@@ -1442,61 +1442,421 @@ pub fn paint_plus_icon(painter: &egui::Painter, center: Pos2, r: f32, color: Col
     );
 }
 
-/// Large dashboard hero shield emblem with subtle inner depth, crisp ring & connecting spinner arc.
+/// GPU-interpolated vertical gradient circle (gives anodized obsidian glass depth).
+fn paint_vertical_gradient_disc(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    top_color: Color32,
+    bottom_color: Color32,
+) {
+    const SEGMENTS: usize = 48;
+    let mut mesh = egui::Mesh::default();
+    let mid_color = lerp_color(top_color, bottom_color, 0.52);
+    mesh.colored_vertex(center, mid_color);
+
+    for s in 0..SEGMENTS {
+        let ang = (s as f32 / SEGMENTS as f32) * TAU;
+        let dy = ang.sin(); // -1.0 at top, +1.0 at bottom
+        let t = (dy * 0.5 + 0.5).clamp(0.0, 1.0);
+        let col = lerp_color(top_color, bottom_color, t);
+        mesh.colored_vertex(
+            Pos2::new(center.x + ang.cos() * radius, center.y + dy * radius),
+            col,
+        );
+    }
+    for s in 0..SEGMENTS {
+        let next = (s + 1) % SEGMENTS;
+        mesh.add_triangle(0, 1 + s as u32, 1 + next as u32);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
+fn eval_cubic(p0: Pos2, p1: Pos2, p2: Pos2, p3: Pos2, t: f32) -> Pos2 {
+    let u = 1.0 - t;
+    let u2 = u * u;
+    let t2 = t * t;
+    Pos2::new(
+        u2 * u * p0.x + 3.0 * u2 * t * p1.x + 3.0 * u * t2 * p2.x + t2 * t * p3.x,
+        u2 * u * p0.y + 3.0 * u2 * t * p1.y + 3.0 * u * t2 * p2.y + t2 * t * p3.y,
+    )
+}
+
+/// Sculpted curved heraldic shield (smooth Bézier flanks, subtle vertical gradient fill).
+fn paint_sculpted_shield(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    stroke_color: Color32,
+    fill_top: Color32,
+    fill_bottom: Color32,
+) {
+    let pt = |x: f32, y: f32| Pos2::new(center.x + x * radius, center.y + y * radius);
+
+    let top = pt(0.0, -0.96);
+    let r_shoulder = pt(0.80, -0.62);
+    let bottom = pt(0.0, 0.98);
+    let l_shoulder = pt(-0.80, -0.62);
+
+    let mut outline: Vec<Pos2> = Vec::with_capacity(40);
+    // Top-right gentle arch
+    for i in 0..8 {
+        let t = i as f32 / 8.0;
+        outline.push(eval_cubic(
+            top,
+            pt(0.28, -0.92),
+            pt(0.62, -0.78),
+            r_shoulder,
+            t,
+        ));
+    }
+    // Right curved flank down to bottom apex
+    for i in 0..12 {
+        let t = i as f32 / 12.0;
+        outline.push(eval_cubic(
+            r_shoulder,
+            pt(0.82, 0.08),
+            pt(0.56, 0.66),
+            bottom,
+            t,
+        ));
+    }
+    // Left curved flank back up to left shoulder
+    for i in 0..12 {
+        let t = i as f32 / 12.0;
+        outline.push(eval_cubic(
+            bottom,
+            pt(-0.56, 0.66),
+            pt(-0.82, 0.08),
+            l_shoulder,
+            t,
+        ));
+    }
+    // Top-left gentle arch back to crest
+    for i in 0..8 {
+        let t = i as f32 / 8.0;
+        outline.push(eval_cubic(
+            l_shoulder,
+            pt(-0.62, -0.78),
+            pt(-0.28, -0.92),
+            top,
+            t,
+        ));
+    }
+
+    // Smooth vertical gradient fill via GPU triangle fan
+    let mut mesh = egui::Mesh::default();
+    let mid_fill = lerp_color(fill_top, fill_bottom, 0.48);
+    mesh.colored_vertex(center, mid_fill);
+    for &p in &outline {
+        let t = (((p.y - (center.y - radius)) / (2.0 * radius))).clamp(0.0, 1.0);
+        mesh.colored_vertex(p, lerp_color(fill_top, fill_bottom, t));
+    }
+    let n = outline.len() as u32;
+    for i in 0..n {
+        mesh.add_triangle(0, 1 + i, 1 + ((i + 1) % n));
+    }
+    painter.add(egui::Shape::mesh(mesh));
+
+    // Crisp vector stroke
+    outline.push(outline[0]);
+    painter.add(egui::Shape::line(outline, Stroke::new(1.7_f32, stroke_color)));
+}
+
+/// Interactive machined obsidian-glass medallion with precision instrument dial,
+/// specular top rim, smooth radial aura, and sculpted curved Relay shield.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_shield_emblem_animated(
     painter: &egui::Painter,
     center: Pos2,
-    accent: Color32,
+    status_color: Color32,
+    theme_accent: Color32,
     connected: bool,
     connecting: bool,
+    hover_t: f32,
+    press_t: f32,
     time: f64,
 ) {
-    let pulse = ((time * 1.4).sin() as f32) * 0.5 + 0.5;
-    let outer_r = if connected {
-        38.0 + pulse * 2.0
-    } else {
-        38.0
-    };
-    let ring_alpha = if connected {
-        (82.0 + pulse * 40.0) as u8
-    } else {
-        65
-    };
-    painter.circle_stroke(
-        center,
-        outer_r,
-        Stroke::new(1.4_f32, with_alpha(accent, ring_alpha)),
-    );
+    let pulse = ((time * 1.35).sin() as f32) * 0.5 + 0.5;
+    let scale = 1.0 + 0.024 * hover_t - 0.042 * press_t;
+    let dial_r = 46.0 * scale;
+    let disc_r = 35.5 * scale;
 
-    if connecting {
-        let start = (time as f32) * 3.4;
-        let sweep = PI * 0.9;
-        let segs = 24;
-        let mut pts = Vec::with_capacity(segs + 1);
-        for i in 0..=segs {
-            let a = start + sweep * (i as f32 / segs as f32);
-            pts.push(Pos2::new(
-                center.x + a.cos() * outer_r,
-                center.y + a.sin() * outer_r,
-            ));
-        }
-        painter.add(egui::Shape::line(pts, Stroke::new(2.2_f32, accent)));
+    // 1. Soft GPU radial aura behind the medallion (never muddy red when disconnected)
+    let (aura_col, aura_r, aura_alpha) = if connected {
+        (
+            theme_accent,
+            78.0 * scale,
+            60.0 + pulse * 14.0 + hover_t * 16.0,
+        )
+    } else if connecting {
+        (status_color, 72.0 * scale, 50.0 + pulse * 14.0)
+    } else {
+        (
+            lerp_color(Color32::from_rgb(96, 112, 152), theme_accent, hover_t * 0.72),
+            64.0 * scale,
+            18.0 + hover_t * 26.0,
+        )
+    };
+    paint_smooth_radial_glow(painter, center, aura_r, aura_col, aura_alpha, 2.35);
+
+    // 2. Outer precision instrument bezel & 24 micro dial ticks
+    let track_col = if connected {
+        with_alpha(theme_accent, (52.0 + hover_t * 28.0) as u8)
+    } else if connecting {
+        with_alpha(status_color, 44)
+    } else {
+        lerp_color(
+            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+            with_alpha(theme_accent, 58),
+            hover_t,
+        )
+    };
+    painter.circle_stroke(center, dial_r, Stroke::new(1.0_f32, track_col));
+
+    let tick_base_col = if connected {
+        theme_accent
+    } else if connecting {
+        status_color
+    } else {
+        lerp_color(Color32::from_rgb(165, 176, 204), theme_accent, hover_t * 0.65)
+    };
+    for i in 0..24 {
+        let ang = (i as f32 / 24.0) * TAU;
+        let is_cardinal = i % 6 == 0;
+        let tick_len = if is_cardinal { 3.6 } else { 2.0 } * scale;
+        let a = if is_cardinal {
+            if connected { 72 } else { 36 }
+        } else if connected {
+            34
+        } else {
+            18
+        };
+        let (sa, ca) = ang.sin_cos();
+        let p0 = Pos2::new(center.x + ca * (dial_r - tick_len), center.y + sa * (dial_r - tick_len));
+        let p1 = Pos2::new(center.x + ca * dial_r, center.y + sa * dial_r);
+        painter.line_segment(
+            [p0, p1],
+            Stroke::new(if is_cardinal { 1.15_f32 } else { 0.85_f32 }, with_alpha(tick_base_col, a)),
+        );
     }
 
-    let inner_alpha = if connected { 48 } else { 28 };
-    painter.circle_filled(center, 27.0, with_alpha(accent, inner_alpha));
-    painter.circle_stroke(
-        center,
-        27.0,
-        Stroke::new(1.0_f32, with_alpha(accent, if connected { 92 } else { 52 })),
+    // 3. State ring animation on the dial track
+    if connecting {
+        // Tapered smooth comet spinner + glowing head
+        let head_angle = (time as f32) * 3.6;
+        let sweep = 2.35_f32;
+        let segs = 32;
+        for i in 0..segs {
+            let t0 = i as f32 / segs as f32;
+            let t1 = (i + 1) as f32 / segs as f32;
+            let a0 = head_angle - sweep * (1.0 - t0);
+            let a1 = head_angle - sweep * (1.0 - t1);
+            let alpha = (t1.powf(1.8) * 235.0) as u8;
+            if alpha >= 4 {
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x + a0.cos() * dial_r, center.y + a0.sin() * dial_r),
+                        Pos2::new(center.x + a1.cos() * dial_r, center.y + a1.sin() * dial_r),
+                    ],
+                    Stroke::new(2.1_f32, with_alpha(status_color, alpha)),
+                );
+            }
+        }
+        let head = Pos2::new(
+            center.x + head_angle.cos() * dial_r,
+            center.y + head_angle.sin() * dial_r,
+        );
+        painter.circle_filled(head, 5.2, with_alpha(status_color, 55));
+        painter.circle_filled(head, 2.3, lighten(status_color, 1.25));
+    } else if connected {
+        // Luminous steady accent ring + slowly orbiting specular sheen arc
+        painter.circle_stroke(
+            center,
+            dial_r,
+            Stroke::new(
+                1.35_f32,
+                with_alpha(theme_accent, (88.0 + pulse * 28.0 + hover_t * 24.0) as u8),
+            ),
+        );
+        let orbit = (time as f32) * 0.55;
+        let sweep = 1.25_f32;
+        let segs = 20;
+        for i in 0..segs {
+            let t0 = i as f32 / segs as f32;
+            let t1 = (i + 1) as f32 / segs as f32;
+            let mid = (t0 + t1) * 0.5;
+            let a0 = orbit + (t0 - 0.5) * sweep;
+            let a1 = orbit + (t1 - 0.5) * sweep;
+            let alpha = ((mid * PI).sin().powf(1.4) * 195.0) as u8;
+            if alpha >= 6 {
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x + a0.cos() * dial_r, center.y + a0.sin() * dial_r),
+                        Pos2::new(center.x + a1.cos() * dial_r, center.y + a1.sin() * dial_r),
+                    ],
+                    Stroke::new(1.8_f32, with_alpha(lighten(theme_accent, 1.32), alpha)),
+                );
+            }
+        }
+    } else if hover_t > 0.02 {
+        // Subtle top-lit hover halo inviting click-to-connect
+        let segs = 20;
+        let start = -PI * 0.85;
+        let end = -PI * 0.15;
+        for i in 0..segs {
+            let t0 = i as f32 / segs as f32;
+            let t1 = (i + 1) as f32 / segs as f32;
+            let mid = (t0 + t1) * 0.5;
+            let a0 = start + (end - start) * t0;
+            let a1 = start + (end - start) * t1;
+            let alpha = ((mid * PI).sin() * hover_t * 145.0) as u8;
+            if alpha >= 4 {
+                painter.line_segment(
+                    [
+                        Pos2::new(center.x + a0.cos() * dial_r, center.y + a0.sin() * dial_r),
+                        Pos2::new(center.x + a1.cos() * dial_r, center.y + a1.sin() * dial_r),
+                    ],
+                    Stroke::new(1.6_f32, with_alpha(theme_accent, alpha)),
+                );
+            }
+        }
+    }
+
+    // 4. Floating drop shadow + machined anodized obsidian glass disc
+    painter.circle_filled(
+        Pos2::new(center.x, center.y + 3.2 * scale),
+        disc_r + 1.5,
+        Color32::from_rgba_unmultiplied(0, 0, 0, 96),
     );
-    paint_shield_icon(
-        painter,
-        center,
-        24.0,
-        accent,
-        if connected { 0.30 } else { 0.14 },
-    );
+
+    let disc_top = if connected {
+        lerp_color(Color32::from_rgb(28, 33, 48), theme_accent, 0.20 + hover_t * 0.06)
+    } else if connecting {
+        lerp_color(Color32::from_rgb(28, 33, 48), status_color, 0.15)
+    } else {
+        lerp_color(Color32::from_rgb(28, 32, 46), theme_accent, hover_t * 0.13)
+    };
+    let disc_bottom = Color32::from_rgb(11, 13, 20);
+    paint_vertical_gradient_disc(painter, center, disc_r, disc_top, disc_bottom);
+
+    // Crisp outer disc rim
+    let rim_col = if connected {
+        with_alpha(theme_accent, (125.0 + hover_t * 45.0) as u8)
+    } else if connecting {
+        with_alpha(status_color, 115)
+    } else {
+        lerp_color(
+            Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+            with_alpha(theme_accent, 115),
+            hover_t,
+        )
+    };
+    painter.circle_stroke(center, disc_r, Stroke::new(1.1_f32, rim_col));
+
+    // Specular overhead glass catchlight along the upper rim (-148° to -32°)
+    let spec_segs = 18;
+    let spec_start = -PI * 0.82;
+    let spec_end = -PI * 0.18;
+    let spec_r = disc_r - 0.85;
+    for i in 0..spec_segs {
+        let t0 = i as f32 / spec_segs as f32;
+        let t1 = (i + 1) as f32 / spec_segs as f32;
+        let mid = (t0 + t1) * 0.5;
+        let a0 = spec_start + (spec_end - spec_start) * t0;
+        let a1 = spec_start + (spec_end - spec_start) * t1;
+        let alpha = ((mid * PI).sin() * (56.0 + hover_t * 28.0)) as u8;
+        if alpha >= 4 {
+            painter.line_segment(
+                [
+                    Pos2::new(center.x + a0.cos() * spec_r, center.y + a0.sin() * spec_r),
+                    Pos2::new(center.x + a1.cos() * spec_r, center.y + a1.sin() * spec_r),
+                ],
+                Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(255, 255, 255, alpha)),
+            );
+        }
+    }
+
+    // 5. Sculpted curved Relay shield + crisp state-aware center glyph
+    let shield_r = 15.2 * scale;
+    let (shield_stroke, fill_top, fill_bot) = if connected {
+        (
+            lighten(theme_accent, 1.18),
+            with_alpha(theme_accent, 84),
+            with_alpha(theme_accent, 22),
+        )
+    } else if connecting {
+        (
+            status_color,
+            with_alpha(status_color, 64),
+            with_alpha(status_color, 18),
+        )
+    } else {
+        (
+            lerp_color(
+                Color32::from_rgb(198, 206, 224),
+                lighten(theme_accent, 1.15),
+                hover_t,
+            ),
+            lerp_color(
+                Color32::from_rgba_unmultiplied(210, 220, 240, 26),
+                with_alpha(theme_accent, 48),
+                hover_t,
+            ),
+            Color32::from_rgba_unmultiplied(180, 192, 220, 6),
+        )
+    };
+    paint_sculpted_shield(painter, center, shield_r, shield_stroke, fill_top, fill_bot);
+
+    if connected {
+        // Razor-sharp checkmark inside the illuminated shield
+        let s = scale;
+        let p0 = Pos2::new(center.x - 4.4 * s, center.y + 0.3 * s);
+        let p1 = Pos2::new(center.x - 1.0 * s, center.y + 3.6 * s);
+        let p2 = Pos2::new(center.x + 5.0 * s, center.y - 3.2 * s);
+        let chk = Stroke::new(2.0_f32, Color32::WHITE);
+        painter.line_segment([p0, p1], chk);
+        painter.line_segment([p1, p2], chk);
+    } else if connecting {
+        // Three gentle sequential pulse dots
+        for idx in 0..3 {
+            let phase = ((time * 4.5 - idx as f64 * 0.7).sin() as f32) * 0.5 + 0.5;
+            let dx = (idx as f32 - 1.0) * 4.4 * scale;
+            let a = (95.0 + phase * 160.0) as u8;
+            painter.circle_filled(
+                Pos2::new(center.x + dx, center.y + 0.4 * scale),
+                1.35 * scale,
+                with_alpha(Color32::WHITE, a),
+            );
+        }
+    } else {
+        // Clean geometric power symbol inside the shield (subtle click-to-connect cue)
+        let pr = 4.4 * scale;
+        let p_col = lerp_color(
+            Color32::from_rgb(206, 214, 232),
+            Color32::WHITE,
+            hover_t,
+        );
+        let arc_segs = 14;
+        let a_start = -FRAC_PI_2 + 0.58;
+        let a_end = -FRAC_PI_2 + TAU - 0.58;
+        let mut pts = Vec::with_capacity(arc_segs + 1);
+        for i in 0..=arc_segs {
+            let a = a_start + (a_end - a_start) * (i as f32 / arc_segs as f32);
+            pts.push(Pos2::new(
+                center.x + a.cos() * pr,
+                center.y + 0.8 * scale + a.sin() * pr,
+            ));
+        }
+        painter.add(egui::Shape::line(pts, Stroke::new(1.45_f32, p_col)));
+        painter.line_segment(
+            [
+                Pos2::new(center.x, center.y + 0.8 * scale - pr - 1.2 * scale),
+                Pos2::new(center.x, center.y + 0.8 * scale - 0.6 * scale),
+            ],
+            Stroke::new(1.55_f32, p_col),
+        );
+    }
 }
 
 pub fn format_bytes(bytes: u64) -> String {
