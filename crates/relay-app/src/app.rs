@@ -1,19 +1,20 @@
 use crate::desktop_apps::{scan_installed_apps, spawn_user_app, InstalledApp};
 use crate::theme::{
-    self, apply_obsidian_theme, lerp_color, paint_close_icon, paint_shield_icon,
-    ACCENT_SECURED, ACCENT_SECURED_BG, ACCENT_UNSECURED, ACCENT_UNSECURED_BG,
-    BG_BASE, BG_CARD_ALT, BG_HEADER, BG_HOVER, BORDER_STRONG, BORDER_SUBTLE, MULLVAD_FG, PIA_FG,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    self, apply_obsidian_theme, lerp_color, paint_close_icon, paint_shield_icon, ACCENT_SECURED,
+    ACCENT_SECURED_BG, ACCENT_UNSECURED, ACCENT_UNSECURED_BG, BG_BASE, BG_CARD_ALT, BG_HEADER,
+    BG_HOVER, BORDER_STRONG, BORDER_SUBTLE, MULLVAD_FG, PIA_FG, PROTON_FG, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 use crate::views::{accounts, dashboard, locations, settings, split_tunnel};
 use crate::worker::{BackendBridge, WorkerCmd, WorkerEvent};
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Sense, Stroke,
+    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Sense, Stroke,
     StrokeKind, Ui, Vec2,
 };
 use relay_core::{
     ExcludedApp, MullvadAccountState, MullvadDevice, MullvadPendingDeviceLimit, PersistedState,
-    Provider, ProviderFilter, Relay, ServerCatalog, StateStore, TunnelConfig,
+    ProtonAccountState, ProtonPending2Fa, Provider, ProviderFilter, Relay, ServerCatalog,
+    StateStore, TunnelConfig,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -99,6 +100,14 @@ pub struct RelayApp {
     pub pia_busy: bool,
     pub pia_add_open: bool,
 
+    pub proton_user_input: String,
+    pub proton_pass_input: String,
+    pub proton_show_pass: bool,
+    pub proton_2fa_input: String,
+    pub proton_pending_2fa: Option<ProtonPending2Fa>,
+    pub proton_busy: bool,
+    pub proton_add_open: bool,
+
     // Settings / diagnostics
     pub settings_tab: SettingsTab,
     pub exported_conf: Option<(String, String)>,
@@ -107,6 +116,7 @@ pub struct RelayApp {
 
     // Banner notification: (text, is_error, created_at)
     pub banner: Option<(String, bool, Instant)>,
+    banner_cache: Option<(String, bool)>,
 
     bridge: BackendBridge,
 }
@@ -121,9 +131,12 @@ impl RelayApp {
         let persisted = store.load().unwrap_or_default();
         let mv_add_open = persisted.mullvad_accounts.is_empty();
         let pia_add_open = persisted.pia_accounts.is_empty();
+        let proton_add_open = persisted.proton_accounts.is_empty();
 
         let bridge = BackendBridge::spawn(cc.egui_ctx.clone());
-        bridge.send(WorkerCmd::RefreshRelays);
+        bridge.send(WorkerCmd::RefreshRelays {
+            proton_account: persisted.active_proton().cloned(),
+        });
         bridge.send(WorkerCmd::CheckServiceStatus);
 
         let installed_apps = scan_installed_apps();
@@ -161,11 +174,19 @@ impl RelayApp {
             pia_show_pass: false,
             pia_busy: false,
             pia_add_open,
+            proton_user_input: String::new(),
+            proton_pass_input: String::new(),
+            proton_show_pass: false,
+            proton_2fa_input: String::new(),
+            proton_pending_2fa: None,
+            proton_busy: false,
+            proton_add_open,
             settings_tab: SettingsTab::General,
             exported_conf: None,
             logs: Vec::new(),
             show_logs: false,
             banner: None,
+            banner_cache: None,
             bridge,
         }
     }
@@ -239,7 +260,10 @@ impl RelayApp {
                     self.apply_split_tunnel_live();
                 }
                 self.bridge.send(WorkerCmd::ExcludePid { pid });
-                self.set_notice(format!("Launched '{}' bypassing VPN (PID {pid})", app_entry.name));
+                self.set_notice(format!(
+                    "Launched '{}' bypassing VPN (PID {pid})",
+                    app_entry.name
+                ));
             }
             Err(e) => {
                 self.set_error(format!("Failed to launch '{}': {e}", app_entry.name));
@@ -255,11 +279,25 @@ impl RelayApp {
     pub fn effective_provider_filter(&self) -> ProviderFilter {
         let mv = self.persisted.is_logged_in(Provider::Mullvad);
         let pia = self.persisted.is_logged_in(Provider::Pia);
-        match (mv, pia) {
-            (true, true) => self.provider_filter,
-            (true, false) => ProviderFilter::Mullvad,
-            (false, true) => ProviderFilter::Pia,
-            (false, false) => ProviderFilter::All,
+        let proton = self.persisted.is_logged_in(Provider::Proton);
+        let count = (mv as u8) + (pia as u8) + (proton as u8);
+        match count {
+            0 => ProviderFilter::All,
+            1 => {
+                if mv {
+                    ProviderFilter::Mullvad
+                } else if pia {
+                    ProviderFilter::Pia
+                } else {
+                    ProviderFilter::Proton
+                }
+            }
+            _ => match self.provider_filter {
+                ProviderFilter::Mullvad if !mv => ProviderFilter::All,
+                ProviderFilter::Pia if !pia => ProviderFilter::All,
+                ProviderFilter::Proton if !proton => ProviderFilter::All,
+                other => other,
+            },
         }
     }
 
@@ -267,12 +305,14 @@ impl RelayApp {
     pub fn selected_relay(&self) -> Option<&Relay> {
         let mv = self.persisted.is_logged_in(Provider::Mullvad);
         let pia = self.persisted.is_logged_in(Provider::Pia);
-        if !mv && !pia {
+        let proton = self.persisted.is_logged_in(Provider::Proton);
+        if !mv && !pia && !proton {
             return None;
         }
         let is_allowed = |r: &Relay| match r.provider {
             Provider::Mullvad => mv,
             Provider::Pia => pia,
+            Provider::Proton => proton,
         };
         self.persisted
             .selected_relay_id
@@ -285,15 +325,31 @@ impl RelayApp {
     pub fn ensure_valid_selection(&mut self) {
         let mv = self.persisted.is_logged_in(Provider::Mullvad);
         let pia = self.persisted.is_logged_in(Provider::Pia);
+        let proton = self.persisted.is_logged_in(Provider::Proton);
+        let logged_in_count = (mv as u8) + (pia as u8) + (proton as u8);
 
-        if mv && !pia {
-            self.provider_filter = ProviderFilter::Mullvad;
-        } else if !mv && pia {
-            self.provider_filter = ProviderFilter::Pia;
-        } else if !mv && !pia {
+        if logged_in_count == 0 {
             self.provider_filter = ProviderFilter::All;
             self.persisted.selected_relay_id = None;
             return;
+        } else if logged_in_count == 1 {
+            self.provider_filter = if mv {
+                ProviderFilter::Mullvad
+            } else if pia {
+                ProviderFilter::Pia
+            } else {
+                ProviderFilter::Proton
+            };
+        } else {
+            let filter_valid = match self.provider_filter {
+                ProviderFilter::All => true,
+                ProviderFilter::Mullvad => mv,
+                ProviderFilter::Pia => pia,
+                ProviderFilter::Proton => proton,
+            };
+            if !filter_valid {
+                self.provider_filter = ProviderFilter::All;
+            }
         }
 
         let valid = self
@@ -305,7 +361,7 @@ impl RelayApp {
             .unwrap_or(false);
 
         if !valid {
-            if let Some(pick) = ServerCatalog::pick_relay(&self.catalog.relays, mv, pia) {
+            if let Some(pick) = ServerCatalog::pick_relay(&self.catalog.relays, mv, pia, proton) {
                 self.persisted.selected_relay_id = Some(pick.id);
                 self.save_state();
             } else {
@@ -316,16 +372,17 @@ impl RelayApp {
 
     pub fn active_or_selected_relay_id(&self) -> Option<String> {
         match &self.connection {
-            ConnectionState::Connected { relay, .. } | ConnectionState::Connecting { relay, .. } => {
-                Some(relay.id.clone())
-            }
+            ConnectionState::Connected { relay, .. }
+            | ConnectionState::Connecting { relay, .. } => Some(relay.id.clone()),
             ConnectionState::Disconnected => self.selected_relay().map(|r| r.id.clone()),
         }
     }
 
     pub fn refresh_relays(&mut self) {
         self.relays_loading = true;
-        self.bridge.send(WorkerCmd::RefreshRelays);
+        self.bridge.send(WorkerCmd::RefreshRelays {
+            proton_account: self.persisted.active_proton().cloned(),
+        });
     }
 
     pub fn login_mullvad(&mut self, account_number: String) {
@@ -369,7 +426,8 @@ impl RelayApp {
 
     pub fn rotate_mullvad_key(&mut self, acc: MullvadAccountState) {
         self.mv_busy = true;
-        self.bridge.send(WorkerCmd::RotateMullvadKey { account: acc });
+        self.bridge
+            .send(WorkerCmd::RotateMullvadKey { account: acc });
     }
 
     pub fn list_mullvad_devices(&mut self, acc: MullvadAccountState) {
@@ -415,6 +473,41 @@ impl RelayApp {
         self.set_notice(format!("Signed out of PIA ({username})"));
     }
 
+    pub fn login_proton(&mut self, username: String, password: String) {
+        self.proton_busy = true;
+        self.proton_pending_2fa = None;
+        self.proton_2fa_input.clear();
+        self.bridge
+            .send(WorkerCmd::LoginProton { username, password });
+    }
+
+    pub fn submit_proton_2fa(&mut self, code: String) {
+        if let Some(pending) = self.proton_pending_2fa.clone() {
+            self.proton_busy = true;
+            self.bridge
+                .send(WorkerCmd::SubmitProton2Fa { pending, code });
+        }
+    }
+
+    pub fn logout_proton_account(&mut self, acc: ProtonAccountState) {
+        let removing_active = self
+            .persisted
+            .active_proton()
+            .map(|a| a.username.eq_ignore_ascii_case(&acc.username))
+            .unwrap_or(false);
+        if removing_active
+            && matches!(
+                &self.connection,
+                ConnectionState::Connected { relay, .. } | ConnectionState::Connecting { relay, .. }
+                    if relay.provider == Provider::Proton
+            )
+        {
+            self.disconnect();
+        }
+        self.proton_busy = true;
+        self.bridge.send(WorkerCmd::LogoutProton { account: acc });
+    }
+
     pub fn select_and_maybe_connect(&mut self, relay: Relay) {
         self.persisted.selected_relay_id = Some(relay.id.clone());
         self.save_state();
@@ -449,6 +542,7 @@ impl RelayApp {
             pia_siblings,
             mullvad_account: self.persisted.active_mullvad().cloned(),
             pia_account: self.persisted.active_pia().cloned(),
+            proton_account: self.persisted.active_proton().cloned(),
             settings: self.persisted.settings.clone(),
         });
     }
@@ -476,6 +570,7 @@ impl RelayApp {
             pia_siblings,
             mullvad_account: self.persisted.active_mullvad().cloned(),
             pia_account: self.persisted.active_pia().cloned(),
+            proton_account: self.persisted.active_proton().cloned(),
             settings: self.persisted.settings.clone(),
         });
     }
@@ -512,7 +607,9 @@ impl RelayApp {
                     self.mv_add_open = false;
                     let dev_name = acc.device_name.clone();
                     self.persisted.upsert_mullvad(acc);
-                    if self.persisted.is_logged_in(Provider::Pia) {
+                    if self.persisted.is_logged_in(Provider::Pia)
+                        || self.persisted.is_logged_in(Provider::Proton)
+                    {
                         self.provider_filter = ProviderFilter::All;
                     }
                     self.ensure_valid_selection();
@@ -570,7 +667,9 @@ impl RelayApp {
                     self.pia_add_open = false;
                     let user = acc.username.clone();
                     self.persisted.upsert_pia(acc);
-                    if self.persisted.is_logged_in(Provider::Mullvad) {
+                    if self.persisted.is_logged_in(Provider::Mullvad)
+                        || self.persisted.is_logged_in(Provider::Proton)
+                    {
                         self.provider_filter = ProviderFilter::All;
                     }
                     self.ensure_valid_selection();
@@ -581,6 +680,50 @@ impl RelayApp {
                 WorkerEvent::PiaAccountUpdated(acc) => {
                     self.persisted.update_pia_by_username(acc);
                     self.save_state();
+                }
+
+                WorkerEvent::ProtonLoggedIn(acc) => {
+                    self.proton_busy = false;
+                    self.proton_pending_2fa = None;
+                    self.proton_user_input.clear();
+                    self.proton_pass_input.clear();
+                    self.proton_2fa_input.clear();
+                    self.proton_add_open = false;
+                    let user = acc.username.clone();
+                    self.persisted.upsert_proton_account(acc);
+                    if self.persisted.is_logged_in(Provider::Mullvad)
+                        || self.persisted.is_logged_in(Provider::Pia)
+                    {
+                        self.provider_filter = ProviderFilter::All;
+                    }
+                    self.ensure_valid_selection();
+                    self.save_state();
+                    self.refresh_relays();
+                    self.set_notice(format!("Proton VPN signed in as {user}"));
+                }
+
+                WorkerEvent::ProtonNeeds2Fa(pending) => {
+                    self.proton_busy = false;
+                    self.proton_2fa_input.clear();
+                    self.proton_pending_2fa = Some(pending);
+                    self.set_notice("Enter your 6-digit Proton VPN 2FA code");
+                }
+
+                WorkerEvent::ProtonAccountUpdated(acc) => {
+                    self.persisted.update_proton_by_username(acc);
+                    self.save_state();
+                }
+
+                WorkerEvent::ProtonLoggedOut { username } => {
+                    self.proton_busy = false;
+                    self.persisted.remove_proton_by_username(&username);
+                    if self.persisted.proton_accounts.is_empty() {
+                        self.proton_add_open = true;
+                    }
+                    self.ensure_valid_selection();
+                    self.save_state();
+                    self.refresh_relays();
+                    self.set_notice(format!("Signed out of Proton VPN ({username})"));
                 }
 
                 WorkerEvent::Connecting { relay, stage } => {
@@ -647,6 +790,7 @@ impl RelayApp {
                 WorkerEvent::Error { context, message } => {
                     self.mv_busy = false;
                     self.pia_busy = false;
+                    self.proton_busy = false;
                     self.service_busy = false;
                     self.set_error(format!("{context}: {message}"));
                 }
@@ -685,7 +829,7 @@ impl RelayApp {
             ui.horizontal_centered(|ui| {
                 // Brand mark (clicking returns to Dashboard)
                 let (brand_rect, brand_resp) =
-                    ui.allocate_exact_size(Vec2::new(100.0, 32.0), Sense::click());
+                    ui.allocate_exact_size(Vec2::new(104.0, 32.0), Sense::click());
                 if ui.is_rect_visible(brand_rect) {
                     let accent = match &self.connection {
                         ConnectionState::Connected { .. } => accent_col,
@@ -707,9 +851,10 @@ impl RelayApp {
                         TEXT_PRIMARY,
                     );
 
-                    // Provider status dots
+                    // Provider status dots (Mullvad, PIA, Proton)
                     let mv_on = self.persisted.is_logged_in(Provider::Mullvad);
                     let pia_on = self.persisted.is_logged_in(Provider::Pia);
+                    let proton_on = self.persisted.is_logged_in(Provider::Proton);
                     ui.painter().circle_filled(
                         Pos2::new(brand_rect.left() + 68.0, brand_rect.center().y),
                         3.0,
@@ -720,39 +865,55 @@ impl RelayApp {
                         3.0,
                         if pia_on { PIA_FG } else { BORDER_STRONG },
                     );
+                    ui.painter().circle_filled(
+                        Pos2::new(brand_rect.left() + 86.0, brand_rect.center().y),
+                        3.0,
+                        if proton_on { PROTON_FG } else { BORDER_STRONG },
+                    );
                 }
-                if brand_resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                if brand_resp
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked()
+                {
                     self.navigate(Screen::Dashboard);
                 }
 
-                // Clean 1-click top navigation: no Back-button maze
+                // Clean 1-click top navigation with smoothly gliding active pill indicator
+                let split_on = self.persisted.settings.split_tunnel_enabled;
+                let mut clicked_screen: Option<Screen> = None;
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-
-                    let split_on = self.persisted.settings.split_tunnel_enabled;
-                    let nav_items: &[(Screen, &str, bool)] = &[
-                        (Screen::Settings, "Settings", false),
-                        (Screen::SplitTunnel, "Split", split_on),
-                        (Screen::Locations, "Servers", false),
-                        (Screen::Dashboard, "VPN", false),
-                    ];
-                    for &(scr, lbl, has_dot) in nav_items {
-                        let active = self.screen == scr;
-                        if header_nav_tab(ui, lbl, active, has_dot, accent_col).clicked() {
-                            self.navigate(scr);
-                        }
-                    }
+                    clicked_screen =
+                        render_top_nav_tabs(ui, self.screen, split_on, accent_col);
                 });
+                if let Some(target) = clicked_screen {
+                    self.navigate(target);
+                }
             });
         });
     }
 
     fn render_banner(&mut self, ctx: &egui::Context) {
-        let Some((msg, is_error, _)) = self.banner.clone() else {
+        if let Some((msg, is_error, _)) = &self.banner {
+            self.banner_cache = Some((msg.clone(), *is_error));
+        }
+
+        let is_open = self.banner.is_some();
+        let banner_t = ctx.animate_bool_with_time(egui::Id::new("banner_anim"), is_open, 0.20);
+        if banner_t <= 0.002 && !is_open {
+            self.banner_cache = None;
+            return;
+        }
+
+        let Some((msg, is_error)) = self.banner_cache.clone() else {
             return;
         };
 
-        let (bg, fg, border) = if is_error {
+        if banner_t > 0.002 && banner_t < 0.998 {
+            ctx.request_repaint();
+        }
+
+        let ease = theme::ease_out_quint(banner_t);
+        let (raw_bg, fg, raw_border) = if is_error {
             (
                 ACCENT_UNSECURED_BG,
                 ACCENT_UNSECURED,
@@ -765,6 +926,10 @@ impl RelayApp {
                 ACCENT_SECURED.linear_multiply(0.45),
             )
         };
+        let bg = lerp_color(BG_BASE, raw_bg, ease);
+        let border = theme::with_alpha(raw_border, (raw_border.a() as f32 * ease).round() as u8);
+        let v_pad = (8.0 * ease).round() as i8;
+        let height_id = egui::Id::new("banner_natural_h");
 
         let mut dismiss = false;
         egui::TopBottomPanel::top("notification_banner")
@@ -772,50 +937,88 @@ impl RelayApp {
                 egui::Frame::new()
                     .fill(bg)
                     .stroke(Stroke::new(1.0_f32, border))
-                    .inner_margin(egui::Margin::symmetric(12, 8)),
+                    .inner_margin(egui::Margin::symmetric(12, v_pad)),
             )
             .show_separator_line(false)
             .show(ctx, |ui| {
-                let total_w = ui.available_width();
-                let close_btn_w = 24.0;
-                let gap = 8.0;
-                let text_w = (total_w - close_btn_w - gap).max(80.0);
+                ui.multiply_opacity(ease);
 
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(text_w, 0.0),
-                        Layout::top_down(Align::LEFT),
-                        |ui| {
-                            ui.set_max_width(text_w);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&msg).size(11.5).color(fg),
-                                )
-                                .wrap(),
-                            );
-                        },
-                    );
+                let mut render_row = |ui: &mut Ui| {
+                    let total_w = ui.available_width();
+                    let close_btn_w = 24.0;
+                    let gap = 8.0;
+                    let text_w = (total_w - close_btn_w - gap).max(80.0);
 
-                    let (c_rect, c_resp) =
-                        ui.allocate_exact_size(Vec2::new(close_btn_w, 24.0), Sense::click());
-                    if ui.is_rect_visible(c_rect) {
-                        let hover_t = ui
-                            .ctx()
-                            .animate_bool_with_time(c_resp.id, c_resp.hovered(), 0.12);
-                        if hover_t > 0.01 {
-                            ui.painter().rect_filled(
-                                c_rect,
-                                CornerRadius::same(6),
-                                theme::with_alpha(fg, (hover_t * 36.0) as u8),
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = gap;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(text_w, 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_max_width(text_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&msg).size(11.5).color(fg),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
+
+                        let (c_rect, c_resp) =
+                            ui.allocate_exact_size(Vec2::new(close_btn_w, 24.0), Sense::click());
+                        if ui.is_rect_visible(c_rect) {
+                            let hover_t = ui.ctx().animate_bool_with_time(
+                                c_resp.id,
+                                c_resp.hovered(),
+                                0.12,
                             );
+                            if hover_t > 0.01 {
+                                ui.painter().rect_filled(
+                                    c_rect,
+                                    CornerRadius::same(6),
+                                    theme::with_alpha(fg, (hover_t * 36.0) as u8),
+                                );
+                            }
+                            paint_close_icon(ui.painter(), c_rect.center(), 4.5, fg);
                         }
-                        paint_close_icon(ui.painter(), c_rect.center(), 4.5, fg);
+                        if c_resp.clicked() {
+                            dismiss = true;
+                        }
+                    });
+                };
+
+                if ease >= 0.995 && is_open {
+                    let resp = ui.scope(|ui| render_row(ui));
+                    let h = resp.response.rect.height();
+                    if h > 0.0 {
+                        ui.ctx().data_mut(|d| d.insert_temp(height_id, h));
                     }
-                    if c_resp.clicked() {
-                        dismiss = true;
+                } else {
+                    let last_h: f32 = ui
+                        .ctx()
+                        .data(|d| d.get_temp(height_id))
+                        .unwrap_or(24.0);
+                    let cur_h = (last_h * ease).max(1.0);
+                    let avail_w = ui.available_width().max(1.0);
+                    let (alloc_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(avail_w, cur_h), Sense::hover());
+                    let child_max = Rect::from_min_size(
+                        alloc_rect.min,
+                        Vec2::new(alloc_rect.width(), last_h.max(200.0)),
+                    );
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(child_max)
+                            .layout(*ui.layout()),
+                    );
+                    child.set_clip_rect(alloc_rect.intersect(ui.clip_rect()));
+                    render_row(&mut child);
+                    let measured = child.min_rect().height();
+                    if is_open && measured > 0.0 {
+                        ui.ctx().data_mut(|d| d.insert_temp(height_id, measured));
                     }
-                });
+                }
             });
 
         if dismiss {
@@ -835,7 +1038,10 @@ impl eframe::App for RelayApp {
             self.navigate(Screen::Dashboard);
         }
 
-        let in_transition = self.screen_changed_at.elapsed() < Duration::from_millis(220);
+        let transition_t = (self.screen_changed_at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
+        let ease = theme::ease_out_quint(transition_t);
+        let in_transition = transition_t < 1.0;
+
         if in_transition
             || self.relays_loading
             || matches!(
@@ -867,20 +1073,31 @@ impl eframe::App for RelayApp {
                 });
         }
 
-        let transition_t = (self.screen_changed_at.elapsed().as_secs_f32() / 0.16).clamp(0.0, 1.0);
-        let ease = 1.0 - (1.0 - transition_t).powi(3);
-
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_BASE))
             .show(ctx, |ui| {
-                ui.multiply_opacity(0.35 + 0.65 * ease);
-                match self.screen {
-                    Screen::Dashboard => dashboard::render_dashboard_hero(self, ui),
-                    Screen::Locations => locations::render_locations(self, ui),
-                    Screen::Accounts => accounts::render_accounts(self, ui),
-                    Screen::SplitTunnel => split_tunnel::render_split_tunnel(self, ui),
-                    Screen::Settings => settings::render_settings(self, ui),
-                }
+                let slide_y = 8.0 * (1.0 - ease);
+                let full_rect = ui.max_rect();
+                let shifted_rect = if slide_y > 0.05 {
+                    Rect::from_min_size(
+                        Pos2::new(full_rect.left(), full_rect.top() + slide_y),
+                        full_rect.size(),
+                    )
+                } else {
+                    full_rect
+                };
+
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(shifted_rect), |ui| {
+                    ui.set_clip_rect(full_rect);
+                    ui.multiply_opacity(ease);
+                    match self.screen {
+                        Screen::Dashboard => dashboard::render_dashboard_hero(self, ui),
+                        Screen::Locations => locations::render_locations(self, ui),
+                        Screen::Accounts => accounts::render_accounts(self, ui),
+                        Screen::SplitTunnel => split_tunnel::render_split_tunnel(self, ui),
+                        Screen::Settings => settings::render_settings(self, ui),
+                    }
+                });
             });
     }
 
@@ -891,62 +1108,144 @@ impl eframe::App for RelayApp {
     }
 }
 
-fn header_nav_tab(
+fn render_top_nav_tabs(
     ui: &mut Ui,
-    label: &str,
-    active: bool,
-    indicator_dot: bool,
+    current_screen: Screen,
+    split_on: bool,
     accent: Color32,
-) -> egui::Response {
+) -> Option<Screen> {
+    let items: [(Screen, &str, bool); 4] = [
+        (Screen::Dashboard, "VPN", false),
+        (Screen::Locations, "Servers", false),
+        (Screen::SplitTunnel, "Split", split_on),
+        (Screen::Settings, "Settings", false),
+    ];
+
     let font = FontId::new(12.0, FontFamily::Proportional);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, TEXT_PRIMARY);
-    let dot_extra = if indicator_dot { 9.0 } else { 0.0 };
-    let w = (galley.size().x + 20.0 + dot_extra).max(46.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let hover_t = theme::ease_out_quint(
-            ui.ctx()
-                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.13),
-        );
-        let active_t = theme::ease_out_quint(
-            ui.ctx()
-                .animate_bool_with_time(resp.id.with("a"), active, 0.15),
-        );
-        let bg = lerp_color(
-            lerp_color(Color32::TRANSPARENT, BG_HOVER, hover_t * 0.7),
-            BG_CARD_ALT,
-            active_t,
-        );
-        if active_t > 0.01 || hover_t > 0.01 {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(7), bg);
+    let gap = 4.0_f32;
+    let tab_h = 28.0_f32;
+
+    let mut galleys = Vec::with_capacity(items.len());
+    let mut widths = [0.0_f32; 4];
+    let mut total_w = 0.0_f32;
+    for (i, &(_, lbl, has_dot)) in items.iter().enumerate() {
+        let galley = ui
+            .painter()
+            .layout_no_wrap(lbl.to_string(), font.clone(), TEXT_PRIMARY);
+        let dot_extra = if has_dot { 9.0 } else { 0.0 };
+        let w = (galley.size().x + 20.0 + dot_extra).max(46.0);
+        widths[i] = w;
+        total_w += w;
+        if i + 1 < items.len() {
+            total_w += gap;
         }
-        if active_t > 0.02 {
-            ui.painter().rect_stroke(
-                rect,
-                CornerRadius::same(7),
-                Stroke::new(1.0_f32, theme::with_alpha(BORDER_STRONG, (active_t * 210.0) as u8)),
-                StrokeKind::Inside,
-            );
+        galleys.push((galley, dot_extra));
+    }
+
+    let (bar_rect, bar_resp) = ui.allocate_exact_size(Vec2::new(total_w, tab_h), Sense::hover());
+    let bar_id = bar_resp.id;
+
+    let mut tab_rects = [Rect::NOTHING; 4];
+    let mut x = bar_rect.left();
+    for i in 0..items.len() {
+        tab_rects[i] = Rect::from_min_size(Pos2::new(x, bar_rect.top()), Vec2::new(widths[i], tab_h));
+        x += widths[i] + gap;
+    }
+
+    let mut clicked = None;
+    let mut hovered = [false; 4];
+    let mut active_idx = match current_screen {
+        Screen::Dashboard => 0,
+        Screen::Locations => 1,
+        Screen::SplitTunnel => 2,
+        Screen::Settings | Screen::Accounts => 3,
+    };
+
+    for (i, &(scr, _, _)) in items.iter().enumerate() {
+        let resp = ui
+            .interact(tab_rects[i], bar_id.with(("nav_tab", i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        hovered[i] = resp.hovered();
+        if resp.clicked() {
+            clicked = Some(scr);
+            active_idx = i;
+        }
+    }
+
+    if ui.is_rect_visible(bar_rect) {
+        // Hover backgrounds for inactive tabs
+        for i in 0..items.len() {
+            let hover_t = theme::ease_out_quint(ui.ctx().animate_bool_with_time(
+                bar_id.with(("nav_h", i)),
+                hovered[i] && i != active_idx,
+                0.13,
+            ));
+            if hover_t > 0.01 {
+                ui.painter().rect_filled(
+                    tab_rects[i],
+                    CornerRadius::same(7),
+                    lerp_color(Color32::TRANSPARENT, BG_HOVER, hover_t * 0.7),
+                );
+            }
         }
 
-        let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, active_t.max(hover_t * 0.75));
-        let content_w = galley.size().x + dot_extra;
-        let start_x = rect.center().x - content_w * 0.5;
-        if indicator_dot {
-            ui.painter().circle_filled(
-                Pos2::new(start_x + 2.5, rect.center().y),
-                2.5,
-                accent,
-            );
+        // Smoothly sliding active pill indicator (relative to bar_rect.left() for resize stability)
+        let target_rect = tab_rects[active_idx];
+        let target_rel_x = target_rect.left() - bar_rect.left();
+        let target_w = target_rect.width();
+        let anim_rel_x =
+            ui.ctx()
+                .animate_value_with_time(bar_id.with("pill_x"), target_rel_x, 0.20);
+        let anim_w = ui
+            .ctx()
+            .animate_value_with_time(bar_id.with("pill_w"), target_w, 0.20);
+        if (anim_rel_x - target_rel_x).abs() > 0.25 || (anim_w - target_w).abs() > 0.25 {
+            ui.ctx().request_repaint();
         }
-        let text_pos = Pos2::new(
-            start_x + dot_extra,
-            rect.center().y - galley.size().y * 0.5,
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(bar_rect.left() + anim_rel_x, bar_rect.top()),
+            Vec2::new(anim_w, tab_h),
         );
-        ui.painter().galley(text_pos, galley, fg);
+        ui.painter().rect(
+            pill_rect,
+            CornerRadius::same(7),
+            BG_CARD_ALT,
+            Stroke::new(1.0_f32, theme::with_alpha(BORDER_STRONG, 210)),
+            StrokeKind::Inside,
+        );
+
+        // Labels & split indicator dots on top
+        for (i, ((galley, dot_extra), &(_, _, has_dot))) in
+            galleys.into_iter().zip(items.iter()).enumerate()
+        {
+            let rect = tab_rects[i];
+            let active_t = theme::ease_out_quint(ui.ctx().animate_bool_with_time(
+                bar_id.with(("nav_a", i)),
+                i == active_idx,
+                0.16,
+            ));
+            let hover_t = theme::ease_out_quint(ui.ctx().animate_bool_with_time(
+                bar_id.with(("nav_th", i)),
+                hovered[i],
+                0.13,
+            ));
+            let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, active_t.max(hover_t * 0.75));
+            let content_w = galley.size().x + dot_extra;
+            let start_x = rect.center().x - content_w * 0.5;
+            if has_dot {
+                ui.painter().circle_filled(
+                    Pos2::new(start_x + 2.5, rect.center().y),
+                    2.5,
+                    accent,
+                );
+            }
+            let text_pos = Pos2::new(
+                start_x + dot_extra,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, fg);
+        }
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+
+    clicked
 }

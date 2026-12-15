@@ -1,13 +1,29 @@
 use anyhow::{anyhow, Result};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use rand::rngs::OsRng;
+use ed25519_dalek::SigningKey;
+use rand::{rngs::OsRng, RngCore};
+use sha2::{Digest, Sha512};
 use x25519_dalek::{PublicKey, StaticSecret};
+
+/// RFC 8410 Ed25519 SubjectPublicKeyInfo (SPKI) ASN.1 DER prefix (12 bytes).
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
 
 /// A WireGuard X25519 keypair stored as standard base64 strings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WgKeyPair {
     pub private_key: String,
     pub public_key: String,
+}
+
+/// Paired Ed25519 (certificate registration) and derived X25519 (WireGuard) keys for Proton VPN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtonKeyPair {
+    pub ed25519_seed_b64: String,
+    pub ed25519_pubkey_pem: String,
+    pub x25519_private_key: String,
+    pub x25519_public_key: String,
 }
 
 /// Generates a fresh cryptographically secure WireGuard X25519 keypair.
@@ -17,6 +33,43 @@ pub fn generate_wg_keypair() -> WgKeyPair {
     WgKeyPair {
         private_key: BASE64.encode(secret.to_bytes()),
         public_key: BASE64.encode(public.to_bytes()),
+    }
+}
+
+/// Generates a Proton VPN Ed25519 keypair and its corresponding RFC 8032-derived X25519 WireGuard keypair.
+pub fn generate_proton_keypair() -> ProtonKeyPair {
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut seed);
+
+    let signing = SigningKey::from_bytes(&seed);
+    let verifying = signing.verifying_key();
+
+    // RFC 8410 SPKI DER = 12-byte prefix + 32-byte Ed25519 public key
+    let mut spki_der = [0u8; 44];
+    spki_der[..12].copy_from_slice(&ED25519_SPKI_PREFIX);
+    spki_der[12..].copy_from_slice(&verifying.to_bytes());
+    let ed25519_pubkey_pem = format!(
+        "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----",
+        BASE64.encode(spki_der)
+    );
+
+    // RFC 8032 Ed25519 -> X25519 private key derivation: SHA-512(seed)[..32] with scalar clamping
+    let digest = Sha512::digest(seed);
+    let mut x25519_priv = [0u8; 32];
+    x25519_priv.copy_from_slice(&digest[..32]);
+    x25519_priv[0] &= 248;
+    x25519_priv[31] &= 127;
+    x25519_priv[31] |= 64;
+
+    let x25519_private_key = BASE64.encode(x25519_priv);
+    let x25519_public = PublicKey::from(&StaticSecret::from(x25519_priv));
+    let x25519_public_key = BASE64.encode(x25519_public.to_bytes());
+
+    ProtonKeyPair {
+        ed25519_seed_b64: BASE64.encode(seed),
+        ed25519_pubkey_pem,
+        x25519_private_key,
+        x25519_public_key,
     }
 }
 
@@ -60,5 +113,31 @@ mod tests {
         assert_eq!(decode_wg_key(&kp.public_key).unwrap().len(), 32);
         let derived = derive_public_key(&kp.private_key).unwrap();
         assert_eq!(derived, kp.public_key);
+    }
+
+    #[test]
+    fn proton_ed25519_to_x25519_matches_montgomery_pubkey() {
+        let kp = generate_proton_keypair();
+        let seed = decode_wg_key(&kp.ed25519_seed_b64).unwrap();
+        let verifying = SigningKey::from_bytes(&seed).verifying_key();
+
+        let expected_montgomery = verifying.to_montgomery().to_bytes();
+        let actual_x25519_pub = decode_wg_key(&kp.x25519_public_key).unwrap();
+        assert_eq!(actual_x25519_pub, expected_montgomery);
+
+        // Verify X25519 private -> public derivation agrees as well
+        let derived_pub = derive_public_key(&kp.x25519_private_key).unwrap();
+        assert_eq!(derived_pub, kp.x25519_public_key);
+
+        // Verify RFC 8410 SPKI PEM structure
+        let b64_body = kp
+            .ed25519_pubkey_pem
+            .strip_prefix("-----BEGIN PUBLIC KEY-----\n")
+            .and_then(|s| s.strip_suffix("\n-----END PUBLIC KEY-----"))
+            .expect("valid SPKI PEM header/footer");
+        let der = BASE64.decode(b64_body).expect("valid base64 SPKI DER");
+        assert_eq!(der.len(), 44);
+        assert_eq!(&der[..12], &ED25519_SPKI_PREFIX);
+        assert_eq!(&der[12..], &verifying.to_bytes());
     }
 }

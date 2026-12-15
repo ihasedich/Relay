@@ -7,20 +7,20 @@
     <img src="https://img.shields.io/github/actions/workflow/status/ihasedich/Relay/ci.yml?style=flat-square&logo=githubactions&logoColor=white&label=CI&color=2CC873" alt="CI" />
   </a>
   <img src="https://img.shields.io/badge/Rust-1.80%2B-F74C00?style=flat-square&logo=rust&logoColor=white" alt="Rust" />
-  <img src="https://img.shields.io/badge/WireGuard-Mullvad%20%2B%20PIA-2CC873?style=flat-square&logo=wireguard&logoColor=white" alt="WireGuard" />
+  <img src="https://img.shields.io/badge/WireGuard-Mullvad%20%7C%20PIA%20%7C%20Proton-8A6EFF?style=flat-square&logo=wireguard&logoColor=white" alt="WireGuard" />
   <img src="https://img.shields.io/badge/Linux%20%7C%20macOS%20%7C%20Windows-449CF8?style=flat-square" alt="Platforms" />
 </p>
 
 <p align="center">
-  Native WireGuard desktop client for <b>Mullvad</b> and <b>Private Internet Access</b>.
+  Native WireGuard desktop client for <b>Mullvad</b>, <b>Private Internet Access</b>, and <b>Proton VPN</b>.
 </p>
 
 ---
 
 ## Features
 
-- **Unified server browser** — Mullvad & PIA WireGuard relays merged in one searchable list
-- **Multi-account** — Multiple Mullvad (with device kick) and PIA accounts side by side
+- **Unified server browser** — Mullvad, PIA, and Proton VPN WireGuard relays in one searchable list
+- **Multi-account** — Multiple Mullvad (with device kick), PIA, and Proton (SRP + 2FA) accounts
 - **Split tunneling & kill switch** — Per-app and IP/CIDR exclusions + IPv6 leak protection
 - **Zero-prompt daemon** — 1-click background service (`systemd` / `launchd` / Task Scheduler)
 - **Customizable UI** — 5 accent themes, 4 backgrounds, and IP masking
@@ -81,7 +81,7 @@ cargo build --release --bin relay
 .\target\release\relay.exe
 ```
 
-> Enable the background service in **Settings → Background service** (or run `relay.exe --install-service` as Administrator).
+> Enable the background service in **Settings → General → Background daemon** (or run `relay.exe --install-service` as Administrator).
 
 ---
 
@@ -100,7 +100,7 @@ cargo build --release --bin relay
 
 ```text
 relay                     Launch UI
-relay --list-servers      Print live Mullvad + PIA relay count
+relay --list-servers      Print live relay summary
 relay --daemon            Run privileged background daemon
 relay --install-service   Install OS background service
 relay --uninstall-service Remove OS background service

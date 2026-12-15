@@ -1,4 +1,7 @@
-use relay_core::{MullvadClient, PiaClient, Provider, ProviderFilter, ServerCatalog};
+use proton_srp::{SRPAuth, SRPProofB64, SrpHashVersion};
+use relay_core::{
+    MullvadClient, PiaClient, ProtonClient, Provider, ProviderFilter, ServerCatalog,
+};
 
 #[tokio::test]
 async fn live_mullvad_and_pia_catalog_merge_and_pia_tls() {
@@ -19,7 +22,7 @@ async fn live_mullvad_and_pia_catalog_merge_and_pia_tls() {
         pia_relays.len()
     );
 
-    let catalog = ServerCatalog::from_providers(mv_relays, pia_relays);
+    let catalog = ServerCatalog::merge(mv_relays, pia_relays, vec![]);
     let groups = catalog.grouped(ProviderFilter::All, "");
     let dual_provider_countries = groups
         .iter()
@@ -57,4 +60,43 @@ async fn live_mullvad_and_pia_catalog_merge_and_pia_tls() {
         msg.contains("PIA /addKey rejected key"),
         "Expected verified TLS response with PIA JSON rejection, instead got: {msg}"
     );
+}
+
+#[tokio::test]
+async fn live_proton_auth_info_and_pgp_srp_modulus_verification() {
+    let proton = ProtonClient::new().expect("proton client");
+    let info = proton
+        .fetch_auth_info("test")
+        .await
+        .expect("fetch live Proton /auth/v4/info");
+
+    assert_eq!(info.code, 1000);
+    assert!(!info.modulus.is_empty(), "modulus should be non-empty");
+    assert!(
+        !info.server_ephemeral.is_empty(),
+        "server_ephemeral should be non-empty"
+    );
+    assert!(
+        !info.srp_session.is_empty(),
+        "srp_session should be non-empty"
+    );
+
+    let version = SrpHashVersion::try_from(info.version).expect("valid Proton SRP hash version");
+    let auth = SRPAuth::with_pgp(
+        Some("test"),
+        "dummy-password-for-modulus-check",
+        version,
+        &info.salt,
+        &info.modulus,
+        &info.server_ephemeral,
+    )
+    .expect("proton_srp::SRPAuth::with_pgp must validate Proton's live PGP-signed SRP modulus");
+
+    let proofs: SRPProofB64 = auth
+        .generate_proofs()
+        .expect("generate SRP proofs from live Proton modulus")
+        .into();
+    assert!(!proofs.client_ephemeral.is_empty());
+    assert!(!proofs.client_proof.is_empty());
+    assert!(!proofs.expected_server_proof.is_empty());
 }

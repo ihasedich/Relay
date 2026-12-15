@@ -35,10 +35,10 @@ fn main() -> Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         let svc = relay_tunnel::service_display_name();
         println!(
-            "Relay — Unified Mullvad + Private Internet Access WireGuard Client\n\n\
+            "Relay — Unified Mullvad + Private Internet Access + Proton VPN WireGuard Client\n\n\
              USAGE:\n\
                relay                     Launch the obsidian desktop UI\n\
-               relay --list-servers      Fetch & print live Mullvad + PIA relay summary\n\
+               relay --list-servers      Fetch & print live Mullvad + PIA relay summary (Proton loads after login)\n\
                relay --daemon            Run persistent privileged background daemon\n\
                relay --install-service   Install & start {svc} (admin/root)\n\
                relay --uninstall-service Remove {svc} (admin/root)\n\
@@ -53,13 +53,14 @@ fn main() -> Result<()> {
             let mv = MullvadClient::new()?;
             let pia = PiaClient::new()?;
             let (mv_relays, pia_relays) = tokio::try_join!(mv.fetch_relays(), pia.fetch_relays())?;
-            let catalog = ServerCatalog::from_providers(mv_relays, pia_relays);
+            let catalog = ServerCatalog::merge(mv_relays, pia_relays, vec![]);
             let groups = catalog.grouped(relay_core::ProviderFilter::All, "");
             println!(
-                "Loaded {} total WireGuard servers ({} Mullvad, {} PIA) across {} countries:",
+                "Loaded {} total WireGuard servers ({} Mullvad, {} PIA, {} Proton) across {} countries:",
                 catalog.total_count(),
                 catalog.mullvad_count,
                 catalog.pia_count,
+                catalog.proton_count,
                 groups.len()
             );
             for g in &groups {
@@ -69,6 +70,9 @@ fn main() -> Result<()> {
                 }
                 if g.has_pia {
                     providers.push("PIA");
+                }
+                if g.has_proton {
+                    providers.push("Proton");
                 }
                 println!(
                     "  [{:<2}] {:<24} {:>3} servers  ({})",

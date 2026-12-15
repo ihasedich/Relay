@@ -8,6 +8,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 pub enum Provider {
     Mullvad,
     Pia,
+    Proton,
 }
 
 impl Provider {
@@ -15,6 +16,7 @@ impl Provider {
         match self {
             Provider::Mullvad => "Mullvad",
             Provider::Pia => "PIA",
+            Provider::Proton => "Proton",
         }
     }
 
@@ -22,6 +24,7 @@ impl Provider {
         match self {
             Provider::Mullvad => "Mullvad VPN",
             Provider::Pia => "Private Internet Access",
+            Provider::Proton => "Proton VPN",
         }
     }
 
@@ -29,6 +32,7 @@ impl Provider {
         match self {
             Provider::Mullvad => "MV",
             Provider::Pia => "PIA",
+            Provider::Proton => "PRO",
         }
     }
 }
@@ -45,6 +49,7 @@ pub enum ProviderFilter {
     All,
     Mullvad,
     Pia,
+    Proton,
 }
 
 impl ProviderFilter {
@@ -53,14 +58,15 @@ impl ProviderFilter {
             ProviderFilter::All => true,
             ProviderFilter::Mullvad => provider == Provider::Mullvad,
             ProviderFilter::Pia => provider == Provider::Pia,
+            ProviderFilter::Proton => provider == Provider::Proton,
         }
     }
 }
 
-/// Unified WireGuard relay representation covering both Mullvad and PIA servers.
+/// Unified WireGuard relay representation covering Mullvad, PIA, and Proton VPN servers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Relay {
-    /// Unique stable identifier across providers, e.g. `mullvad:se-got-wg-001` or `pia:ch:Server-1234`.
+    /// Unique stable identifier across providers, e.g. `mullvad:se-got-wg-001`, `pia:ch:Server-1234`, or `proton:CH#1`.
     pub id: String,
     pub provider: Provider,
     /// Uppercase ISO-3166 alpha-2 country code (e.g. "US", "SE", "CH", "DE").
@@ -77,15 +83,15 @@ pub struct Relay {
     pub ipv4_addr: Ipv4Addr,
     /// Optional WireGuard endpoint IPv6 address (Mullvad).
     pub ipv6_addr: Option<Ipv6Addr>,
-    /// Default WireGuard UDP port (51820 for Mullvad, 1337 for PIA).
+    /// Default WireGuard UDP port (51820 for Mullvad/Proton, 1337 for PIA).
     pub default_port: u16,
-    /// Static WireGuard public key (present for Mullvad; ephemeral via `/addKey` for PIA).
+    /// Static WireGuard public key (present for Mullvad/Proton; ephemeral via `/addKey` for PIA).
     pub public_key: Option<String>,
     /// PIA region identifier (e.g. `swiss`, `us_new_york_city`).
     pub pia_region_id: Option<String>,
     /// PIA TLS Common Name / SAN for `/addKey` verification.
     pub pia_cn: Option<String>,
-    /// Geographic coordinates (exact for Mullvad, country/city centroid for PIA).
+    /// Geographic coordinates (exact for Mullvad/Proton, country/city centroid for PIA).
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
     /// Metadata badges
@@ -139,7 +145,7 @@ pub struct TunnelConfig {
     pub persistent_keepalive: u16,
     pub kill_switch: bool,
     pub allow_lan: bool,
-    /// If true, drops IPv6 egress to prevent IPv6 leaks on IPv4-only tunnels (such as PIA).
+    /// If true, drops IPv6 egress to prevent IPv6 leaks on IPv4-only tunnels (such as PIA/Proton).
     pub block_ipv6: bool,
     /// Split tunneling rules applied via Linux cgroup v2 + nftables fwmark bypass.
     #[serde(default)]
@@ -294,6 +300,39 @@ impl PiaAccountState {
         let age = Utc::now().signed_duration_since(self.token_obtained_at);
         age.num_hours() >= 20
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProtonAccountState {
+    pub username: String,
+    pub uid: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub ed25519_seed_b64: String,
+    pub x25519_private_key: String,
+    pub ed25519_pubkey_pem: String,
+    #[serde(default)]
+    pub certificate_pem: Option<String>,
+    #[serde(default)]
+    pub cert_expires_at: Option<i64>,
+    #[serde(default)]
+    pub plan_title: Option<String>,
+    #[serde(default)]
+    pub max_tier: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProtonPending2Fa {
+    pub username: String,
+    pub uid: String,
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProtonLoginOutcome {
+    LoggedIn(ProtonAccountState),
+    NeedsTwoFactor(ProtonPending2Fa),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -511,7 +550,7 @@ pub struct PersistedState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pia: Option<PiaAccountState>,
 
-    // Multi-account storage for both Mullvad and PIA
+    // Multi-account storage for Mullvad, PIA, and Proton VPN
     #[serde(default)]
     pub mullvad_accounts: Vec<MullvadAccountState>,
     #[serde(default)]
@@ -521,6 +560,11 @@ pub struct PersistedState {
     pub pia_accounts: Vec<PiaAccountState>,
     #[serde(default)]
     pub active_pia_idx: usize,
+
+    #[serde(default)]
+    pub proton_accounts: Vec<ProtonAccountState>,
+    #[serde(default)]
+    pub active_proton_idx: usize,
 
     #[serde(default)]
     pub settings: AppSettings,
@@ -567,6 +611,12 @@ impl PersistedState {
         } else if self.active_pia_idx >= self.pia_accounts.len() {
             self.active_pia_idx = self.pia_accounts.len() - 1;
         }
+
+        if self.proton_accounts.is_empty() {
+            self.active_proton_idx = 0;
+        } else if self.active_proton_idx >= self.proton_accounts.len() {
+            self.active_proton_idx = self.proton_accounts.len() - 1;
+        }
     }
 
     pub fn active_mullvad(&self) -> Option<&MullvadAccountState> {
@@ -579,6 +629,12 @@ impl PersistedState {
         self.pia_accounts
             .get(self.active_pia_idx)
             .or_else(|| self.pia_accounts.first())
+    }
+
+    pub fn active_proton(&self) -> Option<&ProtonAccountState> {
+        self.proton_accounts
+            .get(self.active_proton_idx)
+            .or_else(|| self.proton_accounts.first())
     }
 
     pub fn upsert_mullvad(&mut self, acc: MullvadAccountState) {
@@ -640,19 +696,52 @@ impl PersistedState {
         self.clamp_indices();
     }
 
+    pub fn upsert_proton_account(&mut self, acc: ProtonAccountState) {
+        if let Some(pos) = self
+            .proton_accounts
+            .iter()
+            .position(|a| a.username.eq_ignore_ascii_case(&acc.username))
+        {
+            self.proton_accounts[pos] = acc;
+            self.active_proton_idx = pos;
+        } else {
+            self.proton_accounts.push(acc);
+            self.active_proton_idx = self.proton_accounts.len() - 1;
+        }
+    }
+
+    pub fn update_proton_by_username(&mut self, acc: ProtonAccountState) {
+        if let Some(pos) = self
+            .proton_accounts
+            .iter()
+            .position(|a| a.username.eq_ignore_ascii_case(&acc.username))
+        {
+            self.proton_accounts[pos] = acc;
+        }
+    }
+
+    pub fn remove_proton_by_username(&mut self, username: &str) {
+        self.proton_accounts
+            .retain(|a| !a.username.eq_ignore_ascii_case(username));
+        self.clamp_indices();
+    }
+
     pub fn is_logged_in(&self, provider: Provider) -> bool {
         match provider {
             Provider::Mullvad => !self.mullvad_accounts.is_empty(),
             Provider::Pia => !self.pia_accounts.is_empty(),
+            Provider::Proton => !self.proton_accounts.is_empty(),
         }
     }
 
     pub fn has_any_account(&self) -> bool {
-        !self.mullvad_accounts.is_empty() || !self.pia_accounts.is_empty()
+        !self.mullvad_accounts.is_empty()
+            || !self.pia_accounts.is_empty()
+            || !self.proton_accounts.is_empty()
     }
 
     pub fn total_account_count(&self) -> usize {
-        self.mullvad_accounts.len() + self.pia_accounts.len()
+        self.mullvad_accounts.len() + self.pia_accounts.len() + self.proton_accounts.len()
     }
 
     pub fn toggle_favorite(&mut self, relay_id: &str) {

@@ -1,8 +1,9 @@
 use chrono::Utc;
 use relay_core::{
     fetch_public_exit_ip, AppSettings, MullvadAccountState, MullvadClient, MullvadDevice,
-    MullvadLoginOutcome, MullvadPendingDeviceLimit, PiaAccountState, PiaClient, Provider, Relay,
-    ServerCatalog, TunnelConfig,
+    MullvadLoginOutcome, MullvadPendingDeviceLimit, PiaAccountState, PiaClient, ProtonAccountState,
+    ProtonClient, ProtonLoginOutcome, ProtonPending2Fa, Provider, Relay, ServerCatalog,
+    TunnelConfig,
 };
 use relay_tunnel::{
     install_service_elevated, is_daemon_available, is_service_installed, service_display_name,
@@ -15,7 +16,9 @@ use tokio::sync::{mpsc, Mutex};
 
 #[derive(Debug, Clone)]
 pub enum WorkerCmd {
-    RefreshRelays,
+    RefreshRelays {
+        proton_account: Option<ProtonAccountState>,
+    },
     CheckServiceStatus,
     InstallService,
     UninstallService,
@@ -43,11 +46,23 @@ pub enum WorkerCmd {
         username: String,
         password: String,
     },
+    LoginProton {
+        username: String,
+        password: String,
+    },
+    SubmitProton2Fa {
+        pending: ProtonPending2Fa,
+        code: String,
+    },
+    LogoutProton {
+        account: ProtonAccountState,
+    },
     Connect {
         relay: Relay,
         pia_siblings: Vec<Relay>,
         mullvad_account: Option<MullvadAccountState>,
         pia_account: Option<PiaAccountState>,
+        proton_account: Option<ProtonAccountState>,
         settings: AppSettings,
     },
     Disconnect,
@@ -64,6 +79,7 @@ pub enum WorkerCmd {
         pia_siblings: Vec<Relay>,
         mullvad_account: Option<MullvadAccountState>,
         pia_account: Option<PiaAccountState>,
+        proton_account: Option<ProtonAccountState>,
         settings: AppSettings,
     },
     Shutdown,
@@ -96,6 +112,12 @@ pub enum WorkerEvent {
     },
     PiaLoggedIn(PiaAccountState),
     PiaAccountUpdated(PiaAccountState),
+    ProtonLoggedIn(ProtonAccountState),
+    ProtonNeeds2Fa(ProtonPending2Fa),
+    ProtonAccountUpdated(ProtonAccountState),
+    ProtonLoggedOut {
+        username: String,
+    },
     Connecting {
         relay: Relay,
         stage: String,
@@ -207,6 +229,20 @@ async fn worker_loop(
             return;
         }
     };
+    let proton_client = match ProtonClient::new() {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            emit(
+                &evt_tx,
+                &ctx,
+                WorkerEvent::Error {
+                    context: "Init".into(),
+                    message: format!("Failed to init Proton HTTP client: {e:#}"),
+                },
+            );
+            return;
+        }
+    };
 
     let controller = Arc::new(Mutex::new(TunnelController::new()));
     let is_connected = Arc::new(AtomicBool::new(false));
@@ -296,9 +332,23 @@ async fn worker_loop(
                         }
                     }
 
-                    WorkerCmd::RefreshRelays => {
-                        emit_log(&evt_tx, &ctx, "Fetching Mullvad and PIA server lists...");
-                        let (mv_res, pia_res) = tokio::join!(mullvad.fetch_relays(), pia.fetch_relays());
+                    WorkerCmd::RefreshRelays { proton_account } => {
+                        if proton_account.is_some() {
+                            emit_log(&evt_tx, &ctx, "Fetching Mullvad, PIA, and Proton server lists...");
+                        } else {
+                            emit_log(&evt_tx, &ctx, "Fetching Mullvad and PIA server lists...");
+                        }
+                        let (mv_res, pia_res, proton_res) = tokio::join!(
+                            mullvad.fetch_relays(),
+                            pia.fetch_relays(),
+                            async {
+                                if let Some(acc) = proton_account.as_ref() {
+                                    Some(proton_client.fetch_relays(acc).await)
+                                } else {
+                                    None
+                                }
+                            }
+                        );
                         let mut warnings = Vec::new();
                         let mv_relays = match mv_res {
                             Ok(r) => {
@@ -324,7 +374,23 @@ async fn worker_loop(
                                 Vec::new()
                             }
                         };
-                        let catalog = ServerCatalog::from_providers(mv_relays, pia_relays);
+                        let proton_relays = match proton_res {
+                            Some(Ok((r, updated))) => {
+                                if let Some(acc) = updated {
+                                    emit(&evt_tx, &ctx, WorkerEvent::ProtonAccountUpdated(acc));
+                                }
+                                emit_log(&evt_tx, &ctx, format!("Loaded {} Proton VPN WireGuard servers", r.len()));
+                                r
+                            }
+                            Some(Err(e)) => {
+                                let w = format!("Proton relays: {e:#}");
+                                emit_log(&evt_tx, &ctx, &w);
+                                warnings.push(w);
+                                Vec::new()
+                            }
+                            None => Vec::new(),
+                        };
+                        let catalog = ServerCatalog::merge(mv_relays, pia_relays, proton_relays);
                         emit(&evt_tx, &ctx, WorkerEvent::RelaysLoaded { catalog, warnings });
                     }
 
@@ -452,6 +518,51 @@ async fn worker_loop(
                         }
                     }
 
+                    WorkerCmd::LoginProton { username, password } => {
+                        emit_log(&evt_tx, &ctx, "Authenticating with Proton VPN...");
+                        match proton_client.login(&username, &password).await {
+                            Ok(ProtonLoginOutcome::LoggedIn(state)) => {
+                                emit_log(&evt_tx, &ctx, format!("Proton VPN logged in as '{}'", state.username));
+                                emit(&evt_tx, &ctx, WorkerEvent::ProtonLoggedIn(state));
+                            }
+                            Ok(ProtonLoginOutcome::NeedsTwoFactor(pending)) => {
+                                emit_log(&evt_tx, &ctx, "Proton VPN requires 2FA verification code");
+                                emit(&evt_tx, &ctx, WorkerEvent::ProtonNeeds2Fa(pending));
+                            }
+                            Err(e) => {
+                                emit_log(&evt_tx, &ctx, format!("Proton login error: {e:#}"));
+                                emit(&evt_tx, &ctx, WorkerEvent::Error {
+                                    context: "Proton Login".into(),
+                                    message: format!("{e:#}"),
+                                });
+                            }
+                        }
+                    }
+
+                    WorkerCmd::SubmitProton2Fa { pending, code } => {
+                        emit_log(&evt_tx, &ctx, "Verifying Proton VPN 2FA code...");
+                        match proton_client.submit_2fa(&pending, &code).await {
+                            Ok(state) => {
+                                emit_log(&evt_tx, &ctx, format!("Proton VPN logged in as '{}'", state.username));
+                                emit(&evt_tx, &ctx, WorkerEvent::ProtonLoggedIn(state));
+                            }
+                            Err(e) => {
+                                emit_log(&evt_tx, &ctx, format!("Proton 2FA error: {e:#}"));
+                                emit(&evt_tx, &ctx, WorkerEvent::Error {
+                                    context: "Proton 2FA".into(),
+                                    message: format!("{e:#}"),
+                                });
+                            }
+                        }
+                    }
+
+                    WorkerCmd::LogoutProton { account } => {
+                        let username = account.username.clone();
+                        emit_log(&evt_tx, &ctx, format!("Signing out of Proton VPN ({username})..."));
+                        let _ = proton_client.logout(&account).await;
+                        emit(&evt_tx, &ctx, WorkerEvent::ProtonLoggedOut { username });
+                    }
+
                     // Spawned as an abortable background task so Cancel / Disconnect / switching
                     // servers is INSTANT even if a gateway HTTP call is timing out!
                     WorkerCmd::Connect {
@@ -459,6 +570,7 @@ async fn worker_loop(
                         pia_siblings,
                         mullvad_account,
                         pia_account,
+                        proton_account,
                         settings,
                     } => {
                         if let Some(prev) = active_connect_task.take() {
@@ -467,6 +579,7 @@ async fn worker_loop(
                         let my_gen = connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
 
                         let pia = Arc::clone(&pia);
+                        let proton = Arc::clone(&proton_client);
                         let controller = Arc::clone(&controller);
                         let is_connected = Arc::clone(&is_connected);
                         let connect_gen = Arc::clone(&connect_gen);
@@ -482,6 +595,7 @@ async fn worker_loop(
                                 stage: match relay.provider {
                                     Provider::Mullvad => "Preparing Mullvad WireGuard tunnel...".into(),
                                     Provider::Pia => "Registering ephemeral PIA WireGuard key...".into(),
+                                    Provider::Proton => "Preparing Proton WireGuard session...".into(),
                                 },
                             });
                             emit_log(&evt_tx, &ctx, format!(
@@ -533,6 +647,24 @@ async fn worker_loop(
                                         final_res
                                     }
                                     None => Err(anyhow::anyhow!("Sign in to PIA first to connect to PIA servers")),
+                                },
+                                Provider::Proton => match proton_account {
+                                    Some(acc) => {
+                                        let res = proton.prepare_tunnel_config(&acc, &relay, &settings).await;
+                                        if is_stale() {
+                                            return;
+                                        }
+                                        match res {
+                                            Ok((cfg, maybe_updated)) => {
+                                                if let Some(updated) = maybe_updated {
+                                                    emit(&evt_tx, &ctx, WorkerEvent::ProtonAccountUpdated(updated));
+                                                }
+                                                Ok(cfg)
+                                            }
+                                            Err(e) => Err(e),
+                                        }
+                                    }
+                                    None => Err(anyhow::anyhow!("Sign in to Proton VPN first to connect to Proton servers")),
                                 },
                             };
 
@@ -693,6 +825,7 @@ async fn worker_loop(
                         pia_siblings,
                         mullvad_account,
                         pia_account,
+                        proton_account,
                         settings,
                     } => {
                         let res = match relay.provider {
@@ -712,6 +845,18 @@ async fn worker_loop(
                                     out
                                 }
                                 None => Err(anyhow::anyhow!("Log into PIA first to export a PIA config")),
+                            },
+                            Provider::Proton => match proton_account {
+                                Some(acc) => match proton_client.prepare_tunnel_config(&acc, &relay, &settings).await {
+                                    Ok((cfg, maybe_updated)) => {
+                                        if let Some(updated) = maybe_updated {
+                                            emit(&evt_tx, &ctx, WorkerEvent::ProtonAccountUpdated(updated));
+                                        }
+                                        Ok(cfg)
+                                    }
+                                    Err(e) => Err(e),
+                                },
+                                None => Err(anyhow::anyhow!("Log into Proton VPN first to export a Proton config")),
                             },
                         };
                         match res {

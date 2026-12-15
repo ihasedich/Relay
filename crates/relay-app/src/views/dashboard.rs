@@ -13,17 +13,37 @@ use egui::{
 };
 use relay_core::{Provider, Relay};
 
+#[derive(Clone)]
+struct TelemetrySnapshot {
+    exit_ip: Option<String>,
+    local_v4: String,
+    endpoint: String,
+    uptime_secs: u64,
+    rx_bytes: u64,
+    tx_bytes: u64,
+    rx_rate_bps: f64,
+    tx_rate_bps: f64,
+    last_handshake_epoch_secs: u64,
+}
+
 /// Renders the customizable obsidian hero canvas with World Map / Ambient / Topo background.
 pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
     let available = ui.available_rect_before_wrap();
     let time = ui.input(|i| i.time);
     let accent = app.accent();
 
-    let (status_label, status_color, is_connected, is_connecting) = match &app.connection {
+    let (status_label, target_status_color, is_connected, is_connecting) = match &app.connection {
         ConnectionState::Connected { .. } => ("Secured", accent, true, false),
         ConnectionState::Connecting { .. } => ("Connecting", ACCENT_CONNECTING, false, true),
         ConnectionState::Disconnected => ("Unsecured", ACCENT_UNSECURED, false, false),
     };
+    let status_color = theme::smooth_color(
+        ui.ctx(),
+        egui::Id::new("hero_status_col"),
+        target_status_color,
+        0.24,
+    );
+    let emblem_accent = if is_connected { status_color } else { accent };
 
     let active_relay: Option<Relay> = match &app.connection {
         ConnectionState::Connected { relay, .. } | ConnectionState::Connecting { relay, .. } => {
@@ -36,6 +56,61 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
 
     let card_cfg = app.persisted.settings.tunnel_card.clone();
     let hide_ips = app.persisted.settings.hide_ips;
+
+    // Cache last non-empty connecting stage & telemetry snapshot so collapsing reveals stay populated
+    let stage_cache_id = egui::Id::new("dash_last_connecting_stage");
+    if let ConnectionState::Connecting { stage, .. } = &app.connection {
+        if !stage.is_empty() {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(stage_cache_id, stage.clone()));
+        }
+    }
+    let display_stage: String = match &app.connection {
+        ConnectionState::Connecting { stage, .. } if !stage.is_empty() => stage.clone(),
+        _ => ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(stage_cache_id))
+            .unwrap_or_else(|| "Connecting...".to_string()),
+    };
+
+    let telemetry_cache_id = egui::Id::new("dash_last_telemetry");
+    let display_telemetry: Option<TelemetrySnapshot> = match &app.connection {
+        ConnectionState::Connected {
+            config,
+            exit_ip,
+            connected_at,
+            rx_bytes,
+            tx_bytes,
+            rx_rate_bps,
+            tx_rate_bps,
+            last_handshake_epoch_secs,
+            ..
+        } => {
+            let local_v4 = config
+                .address_v4
+                .split('/')
+                .next()
+                .unwrap_or(&config.address_v4)
+                .to_string();
+            let snap = TelemetrySnapshot {
+                exit_ip: exit_ip.clone(),
+                local_v4,
+                endpoint: format!("{}:{}", config.endpoint_ip, config.endpoint_port),
+                uptime_secs: connected_at.elapsed().as_secs(),
+                rx_bytes: *rx_bytes,
+                tx_bytes: *tx_bytes,
+                rx_rate_bps: *rx_rate_bps,
+                tx_rate_bps: *tx_rate_bps,
+                last_handshake_epoch_secs: *last_handshake_epoch_secs,
+            };
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(telemetry_cache_id, snap.clone()));
+            Some(snap)
+        }
+        _ => ui
+            .ctx()
+            .data(|d| d.get_temp::<TelemetrySnapshot>(telemetry_cache_id)),
+    };
 
     // Estimate hero content height so it centers cleanly at ANY window height
     let content_h: f32 = match &app.connection {
@@ -65,7 +140,13 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
             }
         }
     };
-    let top_pad = ((available.height() - content_h) * 0.44).max(16.0);
+    let target_top_pad = ((available.height() - content_h) * 0.44).max(16.0);
+    let top_pad = ui
+        .ctx()
+        .animate_value_with_time(egui::Id::new("hero_top_pad"), target_top_pad, 0.22);
+    if (top_pad - target_top_pad).abs() > 0.25 {
+        ui.ctx().request_repaint();
+    }
     let col_w = (available.width() - 32.0).clamp(240.0, 420.0);
 
     // Exact content rect starting right at the medallion's top pixel so `shield_center` is
@@ -82,7 +163,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
         available,
         shield_center,
         app.persisted.settings.background_style,
-        accent,
+        emblem_accent,
         is_connected,
         relay_coords,
         time,
@@ -112,7 +193,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 ui.painter(),
                 shield_rect.center(),
                 status_color,
-                accent,
+                emblem_accent,
                 is_connected,
                 is_connecting,
                 hover_t,
@@ -176,7 +257,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 );
                 ui.add_space(3.0);
                 ui.label(
-                    egui::RichText::new("Add Mullvad or PIA to connect")
+                    egui::RichText::new("Add Mullvad, PIA, or Proton to connect")
                         .size(12.5)
                         .color(TEXT_SECONDARY),
                 );
@@ -193,9 +274,13 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 );
             }
 
-            // 4. Connection telemetry card (customizable fields + inline Hide IP eye button)
-            match &app.connection {
-                ConnectionState::Connecting { stage, .. } => {
+            // 4a. Connecting stage pill (smooth reveal / collapse)
+            theme::animated_reveal(
+                ui,
+                egui::Id::new("dash_connecting_stage"),
+                is_connecting,
+                0.20,
+                |ui| {
                     ui.add_space(16.0);
                     egui::Frame::new()
                         .fill(with_alpha(BG_CARD, 232))
@@ -208,24 +293,26 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                 ui.spinner();
                                 ui.add_space(6.0);
                                 ui.label(
-                                    egui::RichText::new(stage)
+                                    egui::RichText::new(&display_stage)
                                         .size(12.0)
                                         .color(TEXT_SECONDARY),
                                 );
                             });
                         });
-                }
-                ConnectionState::Connected {
-                    config,
-                    exit_ip,
-                    connected_at,
-                    rx_bytes,
-                    tx_bytes,
-                    rx_rate_bps,
-                    tx_rate_bps,
-                    last_handshake_epoch_secs,
-                    ..
-                } if card_cfg.visible => {
+                },
+            );
+
+            // 4b. Connected telemetry card (smooth reveal / collapse + inline Hide IP eye button)
+            let telemetry_open = is_connected && card_cfg.visible;
+            theme::animated_reveal(
+                ui,
+                egui::Id::new("dash_telemetry_card"),
+                telemetry_open,
+                0.24,
+                |ui| {
+                    let Some(snap) = &display_telemetry else {
+                        return;
+                    };
                     ui.add_space(16.0);
                     egui::Frame::new()
                         .fill(with_alpha(BG_CARD, 230))
@@ -244,43 +331,70 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                         .color(TEXT_SECONDARY),
                                 );
 
-                                let (eye_rect, eye_resp) =
-                                    ui.allocate_exact_size(Vec2::new(22.0, 18.0), Sense::click());
+                                let (eye_rect, eye_resp) = ui.allocate_exact_size(
+                                    Vec2::new(22.0, 18.0),
+                                    if telemetry_open {
+                                        Sense::click()
+                                    } else {
+                                        Sense::hover()
+                                    },
+                                );
                                 if ui.is_rect_visible(eye_rect) {
-                                    let h = ui.ctx().animate_bool_with_time(
+                                    let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
                                         eye_resp.id.with("h"),
-                                        eye_resp.hovered(),
-                                        0.12,
+                                        telemetry_open && eye_resp.hovered(),
+                                        0.14,
+                                    ));
+                                    let down =
+                                        telemetry_open && eye_resp.is_pointer_button_down_on();
+                                    let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+                                        eye_resp.id.with("p"),
+                                        down,
+                                        if down { 0.06 } else { 0.14 },
+                                    ));
+                                    let scale = 1.0 - 0.08 * press_t;
+                                    let draw_rect = Rect::from_center_size(
+                                        eye_rect.center(),
+                                        eye_rect.size() * scale,
                                     );
-                                    if h > 0.01 {
+                                    if hover_t > 0.01 || press_t > 0.01 {
                                         ui.painter().rect_filled(
-                                            eye_rect,
+                                            draw_rect,
                                             CornerRadius::same(5),
-                                            with_alpha(TEXT_SECONDARY, (h * 28.0) as u8),
+                                            with_alpha(
+                                                TEXT_SECONDARY,
+                                                (hover_t * 28.0 + press_t * 16.0) as u8,
+                                            ),
                                         );
                                     }
                                     paint_eye_icon(
                                         ui.painter(),
-                                        eye_rect.center(),
-                                        5.5,
+                                        draw_rect.center(),
+                                        5.5 * scale,
                                         hide_ips,
                                         lerp_color(
                                             if hide_ips { accent } else { TEXT_DIM },
                                             TEXT_PRIMARY,
-                                            h,
+                                            hover_t,
                                         ),
                                     );
                                 }
-                                if eye_resp
-                                    .on_hover_text(if hide_ips { "Show IPs" } else { "Hide IPs" })
-                                    .clicked()
+                                if telemetry_open
+                                    && eye_resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(if hide_ips {
+                                            "Show IPs"
+                                        } else {
+                                            "Hide IPs"
+                                        })
+                                        .clicked()
                                 {
                                     toggle_hide_ips = true;
                                 }
 
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if card_cfg.show_uptime {
-                                        let uptime = format_uptime(connected_at.elapsed().as_secs());
+                                        let uptime = format_uptime(snap.uptime_secs);
                                         ui.label(
                                             egui::RichText::new(uptime)
                                                 .size(11.0)
@@ -288,7 +402,8 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                                 .color(accent),
                                         );
                                     }
-                                    if card_cfg.show_handshake && *last_handshake_epoch_secs > 0 {
+                                    if card_cfg.show_handshake && snap.last_handshake_epoch_secs > 0
+                                    {
                                         let lbl = if card_cfg.show_uptime {
                                             "Handshake ·"
                                         } else {
@@ -311,7 +426,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                                 .size(11.0)
                                                 .color(TEXT_DIM),
                                         );
-                                        if let Some(pub_ip) = exit_ip {
+                                        if let Some(pub_ip) = &snap.exit_ip {
                                             ip_or_dots(ui, pub_ip, hide_ips, 11.5, TEXT_PRIMARY);
                                         } else {
                                             ui.label(
@@ -323,18 +438,13 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                     }
 
                                     if card_cfg.show_local_ip {
-                                        let local_v4 = config
-                                            .address_v4
-                                            .split('/')
-                                            .next()
-                                            .unwrap_or(&config.address_v4);
                                         if card_cfg.show_exit_ip {
                                             ui.with_layout(
                                                 Layout::right_to_left(Align::Center),
                                                 |ui| {
                                                     ip_or_dots(
                                                         ui,
-                                                        local_v4,
+                                                        &snap.local_v4,
                                                         hide_ips,
                                                         11.0,
                                                         TEXT_SECONDARY,
@@ -352,7 +462,13 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                                     .size(11.0)
                                                     .color(TEXT_DIM),
                                             );
-                                            ip_or_dots(ui, local_v4, hide_ips, 11.5, TEXT_PRIMARY);
+                                            ip_or_dots(
+                                                ui,
+                                                &snap.local_v4,
+                                                hide_ips,
+                                                11.5,
+                                                TEXT_PRIMARY,
+                                            );
                                         }
                                     }
                                 });
@@ -367,11 +483,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                             .size(10.5)
                                             .color(TEXT_DIM),
                                     );
-                                    let ep = format!(
-                                        "{}:{}",
-                                        config.endpoint_ip, config.endpoint_port
-                                    );
-                                    ip_or_dots(ui, &ep, hide_ips, 10.5, TEXT_SECONDARY);
+                                    ip_or_dots(ui, &snap.endpoint, hide_ips, 10.5, TEXT_SECONDARY);
 
                                     if app.persisted.settings.split_tunnel_enabled {
                                         ui.with_layout(
@@ -397,21 +509,21 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                 let rx_str = match (card_cfg.show_speeds, card_cfg.show_totals) {
                                     (true, true) => format!(
                                         "RX {} ({})",
-                                        format_rate(*rx_rate_bps),
-                                        format_bytes(*rx_bytes)
+                                        format_rate(snap.rx_rate_bps),
+                                        format_bytes(snap.rx_bytes)
                                     ),
-                                    (true, false) => format!("RX {}", format_rate(*rx_rate_bps)),
-                                    (false, true) => format!("RX {}", format_bytes(*rx_bytes)),
+                                    (true, false) => format!("RX {}", format_rate(snap.rx_rate_bps)),
+                                    (false, true) => format!("RX {}", format_bytes(snap.rx_bytes)),
                                     (false, false) => String::new(),
                                 };
                                 let tx_str = match (card_cfg.show_speeds, card_cfg.show_totals) {
                                     (true, true) => format!(
                                         "TX {} ({})",
-                                        format_rate(*tx_rate_bps),
-                                        format_bytes(*tx_bytes)
+                                        format_rate(snap.tx_rate_bps),
+                                        format_bytes(snap.tx_bytes)
                                     ),
-                                    (true, false) => format!("TX {}", format_rate(*tx_rate_bps)),
-                                    (false, true) => format!("TX {}", format_bytes(*tx_bytes)),
+                                    (true, false) => format!("TX {}", format_rate(snap.tx_rate_bps)),
+                                    (false, true) => format!("TX {}", format_bytes(snap.tx_bytes)),
                                     (false, false) => String::new(),
                                 };
 
@@ -433,10 +545,8 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                 });
                             }
                         });
-                }
-                ConnectionState::Connected { .. } => {}
-                ConnectionState::Disconnected => {}
-            }
+                },
+            );
         });
     });
 
@@ -504,7 +614,7 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
                                     .color(TEXT_PRIMARY),
                             );
                             ui.label(
-                                egui::RichText::new("Add Mullvad or PIA")
+                                egui::RichText::new("Add Mullvad, PIA, or Proton")
                                     .size(11.0)
                                     .color(TEXT_SECONDARY),
                             );
@@ -537,137 +647,212 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
             app.navigate(Screen::Locations);
         }
 
-        // Primary Action Row
-        match &app.connection {
-            ConnectionState::Disconnected => {
-                let can_connect = selected
-                    .as_ref()
-                    .map(|r| app.persisted.is_logged_in(r.provider))
-                    .unwrap_or(false);
+        // Primary Action Row (smoothly cross-fades colors & slides Reconnect button in/out)
+        let is_connected = matches!(&app.connection, ConnectionState::Connected { .. });
+        let is_connecting = matches!(&app.connection, ConnectionState::Connecting { .. });
+        let can_connect = selected
+            .as_ref()
+            .map(|r| app.persisted.is_logged_in(r.provider))
+            .unwrap_or(false);
 
-                let label = if can_connect {
-                    "Connect"
-                } else {
-                    "Select location"
-                };
+        let (label, target_base, target_hover, target_press, target_fg) = if is_connected {
+            (
+                "Disconnect",
+                Color32::from_rgb(172, 54, 54),
+                Color32::from_rgb(202, 68, 68),
+                Color32::from_rgb(148, 44, 44),
+                Color32::WHITE,
+            )
+        } else if is_connecting {
+            (
+                "Cancel",
+                Color32::from_rgb(54, 28, 30),
+                Color32::from_rgb(68, 34, 38),
+                Color32::from_rgb(44, 22, 24),
+                ACCENT_UNSECURED,
+            )
+        } else if can_connect {
+            (
+                "Connect",
+                accent,
+                lerp_color(accent, Color32::WHITE, 0.10),
+                lerp_color(accent, Color32::BLACK, 0.14),
+                Color32::from_rgb(8, 12, 12),
+            )
+        } else {
+            (
+                "Select location",
+                BG_CARD_ALT,
+                BG_HOVER,
+                Color32::from_rgb(36, 41, 56),
+                TEXT_PRIMARY,
+            )
+        };
 
-                let btn_bg = if can_connect { accent } else { BG_CARD_ALT };
-                let btn_fg = if can_connect {
-                    Color32::from_rgb(8, 12, 12)
-                } else {
-                    TEXT_PRIMARY
-                };
+        let cur_base = theme::smooth_color(
+            ui.ctx(),
+            egui::Id::new("dock_action_base"),
+            target_base,
+            0.22,
+        );
+        let cur_hover = theme::smooth_color(
+            ui.ctx(),
+            egui::Id::new("dock_action_hover"),
+            target_hover,
+            0.22,
+        );
+        let cur_press = theme::smooth_color(
+            ui.ctx(),
+            egui::Id::new("dock_action_press"),
+            target_press,
+            0.22,
+        );
+        let cur_fg = theme::smooth_color(
+            ui.ctx(),
+            egui::Id::new("dock_action_fg"),
+            target_fg,
+            0.22,
+        );
 
-                if primary_action_button(ui, label, btn_bg, btn_fg, true).clicked() {
-                    if let Some(relay) = selected {
-                        if app.persisted.is_logged_in(relay.provider) {
-                            app.connect_to_relay(relay);
-                        } else {
-                            app.navigate(Screen::Accounts);
-                        }
-                    } else {
-                        app.navigate(Screen::Locations);
-                    }
-                }
+        let raw_rec_t = ui.ctx().animate_bool_with_time(
+            egui::Id::new("dock_reconnect_t"),
+            is_connected,
+            0.22,
+        );
+        let rec_t = ease_out_quint(raw_rec_t);
+        if raw_rec_t > 0.002 && raw_rec_t < 0.998 {
+            ui.ctx().request_repaint();
+        }
+
+        let mut primary_clicked = false;
+        let mut reconnect_clicked = false;
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let total_w = ui.available_width();
+            let show_rec = raw_rec_t > 0.004;
+            let gap_w = if show_rec { 8.0 * rec_t } else { 0.0 };
+            let rec_w = if show_rec {
+                (44.0 * rec_t).max(1.0)
+            } else {
+                0.0
+            };
+            let main_w = (total_w - gap_w - rec_w).max(120.0);
+
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(main_w, 44.0), Sense::click());
+            if ui.is_rect_visible(rect) {
+                let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+                    resp.id.with("h"),
+                    resp.hovered(),
+                    0.14,
+                ));
+                let down = resp.is_pointer_button_down_on();
+                let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+                    resp.id.with("p"),
+                    down,
+                    if down { 0.06 } else { 0.14 },
+                ));
+                let bg = lerp_color(lerp_color(cur_base, cur_hover, hover_t), cur_press, press_t);
+                let draw_rect = Rect::from_center_size(
+                    rect.center(),
+                    rect.size() * (1.0 - 0.025 * press_t),
+                );
+                ui.painter()
+                    .rect_filled(draw_rect, CornerRadius::same(10), bg);
+                ui.painter().text(
+                    draw_rect.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    FontId::new(14.5, FontFamily::Proportional),
+                    cur_fg,
+                );
             }
-            ConnectionState::Connecting { .. } => {
-                if primary_action_button(
-                    ui,
-                    "Cancel",
-                    Color32::from_rgb(54, 28, 30),
-                    ACCENT_UNSECURED,
-                    true,
-                )
+            if resp
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
+            {
+                primary_clicked = true;
+            }
+
+            if show_rec {
+                if gap_w > 0.0 {
+                    ui.add_space(gap_w);
+                }
+                let (r_rect, r_resp) = ui.allocate_exact_size(
+                    Vec2::new(rec_w, 44.0),
+                    if is_connected {
+                        Sense::click()
+                    } else {
+                        Sense::hover()
+                    },
+                );
+                if ui.is_rect_visible(r_rect) {
+                    let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+                        r_resp.id.with("h"),
+                        is_connected && r_resp.hovered(),
+                        0.14,
+                    ));
+                    let down = is_connected && r_resp.is_pointer_button_down_on();
+                    let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+                        r_resp.id.with("p"),
+                        down,
+                        if down { 0.06 } else { 0.14 },
+                    ));
+                    let bg_raw = lerp_color(
+                        lerp_color(BG_CARD_ALT, BG_HOVER, hover_t),
+                        Color32::from_rgb(36, 41, 56),
+                        press_t,
+                    );
+                    let border_raw = lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t);
+                    let alpha_u8 = |c: Color32| -> Color32 {
+                        with_alpha(c, ((c.a() as f32) * rec_t).round().clamp(0.0, 255.0) as u8)
+                    };
+                    let draw_rect = Rect::from_center_size(
+                        r_rect.center(),
+                        r_rect.size() * (1.0 - 0.03 * press_t),
+                    );
+                    let clipped = ui.painter().with_clip_rect(r_rect.intersect(ui.clip_rect()));
+                    clipped.rect(
+                        draw_rect,
+                        CornerRadius::same(10),
+                        alpha_u8(bg_raw),
+                        Stroke::new(1.0_f32, alpha_u8(border_raw)),
+                        StrokeKind::Inside,
+                    );
+                    paint_refresh_icon(
+                        &clipped,
+                        draw_rect.center(),
+                        7.2 * (1.0 - 0.03 * press_t),
+                        hover_t * 0.65,
+                        alpha_u8(TEXT_PRIMARY),
+                    );
+                }
+                if is_connected
+                    && r_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Reconnect")
+                        .clicked()
                 {
-                    app.disconnect();
+                    reconnect_clicked = true;
                 }
             }
-            ConnectionState::Connected { .. } => {
-                ui.horizontal(|ui| {
-                    let gap = 8.0;
-                    let reconnect_w = 44.0;
-                    let disconnect_w = (ui.available_width() - reconnect_w - gap).max(120.0);
+        });
 
-                    let (rect, resp) =
-                        ui.allocate_exact_size(Vec2::new(disconnect_w, 44.0), Sense::click());
-                    if ui.is_rect_visible(rect) {
-                        let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
-                            resp.id.with("h"),
-                            resp.hovered(),
-                            0.14,
-                        ));
-                        let down = resp.is_pointer_button_down_on();
-                        let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
-                            resp.id.with("p"),
-                            down,
-                            if down { 0.06 } else { 0.14 },
-                        ));
-                        let bg = lerp_color(
-                            Color32::from_rgb(172, 54, 54),
-                            Color32::from_rgb(202, 68, 68),
-                            hover_t,
-                        );
-                        let draw_rect = Rect::from_center_size(
-                            rect.center(),
-                            rect.size() * (1.0 - 0.025 * press_t),
-                        );
-                        ui.painter()
-                            .rect_filled(draw_rect, CornerRadius::same(10), bg);
-                        ui.painter().text(
-                            draw_rect.center(),
-                            Align2::CENTER_CENTER,
-                            "Disconnect",
-                            FontId::new(14.5, FontFamily::Proportional),
-                            Color32::WHITE,
-                        );
-                    }
-                    if resp.clicked() {
-                        app.disconnect();
-                    }
-
-                    // Clean animated reconnect button with geometric refresh icon
-                    let (r_rect, r_resp) =
-                        ui.allocate_exact_size(Vec2::new(reconnect_w, 44.0), Sense::click());
-                    if ui.is_rect_visible(r_rect) {
-                        let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
-                            r_resp.id.with("h"),
-                            r_resp.hovered(),
-                            0.14,
-                        ));
-                        let down = r_resp.is_pointer_button_down_on();
-                        let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
-                            r_resp.id.with("p"),
-                            down,
-                            if down { 0.06 } else { 0.14 },
-                        ));
-                        let bg = lerp_color(BG_CARD_ALT, BG_HOVER, hover_t);
-                        let border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t);
-                        let draw_rect = Rect::from_center_size(
-                            r_rect.center(),
-                            r_rect.size() * (1.0 - 0.03 * press_t),
-                        );
-                        ui.painter().rect(
-                            draw_rect,
-                            CornerRadius::same(10),
-                            bg,
-                            Stroke::new(1.0_f32, border),
-                            StrokeKind::Inside,
-                        );
-                        paint_refresh_icon(
-                            ui.painter(),
-                            draw_rect.center(),
-                            7.2,
-                            hover_t * 0.65,
-                            TEXT_PRIMARY,
-                        );
-                    }
-                    if r_resp.on_hover_text("Reconnect").clicked() {
-                        if let Some(relay) = selected {
-                            app.connect_to_relay(relay);
-                        }
-                    }
-                });
+        if primary_clicked {
+            if is_connected || is_connecting {
+                app.disconnect();
+            } else if let Some(relay) = selected {
+                if app.persisted.is_logged_in(relay.provider) {
+                    app.connect_to_relay(relay);
+                } else {
+                    app.navigate(Screen::Accounts);
+                }
+            } else {
+                app.navigate(Screen::Locations);
+            }
+        } else if reconnect_clicked {
+            if let Some(relay) = selected {
+                app.connect_to_relay(relay);
             }
         }
     });
@@ -694,12 +879,13 @@ fn paint_centered_status_row(
     let (rect, _) = ui.allocate_exact_size(Vec2::new(total_w, row_h), Sense::hover());
     if ui.is_rect_visible(rect) {
         let dot_center = Pos2::new(rect.left() + 2.0 + dot_d * 0.5, rect.center().y);
-        let halo_r = if live_pulse {
-            let p = ((time * 2.2).sin() as f32) * 0.5 + 0.5;
-            5.0 + p * 1.5
-        } else {
-            4.8
-        };
+        let pulse_t = ui.ctx().animate_bool_with_time(
+            egui::Id::new("hero_status_pulse"),
+            live_pulse,
+            0.20,
+        );
+        let p = ((time * 2.2).sin() as f32) * 0.5 + 0.5;
+        let halo_r = 4.8 + pulse_t * (0.2 + p * 1.5);
         ui.painter()
             .circle_filled(dot_center, halo_r, with_alpha(color, 44));
         ui.painter().circle_filled(dot_center, dot_d * 0.5, color);
@@ -745,17 +931,25 @@ fn paint_centered_location_subtitle(
             ui.ctx()
                 .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14),
         );
-        if hover_t > 0.01 {
+        let down = resp.is_pointer_button_down_on();
+        let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            down,
+            if down { 0.06 } else { 0.14 },
+        ));
+        let draw_rect =
+            Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.02 * press_t));
+        if hover_t > 0.01 || press_t > 0.01 {
             ui.painter().rect_filled(
-                rect,
+                draw_rect,
                 CornerRadius::same(7),
-                with_alpha(BG_HOVER, (hover_t * 145.0) as u8),
+                with_alpha(BG_HOVER, (hover_t * 145.0 + press_t * 45.0) as u8),
             );
         }
 
         let (fg, pbg) = theme::provider_colors(provider);
         let badge_rect = Rect::from_center_size(
-            Pos2::new(rect.left() + pad_x + badge_w * 0.5, rect.center().y),
+            Pos2::new(draw_rect.left() + pad_x + badge_w * 0.5, draw_rect.center().y),
             Vec2::new(badge_w, badge_h),
         );
         paint_provider_badge_at(ui.painter(), badge_rect, provider, fg, pbg);
@@ -763,7 +957,7 @@ fn paint_centered_location_subtitle(
         let text_col = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t * 0.75);
         let text_pos = Pos2::new(
             badge_rect.right() + gap,
-            rect.center().y - galley.size().y * 0.5,
+            draw_rect.center().y - galley.size().y * 0.5,
         );
         ui.painter().galley(text_pos, galley, text_col);
     }
@@ -787,7 +981,11 @@ fn switch_location_button(ui: &mut Ui, selected: Option<&Relay>) -> egui::Respon
             down,
             if down { 0.06 } else { 0.14 },
         ));
-        let bg = lerp_color(BG_CARD, BG_HOVER, hover_t);
+        let bg = lerp_color(
+            lerp_color(BG_CARD, BG_HOVER, hover_t),
+            Color32::from_rgb(36, 41, 56),
+            press_t,
+        );
         let border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t);
         let draw_rect =
             Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.015 * press_t));
@@ -847,5 +1045,5 @@ fn switch_location_button(ui: &mut Ui, selected: Option<&Relay>) -> egui::Respon
         );
     }
 
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }

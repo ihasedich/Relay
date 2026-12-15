@@ -31,6 +31,8 @@ pub const MULLVAD_FG: Color32 = Color32::from_rgb(230, 182, 84); // Warm Mullvad
 pub const MULLVAD_BG: Color32 = Color32::from_rgb(40, 33, 19);
 pub const PIA_FG: Color32 = Color32::from_rgb(66, 210, 130); // Crisp PIA emerald
 pub const PIA_BG: Color32 = Color32::from_rgb(17, 40, 29);
+pub const PROTON_FG: Color32 = Color32::from_rgb(138, 110, 255); // Crisp Proton violet #8A6EFF
+pub const PROTON_BG: Color32 = Color32::from_rgb(30, 22, 54); // #1E1636
 
 pub fn accent_color(theme: AccentTheme) -> Color32 {
     match theme {
@@ -46,6 +48,7 @@ pub fn provider_colors(provider: Provider) -> (Color32, Color32) {
     match provider {
         Provider::Mullvad => (MULLVAD_FG, MULLVAD_BG),
         Provider::Pia => (PIA_FG, PIA_BG),
+        Provider::Proton => (PROTON_FG, PROTON_BG),
     }
 }
 
@@ -79,6 +82,127 @@ pub fn ease_in_out_cubic(t: f32) -> f32 {
     } else {
         1.0 - (-2.0 * t + 2.0).powi(3) * 0.5
     }
+}
+
+/// Smoothly interpolates a `Color32` toward `target` across frames using frame-rate-independent
+/// exponential smoothing, automatically requesting repaints until settled.
+pub fn smooth_color(
+    ctx: &egui::Context,
+    id: egui::Id,
+    target: Color32,
+    duration: f32,
+) -> Color32 {
+    let target_f = [
+        target.r() as f32,
+        target.g() as f32,
+        target.b() as f32,
+        target.a() as f32,
+    ];
+    let prev: Option<[f32; 4]> = ctx.data(|d| d.get_temp(id));
+    let cur = match prev {
+        None => target_f,
+        Some(mut cur) => {
+            let dt = ctx.input(|i| i.unstable_dt).clamp(0.001, 0.05);
+            let alpha = 1.0 - (-dt * (4.5 / duration.max(0.05))).exp();
+            let mut max_diff = 0.0_f32;
+            for i in 0..4 {
+                cur[i] += (target_f[i] - cur[i]) * alpha;
+                max_diff = max_diff.max((target_f[i] - cur[i]).abs());
+            }
+            if max_diff > 0.6 {
+                ctx.request_repaint();
+                cur
+            } else {
+                target_f
+            }
+        }
+    };
+    ctx.data_mut(|d| d.insert_temp(id, cur));
+    Color32::from_rgba_unmultiplied(
+        cur[0].round().clamp(0.0, 255.0) as u8,
+        cur[1].round().clamp(0.0, 255.0) as u8,
+        cur[2].round().clamp(0.0, 255.0) as u8,
+        cur[3].round().clamp(0.0, 255.0) as u8,
+    )
+}
+
+/// Smoothly animates both vertical height (clipped) and opacity for any collapsible or
+/// conditional UI block. Remembers the natural height in egui temp data so collapsing
+/// is just as smooth as expanding — eliminating abrupt pop-in / pop-out.
+pub fn animated_reveal(
+    ui: &mut Ui,
+    id: egui::Id,
+    open: bool,
+    duration: f32,
+    add_contents: impl FnOnce(&mut Ui),
+) {
+    let raw_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("reveal_t"), open, duration);
+    if raw_t <= 0.002 && !open {
+        return;
+    }
+
+    let height_id = id.with("reveal_h");
+    let body_salt = id.with("reveal_body");
+
+    if raw_t >= 0.998 && open {
+        let resp = ui.scope_builder(egui::UiBuilder::new().id_salt(body_salt), |ui| {
+            add_contents(ui);
+        });
+        let measured = resp.response.rect.height();
+        if measured > 0.0 {
+            ui.ctx().data_mut(|d| d.insert_temp(height_id, measured));
+        }
+        return;
+    }
+
+    let t = ease_out_quint(raw_t);
+    let last_h: Option<f32> = ui.ctx().data(|d| d.get_temp(height_id));
+    let avail_w = ui.available_width().max(1.0);
+    let parent_layout = *ui.layout();
+
+    if let Some(h) = last_h.filter(|&h| h > 0.0) {
+        let cur_h = (h * t).max(0.5);
+        let (alloc_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, cur_h), Sense::hover());
+        let child_max = Rect::from_min_size(
+            alloc_rect.min,
+            Vec2::new(alloc_rect.width(), h.max(2000.0)),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(body_salt)
+                .max_rect(child_max)
+                .layout(parent_layout),
+        );
+        child.set_clip_rect(alloc_rect.intersect(ui.clip_rect()));
+        child.multiply_opacity(t);
+        add_contents(&mut child);
+        let measured = child.min_rect().height();
+        if open && measured > 0.0 {
+            ui.ctx().data_mut(|d| d.insert_temp(height_id, measured));
+        }
+    } else {
+        // Very first frame ever opening: measure natural height inside a 0.5px clipped
+        // child so sibling widgets below never pop/flicker on frame 1.
+        let (alloc_rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 0.5), Sense::hover());
+        let child_max = Rect::from_min_size(alloc_rect.min, Vec2::new(avail_w, 2000.0));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt(body_salt)
+                .max_rect(child_max)
+                .layout(parent_layout),
+        );
+        child.set_clip_rect(alloc_rect.intersect(ui.clip_rect()));
+        child.multiply_opacity(0.0);
+        add_contents(&mut child);
+        let measured = child.min_rect().height();
+        if measured > 0.0 {
+            ui.ctx().data_mut(|d| d.insert_temp(height_id, measured));
+        }
+    }
+
+    ui.ctx().request_repaint();
 }
 
 /// Horizontally centers a column of exact width `content_w` inside `ui` using pure `f32` spacing.
@@ -410,7 +534,11 @@ pub fn primary_action_button(
         );
     }
 
-    resp
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 /// Compact dark secondary button with ease-out hover & tactile press feedback.
@@ -453,7 +581,7 @@ pub fn subtle_button(ui: &mut Ui, label: &str, width: Option<f32>) -> Response {
             TEXT_PRIMARY,
         );
     }
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Secondary button with a crisp vector right-arrow icon and tactile press feedback.
@@ -471,7 +599,11 @@ pub fn subtle_arrow_button(ui: &mut Ui, label: &str, width: f32) -> Response {
             down,
             if down { 0.06 } else { 0.14 },
         ));
-        let bg = lerp_color(BG_CARD_ALT, BG_HOVER, hover_t);
+        let bg = lerp_color(
+            lerp_color(BG_CARD_ALT, BG_HOVER, hover_t),
+            Color32::from_rgb(36, 41, 56),
+            press_t,
+        );
         let border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t);
 
         let scale = 1.0 - 0.028 * press_t;
@@ -501,11 +633,10 @@ pub fn subtle_arrow_button(ui: &mut Ui, label: &str, width: f32) -> Response {
         );
         paint_arrow_right(ui.painter(), arrow_center, 4.5, TEXT_PRIMARY);
     }
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-
-/// Compact pill badge identifying a VPN provider (`MV` or `PIA`).
+/// Compact pill badge identifying a VPN provider (`MV`, `PIA`, or `PR`).
 pub fn provider_badge(ui: &mut Ui, provider: Provider) {
     let (fg, bg) = provider_colors(provider);
     let text = provider.short_tag();
@@ -554,10 +685,11 @@ pub fn toggle_switch_colored(ui: &mut Ui, on: &mut bool, accent: Color32) -> Res
             ui.ctx()
                 .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12),
         );
+        let down = resp.is_pointer_button_down_on();
         let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
             resp.id.with("p"),
-            resp.is_pointer_button_down_on(),
-            0.07,
+            down,
+            if down { 0.06 } else { 0.12 },
         ));
 
         let off_bg = lerp_color(
@@ -579,12 +711,11 @@ pub fn toggle_switch_colored(ui: &mut Ui, on: &mut bool, accent: Color32) -> Res
         ui.painter()
             .rect_filled(knob_rect, CornerRadius::same(knob_r as u8), Color32::WHITE);
     }
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Compact pill toggle chip (`height = 26px`, `CornerRadius::same(8)`) with subtle active
 /// accent fill/border and tactile hover/press spring.
-#[allow(dead_code)]
 pub fn toggle_chip(ui: &mut Ui, label: &str, on: &mut bool, accent: Color32) -> Response {
     let font = FontId::new(11.5, FontFamily::Proportional);
     let text_w = ui
@@ -649,7 +780,6 @@ pub fn toggle_chip(ui: &mut Ui, label: &str, on: &mut bool, accent: Color32) -> 
 
 /// Sleek full-width segmented control bar (`height = 32px`, `BG_INPUT` container with sliding
 /// active pill) for zero-scroll tabbed panels. Returns `Some(new_index)` when changed.
-#[allow(dead_code)]
 pub fn segmented_tabs(
     ui: &mut Ui,
     labels: &[&str],
@@ -672,6 +802,7 @@ pub fn segmented_tabs(
 
     let mut changed = None;
     let mut hovered_idx = None;
+    let mut pressed_idx = None;
     for i in 0..count {
         let seg_rect = Rect::from_min_size(
             Pos2::new(outer.left() + pad + i as f32 * slot_w, outer.top() + pad),
@@ -682,6 +813,9 @@ pub fn segmented_tabs(
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         if seg_resp.hovered() {
             hovered_idx = Some(i);
+        }
+        if seg_resp.is_pointer_button_down_on() {
+            pressed_idx = Some(i);
         }
         if seg_resp.clicked() && i != active_clamped {
             changed = Some(i);
@@ -697,12 +831,26 @@ pub fn segmented_tabs(
             StrokeKind::Inside,
         );
 
+        let target_idx = changed.unwrap_or(active_clamped);
         let slide = ui
             .ctx()
-            .animate_value_with_time(bar_id.with("slide"), active_clamped as f32, 0.16);
-        let pill_rect = Rect::from_min_size(
+            .animate_value_with_time(bar_id.with("slide"), target_idx as f32, 0.18);
+        if (slide - target_idx as f32).abs() > 0.002 {
+            ui.ctx().request_repaint();
+        }
+        let active_down = pressed_idx == Some(target_idx);
+        let pill_press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            bar_id.with("pill_p"),
+            active_down,
+            if active_down { 0.06 } else { 0.14 },
+        ));
+        let base_pill_rect = Rect::from_min_size(
             Pos2::new(outer.left() + pad + slide * slot_w, outer.top() + pad),
             Vec2::new(slot_w, slot_h),
+        );
+        let pill_rect = Rect::from_center_size(
+            base_pill_rect.center(),
+            base_pill_rect.size() * (1.0 - 0.025 * pill_press_t),
         );
         let pill_bg = lerp_color(BG_CARD_ALT, accent, 0.14);
         let pill_border = with_alpha(accent, 92);
@@ -720,24 +868,36 @@ pub fn segmented_tabs(
                 Pos2::new(outer.left() + pad + i as f32 * slot_w, outer.top() + pad),
                 Vec2::new(slot_w, slot_h),
             );
-            let is_active = i == active_clamped;
+            let is_active = i == target_idx;
+            let active_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+                bar_id.with(("act", i)),
+                is_active,
+                0.16,
+            ));
             let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
                 bar_id.with(("h", i)),
                 hovered_idx == Some(i) && !is_active,
                 0.12,
             ));
+            let down = pressed_idx == Some(i) && !is_active;
+            let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+                bar_id.with(("p", i)),
+                down,
+                if down { 0.06 } else { 0.14 },
+            ));
             if hover_t > 0.01 {
+                let hover_rect = Rect::from_center_size(
+                    seg_rect.center(),
+                    seg_rect.size() * (1.0 - 0.025 * press_t),
+                );
                 ui.painter().rect_filled(
-                    seg_rect,
+                    hover_rect,
                     CornerRadius::same(7),
-                    with_alpha(TEXT_SECONDARY, (hover_t * 20.0) as u8),
+                    with_alpha(TEXT_SECONDARY, (hover_t * 20.0 + press_t * 10.0) as u8),
                 );
             }
-            let fg = if is_active {
-                TEXT_PRIMARY
-            } else {
-                lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t)
-            };
+            let inactive_fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t);
+            let fg = lerp_color(inactive_fg, TEXT_PRIMARY, active_t);
             ui.painter().text(
                 seg_rect.center(),
                 Align2::CENTER_CENTER,
@@ -1296,7 +1456,6 @@ pub fn paint_shield_icon(
     ));
 }
 
-
 pub fn paint_arrow_right(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
     let stroke = Stroke::new(1.6_f32, color);
     painter.line_segment(
@@ -1446,8 +1605,6 @@ pub fn paint_eye_icon(
         );
     }
 }
-
-
 
 pub fn paint_star_icon(
     painter: &egui::Painter,

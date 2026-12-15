@@ -6,8 +6,8 @@ use crate::theme::{
     TEXT_SECONDARY,
 };
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Sense, Stroke,
-    StrokeKind, Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout, Pos2, Rect,
+    Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use relay_core::{AccentTheme, BackgroundStyle, DnsMode};
 
@@ -18,26 +18,75 @@ pub fn render_settings(app: &mut RelayApp, ui: &mut Ui) {
     let content_w = (avail_w - 28.0).clamp(280.0, 520.0);
     let accent = app.accent();
 
+    let active_idx = match app.settings_tab {
+        SettingsTab::General => 0,
+        SettingsTab::Appearance => 1,
+        SettingsTab::Accounts => 2,
+    };
+
     centered_column(ui, content_w, 10.0, 8.0, |ui| {
-        settings_tab_bar(ui, &mut app.settings_tab, content_w, accent);
+        if let Some(new_idx) =
+            theme::segmented_tabs(ui, &["General", "Appearance", "Accounts"], active_idx, accent)
+        {
+            app.settings_tab = match new_idx {
+                0 => SettingsTab::General,
+                1 => SettingsTab::Appearance,
+                _ => SettingsTab::Accounts,
+            };
+        }
     });
+
+    let current_idx = match app.settings_tab {
+        SettingsTab::General => 0usize,
+        SettingsTab::Appearance => 1,
+        SettingsTab::Accounts => 2,
+    };
+    let tab_anim_id = ui.id().with("settings_tab_entrance");
+    let now = ui.input(|i| i.time);
+    let (prev_idx, prev_time): (usize, f64) = ui
+        .ctx()
+        .data(|d| d.get_temp(tab_anim_id))
+        .unwrap_or((current_idx, now - 1.0));
+    let switched_at = if prev_idx != current_idx {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(tab_anim_id, (current_idx, now)));
+        now
+    } else {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(tab_anim_id, (prev_idx, prev_time)));
+        prev_time
+    };
+    let raw_fade = ((now - switched_at) as f32 / 0.18).clamp(0.0, 1.0);
+    let tab_alpha = ease_out_quint(raw_fade);
+    if raw_fade < 1.0 {
+        ui.ctx().request_repaint();
+    }
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
             centered_column(ui, content_w, 2.0, 14.0, |ui| {
-                let inner_w = (content_w - 28.0).max(200.0);
-                match app.settings_tab {
-                    SettingsTab::General => {
-                        changed |= render_general_tab(app, ui, content_w, inner_w, accent);
+                ui.scope(|ui| {
+                    if raw_fade < 1.0 {
+                        ui.multiply_opacity(tab_alpha);
+                        let slide_y = (1.0 - tab_alpha) * 4.0;
+                        if slide_y > 0.1 {
+                            ui.add_space(slide_y);
+                        }
                     }
-                    SettingsTab::Appearance => {
-                        changed |= render_appearance_tab(app, ui, inner_w, accent);
+                    let inner_w = (content_w - 28.0).max(200.0);
+                    match app.settings_tab {
+                        SettingsTab::General => {
+                            changed |= render_general_tab(app, ui, content_w, inner_w, accent);
+                        }
+                        SettingsTab::Appearance => {
+                            changed |= render_appearance_tab(app, ui, inner_w, accent);
+                        }
+                        SettingsTab::Accounts => {
+                            crate::views::accounts::render_accounts_content(app, ui, content_w);
+                        }
                     }
-                    SettingsTab::Accounts => {
-                        crate::views::accounts::render_accounts_content(app, ui, content_w);
-                    }
-                }
+                });
             });
         });
 
@@ -128,6 +177,7 @@ fn render_general_tab(
         );
 
         let custom_active = matches!(app.persisted.settings.dns_mode, DnsMode::Custom(_));
+        ui.spacing_mut().item_spacing.y = 0.0;
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("DNS").size(12.5).color(TEXT_PRIMARY));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -148,42 +198,54 @@ fn render_general_tab(
             });
         });
 
-        if custom_active {
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 32.0), Sense::hover());
-            let focus_id = ui.id().with("custom_dns_edit");
-            let focused = ui.memory(|m| m.has_focus(focus_id));
-            let focus_t = ui
-                .ctx()
-                .animate_bool_with_time(focus_id.with("f"), focused, 0.14);
-            ui.painter().rect(
-                rect,
-                CornerRadius::same(7),
-                BG_INPUT,
-                Stroke::new(1.0_f32, lerp_color(BORDER_SUBTLE, BORDER_STRONG, focus_t)),
-                StrokeKind::Inside,
-            );
-            let (resp, _) = add_centered_singleline(
-                ui,
-                rect,
-                10.0,
-                10.0,
-                focus_id,
-                &mut app.persisted.settings.custom_dns_input,
-                "1.1.1.1, 1.0.0.1",
-                FontId::monospace(12.0),
-                false,
-            );
-            if resp.changed() {
-                app.persisted.settings.dns_mode =
-                    DnsMode::Custom(app.persisted.settings.custom_dns_input.clone());
-                changed = true;
-            }
-        }
+        theme::animated_reveal(
+            ui,
+            ui.id().with("custom_dns_reveal"),
+            custom_active,
+            0.20,
+            |ui| {
+                ui.add_space(8.0);
+                let (rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 32.0), Sense::hover());
+                let focus_id = ui.id().with("custom_dns_edit");
+                let focused = ui.memory(|m| m.has_focus(focus_id));
+                let focus_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+                    focus_id.with("f"),
+                    focused,
+                    0.14,
+                ));
+                ui.painter().rect(
+                    rect,
+                    CornerRadius::same(7),
+                    BG_INPUT,
+                    Stroke::new(1.0_f32, lerp_color(BORDER_SUBTLE, BORDER_STRONG, focus_t)),
+                    StrokeKind::Inside,
+                );
+                let (resp, _) = add_centered_singleline(
+                    ui,
+                    rect,
+                    10.0,
+                    10.0,
+                    focus_id,
+                    &mut app.persisted.settings.custom_dns_input,
+                    "1.1.1.1, 1.0.0.1",
+                    FontId::monospace(12.0),
+                    false,
+                );
+                if resp.changed() {
+                    app.persisted.settings.dns_mode =
+                        DnsMode::Custom(app.persisted.settings.custom_dns_input.clone());
+                    changed = true;
+                }
+            },
+        );
     });
 
     ui.add_space(10.0);
 
-    // 3. Tools — compact side-by-side footer row
+    // 3. Tools — compact side-by-side footer row + animated collapsible drawers
+    let prev_sy = ui.spacing().item_spacing.y;
+    ui.spacing_mut().item_spacing.y = 0.0;
+
     let half = (content_w - 8.0) * 0.5;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
@@ -201,89 +263,123 @@ fn render_general_tab(
         }
     });
 
-    if let Some((title, conf)) = app.exported_conf.clone() {
-        ui.add_space(10.0);
-        card_frame().show(ui, |ui| {
-            ui.set_width(inner_w);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new(&title).size(12.0).strong().color(accent));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if compact_pill_button(ui, "Close", true).clicked() {
-                        app.exported_conf = None;
-                    }
-                    if compact_pill_button(ui, "Copy", true).clicked() {
-                        ui.ctx().copy_text(conf.clone());
-                        app.set_notice("Copied WireGuard .conf");
-                    }
+    let export_cache_id = ui.id().with("exported_conf_cache");
+    if let Some(pair) = &app.exported_conf {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(export_cache_id, pair.clone()));
+    }
+    let export_open = app.exported_conf.is_some();
+    let mut export_rendered = false;
+    theme::animated_reveal(
+        ui,
+        ui.id().with("export_conf_reveal"),
+        export_open,
+        0.22,
+        |ui| {
+            export_rendered = true;
+            ui.spacing_mut().item_spacing.y = prev_sy;
+            let cached: Option<(String, String)> = app
+                .exported_conf
+                .clone()
+                .or_else(|| ui.ctx().data(|d| d.get_temp(export_cache_id)));
+            if let Some((title, conf)) = cached {
+                ui.add_space(10.0);
+                card_frame().show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(&title).size(12.0).strong().color(accent));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if compact_pill_button(ui, "Close", export_open).clicked() {
+                                app.exported_conf = None;
+                            }
+                            if compact_pill_button(ui, "Copy", export_open).clicked() {
+                                ui.ctx().copy_text(conf.clone());
+                                app.set_notice("Copied WireGuard .conf");
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let mut readonly = conf;
+                    egui::Frame::new()
+                        .fill(BG_INPUT)
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut readonly)
+                                    .font(FontId::monospace(10.5))
+                                    .frame(false)
+                                    .desired_rows(8)
+                                    .desired_width((inner_w - 16.0).max(160.0)),
+                            );
+                        });
                 });
-            });
-            ui.add_space(6.0);
-            let mut readonly = conf;
-            egui::Frame::new()
-                .fill(BG_INPUT)
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut readonly)
-                            .font(FontId::monospace(10.5))
-                            .frame(false)
-                            .desired_rows(8)
-                            .desired_width((inner_w - 16.0).max(160.0)),
-                    );
-                });
-        });
+            }
+        },
+    );
+    if !export_open && !export_rendered {
+        ui.ctx()
+            .data_mut(|d| d.remove::<(String, String)>(export_cache_id));
     }
 
-    if app.show_logs {
-        ui.add_space(10.0);
-        card_frame().show(ui, |ui| {
-            ui.set_width(inner_w);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("Logs ({})", app.logs.len()))
-                        .size(12.0)
-                        .strong()
-                        .color(TEXT_SECONDARY),
-                );
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if compact_pill_button(ui, "Hide", true).clicked() {
-                        app.show_logs = false;
-                    }
+    theme::animated_reveal(
+        ui,
+        ui.id().with("logs_viewer_reveal"),
+        app.show_logs,
+        0.22,
+        |ui| {
+            ui.spacing_mut().item_spacing.y = prev_sy;
+            ui.add_space(10.0);
+            card_frame().show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Logs ({})", app.logs.len()))
+                            .size(12.0)
+                            .strong()
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if compact_pill_button(ui, "Hide", app.show_logs).clicked() {
+                            app.show_logs = false;
+                        }
+                    });
                 });
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(BG_INPUT)
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width((inner_w - 16.0).max(160.0));
+                        if app.logs.is_empty() {
+                            ui.label(
+                                egui::RichText::new("No log entries yet.")
+                                    .size(10.5)
+                                    .color(TEXT_DIM),
+                            );
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .max_height(150.0)
+                                .stick_to_bottom(true)
+                                .show(ui, |ui| {
+                                    for line in &app.logs {
+                                        ui.label(
+                                            egui::RichText::new(line)
+                                                .size(10.0)
+                                                .monospace()
+                                                .color(TEXT_SECONDARY),
+                                        );
+                                    }
+                                });
+                        }
+                    });
             });
-            ui.add_space(6.0);
-            egui::Frame::new()
-                .fill(BG_INPUT)
-                .corner_radius(CornerRadius::same(7))
-                .inner_margin(egui::Margin::same(8))
-                .show(ui, |ui| {
-                    ui.set_width((inner_w - 16.0).max(160.0));
-                    if app.logs.is_empty() {
-                        ui.label(
-                            egui::RichText::new("No log entries yet.")
-                                .size(10.5)
-                                .color(TEXT_DIM),
-                        );
-                    } else {
-                        egui::ScrollArea::vertical()
-                            .max_height(150.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                for line in &app.logs {
-                                    ui.label(
-                                        egui::RichText::new(line)
-                                            .size(10.0)
-                                            .monospace()
-                                            .color(TEXT_SECONDARY),
-                                    );
-                                }
-                            });
-                    }
-                });
-        });
-    }
+        },
+    );
+
+    ui.spacing_mut().item_spacing.y = prev_sy;
 
     changed
 }
@@ -394,100 +490,60 @@ fn render_appearance_tab(
 
     ui.add_space(10.0);
 
-    // 2. Dashboard telemetry card — master toggle + compact wrapping chips
+    // 2. Dashboard telemetry card — master toggle + smoothly revealed wrapping chips
     card_frame().show(ui, |ui| {
         ui.set_width(inner_w);
         let tc = &mut app.persisted.settings.tunnel_card;
 
+        let prev_sy = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
         changed |= clean_toggle_row(ui, "Telemetry card", &mut tc.visible, accent);
 
-        if tc.visible {
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                changed |= toggle_chip(ui, "Exit IP", &mut tc.show_exit_ip, accent);
-                changed |= toggle_chip(ui, "Local IP", &mut tc.show_local_ip, accent);
-                changed |= toggle_chip(ui, "Entry", &mut tc.show_entry_ip, accent);
-                changed |= toggle_chip(ui, "Speeds", &mut tc.show_speeds, accent);
-                changed |= toggle_chip(ui, "Totals", &mut tc.show_totals, accent);
-                changed |= toggle_chip(ui, "Uptime", &mut tc.show_uptime, accent);
-                changed |= toggle_chip(ui, "Handshake", &mut tc.show_handshake, accent);
-            });
-        }
+        theme::animated_reveal(
+            ui,
+            ui.id().with("telemetry_chips_reveal"),
+            tc.visible,
+            0.20,
+            |ui| {
+                ui.spacing_mut().item_spacing.y = prev_sy;
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    changed |= theme::toggle_chip(ui, "Exit IP", &mut tc.show_exit_ip, accent)
+                        .changed();
+                    changed |= theme::toggle_chip(ui, "Local IP", &mut tc.show_local_ip, accent)
+                        .changed();
+                    changed |= theme::toggle_chip(ui, "Entry", &mut tc.show_entry_ip, accent)
+                        .changed();
+                    changed |= theme::toggle_chip(ui, "Speeds", &mut tc.show_speeds, accent)
+                        .changed();
+                    changed |= theme::toggle_chip(ui, "Totals", &mut tc.show_totals, accent)
+                        .changed();
+                    changed |= theme::toggle_chip(ui, "Uptime", &mut tc.show_uptime, accent)
+                        .changed();
+                    changed |=
+                        theme::toggle_chip(ui, "Handshake", &mut tc.show_handshake, accent)
+                            .changed();
+                });
+            },
+        );
+        ui.spacing_mut().item_spacing.y = prev_sy;
     });
 
     changed
 }
 
-fn settings_tab_bar(ui: &mut Ui, current: &mut SettingsTab, width: f32, accent: Color32) {
-    let tabs = [
-        (SettingsTab::General, "General"),
-        (SettingsTab::Appearance, "Appearance"),
-        (SettingsTab::Accounts, "Accounts"),
-    ];
-    let height = 34.0;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
-    }
-
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(9),
-        BG_INPUT,
-        Stroke::new(1.0_f32, BORDER_SUBTLE),
-        StrokeKind::Inside,
+fn hover_press(ui: &Ui, id: egui::Id, hovered: bool, pressed: bool) -> (f32, f32) {
+    let h = ease_out_quint(
+        ui.ctx()
+            .animate_bool_with_time(id.with("h"), hovered, 0.12),
     );
-
-    let inner = rect.shrink(3.0);
-    let seg_w = inner.width() / tabs.len() as f32;
-    let active_idx = tabs
-        .iter()
-        .position(|(t, _)| *t == *current)
-        .unwrap_or(0) as f32;
-    let slide = ui
-        .ctx()
-        .animate_value_with_time(ui.id().with("settings_seg_slide"), active_idx, 0.16);
-
-    let indicator = Rect::from_min_size(
-        Pos2::new(inner.left() + slide * seg_w, inner.top()),
-        Vec2::new(seg_w, inner.height()),
-    );
-    ui.painter().rect(
-        indicator,
-        CornerRadius::same(7),
-        BG_CARD_ALT,
-        Stroke::new(1.0_f32, lerp_color(BORDER_STRONG, accent, 0.30)),
-        StrokeKind::Inside,
-    );
-
-    for (idx, (tab, label)) in tabs.iter().enumerate() {
-        let seg_rect = Rect::from_min_size(
-            Pos2::new(inner.left() + idx as f32 * seg_w, inner.top()),
-            Vec2::new(seg_w, inner.height()),
-        );
-        let resp = ui.interact(seg_rect, ui.id().with(("settings_tab", idx)), Sense::click());
-        let active = *current == *tab;
-        let h = ease_out_quint(
-            ui.ctx()
-                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12),
-        );
-        let fg = if active {
-            TEXT_PRIMARY
-        } else {
-            lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, h * 0.75)
-        };
-        ui.painter().text(
-            seg_rect.center(),
-            Align2::CENTER_CENTER,
-            *label,
-            FontId::new(12.0, FontFamily::Proportional),
-            fg,
-        );
-        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-            *current = *tab;
-        }
-    }
+    let p = ease_out_quint(ui.ctx().animate_bool_with_time(
+        id.with("p"),
+        pressed,
+        if pressed { 0.06 } else { 0.14 },
+    ));
+    (h, p)
 }
 
 fn clean_toggle_row(ui: &mut Ui, title: &str, val: &mut bool, accent: Color32) -> bool {
@@ -541,27 +597,33 @@ fn compact_pill_button(ui: &mut Ui, label: &str, enabled: bool) -> egui::Respons
         if enabled { Sense::click() } else { Sense::hover() },
     );
     if ui.is_rect_visible(rect) {
-        let h = ease_out_quint(ui.ctx().animate_bool_with_time(
-            resp.id.with("h"),
+        let (h, p) = hover_press(
+            ui,
+            resp.id,
             enabled && resp.hovered(),
-            0.12,
-        ));
+            enabled && resp.is_pointer_button_down_on(),
+        );
+        let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p));
         ui.painter().rect(
-            rect,
+            draw_rect,
             CornerRadius::same(7),
             lerp_color(BG_CARD_ALT, BG_HOVER, h),
             Stroke::new(1.0_f32, lerp_color(BORDER_SUBTLE, BORDER_STRONG, h)),
             StrokeKind::Inside,
         );
         ui.painter().text(
-            rect.center(),
+            draw_rect.center(),
             Align2::CENTER_CENTER,
             label,
             font,
             if enabled { TEXT_PRIMARY } else { TEXT_DIM },
         );
     }
-    resp
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 fn compact_accent_pill(
@@ -580,11 +642,12 @@ fn compact_accent_pill(
         if enabled { Sense::click() } else { Sense::hover() },
     );
     if ui.is_rect_visible(rect) {
-        let h = ease_out_quint(ui.ctx().animate_bool_with_time(
-            resp.id.with("h"),
+        let (h, p) = hover_press(
+            ui,
+            resp.id,
             enabled && resp.hovered(),
-            0.12,
-        ));
+            enabled && resp.is_pointer_button_down_on(),
+        );
         let bg = if enabled {
             lerp_color(with_alpha(accent, 36), with_alpha(accent, 64), h)
         } else {
@@ -595,15 +658,16 @@ fn compact_accent_pill(
         } else {
             BORDER_SUBTLE
         };
+        let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p));
         ui.painter().rect(
-            rect,
+            draw_rect,
             CornerRadius::same(7),
             bg,
             Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
         ui.painter().text(
-            rect.center(),
+            draw_rect.center(),
             Align2::CENTER_CENTER,
             label,
             font,
@@ -614,7 +678,11 @@ fn compact_accent_pill(
             },
         );
     }
-    resp
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 fn compact_danger_pill(ui: &mut Ui, label: &str, enabled: bool) -> egui::Response {
@@ -628,25 +696,27 @@ fn compact_danger_pill(ui: &mut Ui, label: &str, enabled: bool) -> egui::Respons
         if enabled { Sense::click() } else { Sense::hover() },
     );
     if ui.is_rect_visible(rect) {
-        let h = ease_out_quint(ui.ctx().animate_bool_with_time(
-            resp.id.with("h"),
+        let (h, p) = hover_press(
+            ui,
+            resp.id,
             enabled && resp.hovered(),
-            0.12,
-        ));
+            enabled && resp.is_pointer_button_down_on(),
+        );
         let bg = lerp_color(
             Color32::from_rgb(42, 20, 24),
             Color32::from_rgb(132, 38, 44),
             h,
         );
+        let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p));
         ui.painter().rect(
-            rect,
+            draw_rect,
             CornerRadius::same(7),
             bg,
             Stroke::new(1.0_f32, ACCENT_UNSECURED.linear_multiply(0.5)),
             StrokeKind::Inside,
         );
         ui.painter().text(
-            rect.center(),
+            draw_rect.center(),
             Align2::CENTER_CENTER,
             label,
             font,
@@ -657,7 +727,11 @@ fn compact_danger_pill(ui: &mut Ui, label: &str, enabled: bool) -> egui::Respons
             },
         );
     }
-    resp
+    if enabled {
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
 fn inline_choice_pill(
@@ -673,10 +747,7 @@ fn inline_choice_pill(
     let w = (galley.size().x + 18.0).max(56.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 25.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let h = ease_out_quint(
-            ui.ctx()
-                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12),
-        );
+        let (h, p) = hover_press(ui, resp.id, resp.hovered(), resp.is_pointer_button_down_on());
         let a = ease_out_quint(
             ui.ctx()
                 .animate_bool_with_time(resp.id.with("a"), active, 0.14),
@@ -692,17 +763,18 @@ fn inline_choice_pill(
             a,
         );
         let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, a.max(h * 0.7));
+        let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p));
         ui.painter().rect(
-            rect,
+            draw_rect,
             CornerRadius::same(7),
             bg,
             Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
         ui.painter()
-            .text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+            .text(draw_rect.center(), Align2::CENTER_CENTER, label, font, fg);
     }
-    resp
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn footer_tool_button(
@@ -714,10 +786,7 @@ fn footer_tool_button(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let h = ease_out_quint(
-            ui.ctx()
-                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12),
-        );
+        let (h, p) = hover_press(ui, resp.id, resp.hovered(), resp.is_pointer_button_down_on());
         let a = ease_out_quint(
             ui.ctx()
                 .animate_bool_with_time(resp.id.with("a"), active, 0.14),
@@ -733,22 +802,23 @@ fn footer_tool_button(
             a,
         );
         let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, a.max(h * 0.75));
+        let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.028 * p));
         ui.painter().rect(
-            rect,
+            draw_rect,
             CornerRadius::same(8),
             bg,
             Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
         ui.painter().text(
-            rect.center(),
+            draw_rect.center(),
             Align2::CENTER_CENTER,
             label,
             FontId::new(11.5, FontFamily::Proportional),
             fg,
         );
     }
-    resp
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn choice_pill(
@@ -760,10 +830,7 @@ fn choice_pill(
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let h = ease_out_quint(
-            ui.ctx()
-                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12),
-        );
+        let (h, p) = hover_press(ui, resp.id, resp.hovered(), resp.is_pointer_button_down_on());
         let a = ease_out_quint(
             ui.ctx()
                 .animate_bool_with_time(resp.id.with("a"), active, 0.14),
@@ -779,22 +846,23 @@ fn choice_pill(
             a,
         );
         let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, a.max(h * 0.7));
+        let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p));
         ui.painter().rect(
-            rect,
+            draw_rect,
             CornerRadius::same(7),
             bg,
             Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
         ui.painter().text(
-            rect.center(),
+            draw_rect.center(),
             Align2::CENTER_CENTER,
             label,
             FontId::new(11.5, FontFamily::Proportional),
             fg,
         );
     }
-    resp
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn accent_swatch_pill(ui: &mut Ui, theme_choice: AccentTheme, active: bool) -> egui::Response {
@@ -807,10 +875,7 @@ fn accent_swatch_pill(ui: &mut Ui, theme_choice: AccentTheme, active: bool) -> e
     let w = galley.size().x + 25.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let h = ease_out_quint(
-            ui.ctx()
-                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12),
-        );
+        let (h, p) = hover_press(ui, resp.id, resp.hovered(), resp.is_pointer_button_down_on());
         let a = ease_out_quint(
             ui.ctx()
                 .animate_bool_with_time(resp.id.with("a"), active, 0.14),
@@ -825,84 +890,26 @@ fn accent_swatch_pill(ui: &mut Ui, theme_choice: AccentTheme, active: bool) -> e
             col.linear_multiply(0.8),
             a,
         );
+        let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p));
         ui.painter().rect(
-            rect,
+            draw_rect,
             CornerRadius::same(7),
             bg,
             Stroke::new(1.0_f32, border),
             StrokeKind::Inside,
         );
-        ui.painter()
-            .circle_filled(Pos2::new(rect.left() + 10.0, rect.center().y), 3.8, col);
+        ui.painter().circle_filled(
+            Pos2::new(draw_rect.left() + 10.0, draw_rect.center().y),
+            3.8,
+            col,
+        );
         ui.painter().text(
-            Pos2::new(rect.left() + 18.0, rect.center().y),
+            Pos2::new(draw_rect.left() + 18.0, draw_rect.center().y),
             Align2::LEFT_CENTER,
             label,
             font,
             lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, a.max(h * 0.7)),
         );
     }
-    resp
-}
-
-fn toggle_chip(ui: &mut Ui, label: &str, val: &mut bool, accent: Color32) -> bool {
-    let font = FontId::new(11.0, FontFamily::Proportional);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font.clone(), TEXT_PRIMARY);
-    let w = galley.size().x + 26.0;
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
-    let clicked = resp.clicked();
-    if clicked {
-        *val = !*val;
-    }
-
-    if ui.is_rect_visible(rect) {
-        let h = ease_out_quint(
-            ui.ctx()
-                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.12),
-        );
-        let a = ease_out_quint(
-            ui.ctx()
-                .animate_bool_with_time(resp.id.with("a"), *val, 0.14),
-        );
-        let bg = lerp_color(
-            lerp_color(BG_CARD_ALT, BG_HOVER, h),
-            with_alpha(accent, 30),
-            a,
-        );
-        let border = lerp_color(
-            lerp_color(BORDER_SUBTLE, BORDER_STRONG, h),
-            accent.linear_multiply(0.75),
-            a,
-        );
-        let dot_col = lerp_color(TEXT_DIM, accent, a);
-        let fg = lerp_color(TEXT_DIM, TEXT_PRIMARY, a.max(h * 0.55));
-
-        ui.painter().rect(
-            rect,
-            CornerRadius::same(7),
-            bg,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
-
-        let dot_c = Pos2::new(rect.left() + 10.5, rect.center().y);
-        if a > 0.15 {
-            ui.painter().circle_filled(dot_c, 2.8 * a.min(1.0), dot_col);
-        } else {
-            ui.painter()
-                .circle_stroke(dot_c, 2.6, Stroke::new(1.1_f32, dot_col));
-        }
-
-        ui.painter().text(
-            Pos2::new(rect.left() + 18.5, rect.center().y),
-            Align2::LEFT_CENTER,
-            label,
-            font,
-            fg,
-        );
-    }
-
-    clicked
+    resp.on_hover_cursor(CursorIcon::PointingHand)
 }
