@@ -8,7 +8,7 @@ use relay_core::{
 };
 use relay_tunnel::{
     install_service_elevated, is_daemon_available, is_service_installed, service_display_name,
-    uninstall_service_elevated, TunnelController,
+    uninstall_service_elevated, TunnelController, TunnelStats,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
@@ -152,6 +152,7 @@ pub enum WorkerEvent {
     Connected {
         relay: Relay,
         config: TunnelConfig,
+        stats: TunnelStats,
     },
     ExitIpResolved {
         relay_id: String,
@@ -223,6 +224,30 @@ struct StatsTracker {
     prev_sample: Instant,
 }
 
+impl StatsTracker {
+    fn new(stats: &TunnelStats, now: Instant) -> Self {
+        Self {
+            prev_rx: stats.rx_bytes,
+            prev_tx: stats.tx_bytes,
+            prev_sample: now,
+        }
+    }
+
+    fn sample(&mut self, stats: &TunnelStats, now: Instant) -> WorkerEvent {
+        let elapsed = now.duration_since(self.prev_sample).as_secs_f64().max(0.001);
+        let rx_rate_bps = stats.rx_bytes.saturating_sub(self.prev_rx) as f64 / elapsed;
+        let tx_rate_bps = stats.tx_bytes.saturating_sub(self.prev_tx) as f64 / elapsed;
+        *self = Self::new(stats, now);
+        WorkerEvent::StatsUpdated {
+            rx_bytes: stats.rx_bytes,
+            tx_bytes: stats.tx_bytes,
+            rx_rate_bps,
+            tx_rate_bps,
+            last_handshake_epoch_secs: stats.last_handshake_epoch_secs,
+        }
+    }
+}
+
 async fn worker_loop(
     mut cmd_rx: mpsc::UnboundedReceiver<WorkerCmd>,
     evt_tx: mpsc::UnboundedSender<WorkerEvent>,
@@ -276,15 +301,15 @@ async fn worker_loop(
     let connect_gen = Arc::new(AtomicU64::new(0));
     let ping_gen = Arc::new(AtomicU64::new(0));
     let fastest_gen = Arc::new(AtomicU64::new(0));
-    let stats_tracker = Arc::new(Mutex::new(StatsTracker {
-        prev_rx: 0,
-        prev_tx: 0,
-        prev_sample: Instant::now(),
-    }));
+    // Updating an atomic in the connect task cannot wake a disabled select! branch.
+    // Send the initial sample to the worker so it starts the timer without another UI command.
+    let (stats_tx, mut stats_rx) = mpsc::unbounded_channel();
+    let mut stats_tracker: Option<StatsTracker> = None;
     let mut active_connect_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_ping_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_fastest_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut stats_interval = tokio::time::interval(Duration::from_secs(1));
+    stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -1016,7 +1041,8 @@ async fn worker_loop(
                         let controller = Arc::clone(&controller);
                         let is_connected = Arc::clone(&is_connected);
                         let connect_gen = Arc::clone(&connect_gen);
-                        let stats_tracker = Arc::clone(&stats_tracker);
+                        stats_tracker = None;
+                        let stats_tx = stats_tx.clone();
                         let evt_tx = evt_tx.clone();
                         let ctx = ctx.clone();
 
@@ -1135,14 +1161,8 @@ async fn worker_loop(
                                     }
 
                                     match connect_res {
-                                        Ok(_) => {
+                                        Ok(stats) => {
                                             is_connected.store(true, Ordering::SeqCst);
-                                            {
-                                                let mut st = stats_tracker.lock().await;
-                                                st.prev_rx = 0;
-                                                st.prev_tx = 0;
-                                                st.prev_sample = Instant::now();
-                                            }
                                             let relay_id = relay.id.clone();
                                             emit_log(&evt_tx, &ctx, format!(
                                                 "Connected via {} -> {}:{} (tunnel {})",
@@ -1151,7 +1171,9 @@ async fn worker_loop(
                                                 cfg.endpoint_port,
                                                 cfg.address_v4
                                             ));
-                                            emit(&evt_tx, &ctx, WorkerEvent::Connected { relay, config: cfg });
+                                            let tracker = StatsTracker::new(&stats, Instant::now());
+                                            emit(&evt_tx, &ctx, WorkerEvent::Connected { relay, config: cfg, stats });
+                                            let _ = stats_tx.send((my_gen, tracker));
 
                                             let tx_ip = evt_tx.clone();
                                             let ctx_ip = ctx.clone();
@@ -1224,11 +1246,7 @@ async fn worker_loop(
                             }
                         }
 
-                        {
-                            let mut st = stats_tracker.lock().await;
-                            st.prev_rx = 0;
-                            st.prev_tx = 0;
-                        }
+                        stats_tracker = None;
                         emit(&evt_tx, &ctx, WorkerEvent::Disconnected);
                         if was_connected {
                             emit_log(&evt_tx, &ctx, "Disconnected cleanly");
@@ -1319,30 +1337,49 @@ async fn worker_loop(
                 }
             }
 
-            _ = stats_interval.tick(), if is_connected.load(Ordering::SeqCst) => {
-                // Only poll if controller isn't busy with a connect/disconnect
-                if let Ok(mut ctrl) = controller.try_lock() {
+            Some((generation, tracker)) = stats_rx.recv() => {
+                if generation == connect_gen.load(Ordering::SeqCst) {
+                    stats_tracker = Some(tracker);
+                    stats_interval.reset();
+                }
+            }
+            _ = stats_interval.tick(), if stats_tracker.is_some() => {
+                if let (Some(tracker), Ok(mut ctrl)) = (&mut stats_tracker, controller.try_lock()) {
                     if let Ok(stats) = ctrl.stats().await {
                         if stats.active {
-                            let mut st = stats_tracker.lock().await;
-                            let dt = st.prev_sample.elapsed().as_secs_f64().max(0.1);
-                            let rx_rate = stats.rx_bytes.saturating_sub(st.prev_rx) as f64 / dt;
-                            let tx_rate = stats.tx_bytes.saturating_sub(st.prev_tx) as f64 / dt;
-                            st.prev_rx = stats.rx_bytes;
-                            st.prev_tx = stats.tx_bytes;
-                            st.prev_sample = Instant::now();
-
-                            emit(&evt_tx, &ctx, WorkerEvent::StatsUpdated {
-                                rx_bytes: stats.rx_bytes,
-                                tx_bytes: stats.tx_bytes,
-                                rx_rate_bps: rx_rate,
-                                tx_rate_bps: tx_rate,
-                                last_handshake_epoch_secs: stats.last_handshake_epoch_secs,
-                            });
+                            emit(&evt_tx, &ctx, tracker.sample(&stats, Instant::now()));
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rates_use_elapsed_time_and_totals_survive_idle_ticks() {
+        let start = Instant::now();
+        let mut stats = TunnelStats {
+            active: true,
+            rx_bytes: 100,
+            tx_bytes: 20,
+            ..Default::default()
+        };
+        let mut tracker = StatsTracker::new(&stats, start);
+        stats.rx_bytes += 4096;
+        stats.tx_bytes += 512;
+        for (seconds, expected) in [(2, (2048.0, 256.0)), (3, (0.0, 0.0))] {
+            let WorkerEvent::StatsUpdated {
+                rx_bytes, tx_bytes, rx_rate_bps, tx_rate_bps, ..
+            } = tracker.sample(&stats, start + Duration::from_secs(seconds)) else {
+                unreachable!()
+            };
+            assert_eq!((rx_rate_bps, tx_rate_bps), expected);
+            assert_eq!((rx_bytes, tx_bytes), (4196, 532));
         }
     }
 }

@@ -1,7 +1,7 @@
 use crate::app::{ConnectionState, RelayApp, Screen};
 use crate::theme::{
     self, aligned_row, centered_column, ease_out_quint, format_bytes, format_rate, format_uptime,
-    ip_or_dots, lerp_color, paint_bolt_icon, paint_chevron, paint_dashboard_background,
+    ip_or_dots, lerp_color, paint_bolt_icon, paint_chevron,
     paint_eye_icon, paint_ping_badge, paint_provider_badge_at, paint_refresh_icon,
     paint_signal_bars,
     paint_shield_emblem_animated, ping_color, primary_action_button,
@@ -27,8 +27,30 @@ struct TelemetrySnapshot {
     last_handshake_epoch_secs: u64,
 }
 
+pub(super) struct HeroLayout {
+    pub top_pad: f32,
+    pub diameter: f32,
+    pub label_y: f32,
+    pub compact: bool,
+}
+
+pub(super) fn hero_layout(height: f32, telemetry_t: f32, card: &relay_core::TunnelCardConfig) -> HeroLayout {
+    let rows = u8::from(card.show_exit_ip)
+        + u8::from(card.show_local_ip)
+        + u8::from(card.show_entry_ip);
+    let traffic_h = if card.show_speeds || card.show_totals { 38.0 } else { 0.0 };
+    let card_h = 56.0 + 22.0 * f32::from(rows) + traffic_h;
+    let compact = height < 380.0;
+    let resting_pad = ((height - 218.0) * 0.44).max(16.0);
+    let expanded_pad = (resting_pad - card_h * 0.44).max(if compact { 5.0 } else { 16.0 });
+    let top_pad = egui::lerp(resting_pad..=expanded_pad, telemetry_t);
+    let diameter = if compact { egui::lerp(96.0..=60.0, telemetry_t) } else { 96.0 };
+    let label_y = top_pad + diameter + if compact { 36.0 } else { 58.0 };
+    HeroLayout { top_pad, diameter, label_y, compact }
+}
+
 /// Renders the customizable obsidian hero canvas with World Map / Ambient / Topo background.
-pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
+pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui, surface: Color32) {
     let available = ui.available_rect_before_wrap();
     let reduced = app.persisted.settings.reduce_motion;
     let time = if reduced { 0.0 } else { ui.input(|i| i.time) };
@@ -57,14 +79,10 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
     );
     let emblem_accent = if is_connected { status_color } else { accent };
 
-    let active_relay = match &app.connection {
-        ConnectionState::Connected { relay, .. } | ConnectionState::Connecting { relay, .. } => {
-            Some(relay)
-        }
-        ConnectionState::Disconnected => app.selected_relay(),
-    };
+    let active_relay = app.active_or_selected_relay();
 
-    let relay_coords = active_relay.and_then(|r| r.effective_coords());
+    let map_mode = app.persisted.settings.background_style == relay_core::BackgroundStyle::WorldMap;
+    let relay_coords = active_relay.filter(|_| map_mode).and_then(Relay::effective_coords);
 
     let card_cfg = &app.persisted.settings.tunnel_card;
     let hide_ips = app.persisted.settings.hide_ips;
@@ -113,29 +131,30 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
     };
 
     // The power button and details move on one timeline, not two competing tweens.
-    let rows = u8::from(card_cfg.show_exit_ip)
-        + u8::from(card_cfg.show_local_ip)
-        + u8::from(card_cfg.show_entry_ip);
-    let traffic_h = if card_cfg.show_speeds || card_cfg.show_totals { 38.0 } else { 0.0 };
-    let card_h = 56.0 + 22.0 * f32::from(rows) + traffic_h;
-    let compact = available.height() < 380.0;
-    let resting_pad = ((available.height() - 218.0) * 0.44).max(16.0);
-    let expanded_pad = (resting_pad - card_h * 0.44).max(if compact { 5.0 } else { 16.0 });
-    let top_pad = egui::lerp(resting_pad..=expanded_pad, telemetry_t);
-    let diameter = if compact { egui::lerp(96.0..=60.0, telemetry_t) } else { 96.0 };
+    let HeroLayout { top_pad, diameter, compact, label_y } =
+        hero_layout(available.height(), telemetry_t, card_cfg);
     let col_w = (available.width() - 32.0).clamp(240.0, 420.0);
     let shield_center = Pos2::new(available.center().x, available.top() + top_pad + diameter * 0.5);
 
-    // Paint customizable obsidian background anchored directly on `shield_center`
-    paint_dashboard_background(
+    let map_zoom = if map_mode {
+        theme::reveal_progress(ui.ctx(), ui.id().with("map_zoom"), is_connected, 0.24)
+    } else {
+        0.0
+    };
+    theme::Background {
+        effects: app.persisted.settings.background_effects,
+        accent: emblem_accent,
+        surface,
+        connected: is_connected,
+        relay_coords,
+        zoom: map_zoom,
+    }.paint(
         ui.painter(),
         available,
         shield_center,
         app.persisted.settings.background_style,
-        emblem_accent,
-        is_connected,
-        relay_coords,
-        time,
+        1.0,
+        available.top() + label_y,
     );
 
     let mut toggle_hide_ips = false;

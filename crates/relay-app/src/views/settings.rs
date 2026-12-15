@@ -9,13 +9,13 @@ use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout, Pos2, Rect,
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
-use relay_core::{AccentTheme, BackgroundStyle, DnsMode, SurfaceTheme};
+use relay_core::{AccentTheme, BackgroundStyle, DnsMode, EffectLevel, FlatFill, SurfaceTheme};
 
 pub fn render_settings(app: &mut RelayApp, ui: &mut Ui) {
     let mut changed = false;
 
-    let avail_w = ui.available_width();
-    let content_w = (avail_w - 28.0).clamp(280.0, 520.0);
+    let panel_size = ui.available_size();
+    let content_w = (panel_size.x - 28.0).clamp(280.0, 520.0);
     let accent = app.accent();
 
     let active_idx = match app.settings_tab {
@@ -49,7 +49,7 @@ pub fn render_settings(app: &mut RelayApp, ui: &mut Ui) {
                             changed |= render_general_tab(app, ui, content_w, inner_w, accent);
                         }
                         SettingsTab::Appearance => {
-                            changed |= render_appearance_tab(app, ui, inner_w, accent);
+                            changed |= render_appearance_tab(app, ui, inner_w, accent, panel_size);
                         }
                         SettingsTab::Accounts => {
                             crate::views::accounts::render_accounts_content(app, ui, content_w);
@@ -398,6 +398,7 @@ fn render_appearance_tab(
     ui: &mut Ui,
     inner_w: f32,
     accent: Color32,
+    mut dashboard_size: Vec2,
 ) -> bool {
     let mut changed = false;
 
@@ -435,33 +436,64 @@ fn render_appearance_tab(
             (BackgroundStyle::PureObsidian, "Flat"),
         ];
 
-        if inner_w >= 270.0 {
-            let gap = 6.0;
-            let pill_w = (inner_w - gap * 3.0) * 0.25;
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (style, lbl) in bg_options {
-                    let active = app.persisted.settings.background_style == style;
-                    if choice_pill(ui, lbl, pill_w, active, accent).clicked() {
-                        app.persisted.settings.background_style = style;
-                        changed = true;
-                    }
-                }
-            });
-        } else {
-            let half = (inner_w - 6.0) * 0.5;
-            for pair in bg_options.chunks(2) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    for &(style, lbl) in pair {
-                        let active = app.persisted.settings.background_style == style;
-                        if choice_pill(ui, lbl, half, active, accent).clicked() {
-                            app.persisted.settings.background_style = style;
-                            changed = true;
-                        }
-                    }
+        // Settings occupies the same panel as the VPN screen, minus its bottom dock.
+        if let Some(dock) = egui::panel::PanelState::load(ui.ctx(), "dashboard_dock".into()) {
+            dashboard_size.y -= dock.size().y;
+        }
+        let width = (inner_w - 18.0) * 0.25 - 8.0;
+        let height = (width * dashboard_size.y / dashboard_size.x).clamp(48.0, 108.0);
+        let size = Vec2::new(width, height);
+        let scale = (width / dashboard_size.x).max(height / dashboard_size.y);
+        let connected = matches!(app.connection, crate::app::ConnectionState::Connected { .. });
+        let background = theme::Background {
+            effects: app.persisted.settings.background_effects,
+            accent,
+            surface: app.surface_base(),
+            connected,
+            relay_coords: app.active_or_selected_relay().and_then(|r| r.effective_coords()),
+            zoom: if connected { 1.0 } else { 0.0 },
+        };
+        let card = &app.persisted.settings.tunnel_card;
+        let telemetry = if connected && card.visible { 1.0 } else { 0.0 };
+        let layout = super::dashboard::hero_layout(dashboard_size.y, telemetry, card);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (style, label) in bg_options {
+                let active = app.persisted.settings.background_style == style;
+                let response = background_option(ui, label, size, active, accent, |p, preview| {
+                    let scene = Rect::from_center_size(preview.center(), dashboard_size * scale);
+                    let center = scene.center_top() + Vec2::new(
+                        0.0, (layout.top_pad + layout.diameter * 0.5) * scale,
+                    );
+                    p.rect_filled(preview, 3, background.surface);
+                    background.paint(p, scene, center, style, scale, scene.top() + layout.label_y * scale);
                 });
-                ui.add_space(5.0);
+                if response.clicked() {
+                    app.persisted.settings.background_style = style;
+                    changed = true;
+                }
+            }
+        });
+
+        let settings = &mut app.persisted.settings;
+        let effects = &mut settings.background_effects;
+        let levels = [EffectLevel::Low, EffectLevel::Normal, EffectLevel::High];
+        match settings.background_style {
+            BackgroundStyle::WorldMap => {}
+            BackgroundStyle::AmbientMesh => {
+                changed |= effect_choice(ui, inner_w, "Strength", ["Soft", "Normal", "Bright"],
+                    levels, &mut effects.glow_strength, accent);
+                changed |= effect_choice(ui, inner_w, "Spread", ["Small", "Normal", "Wide"],
+                    levels, &mut effects.glow_spread, accent);
+            }
+            BackgroundStyle::TopoGrid => {
+                changed |= effect_choice(ui, inner_w, "Spacing", ["Tight", "Normal", "Wide"],
+                    levels, &mut effects.radar_spacing, accent);
+                changed |= clean_toggle_row(ui, inner_w, "Dot grid", &mut effects.radar_dots, accent);
+            }
+            BackgroundStyle::PureObsidian => {
+                changed |= effect_choice(ui, inner_w, "Fill", ["Surface", "Black", "Tinted"],
+                    [FlatFill::Surface, FlatFill::Black, FlatFill::Tinted], &mut effects.flat_fill, accent);
             }
         }
 
@@ -903,47 +935,73 @@ fn footer_tool_button(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn choice_pill(
+fn effect_choice<T: Copy + Eq>(
+    ui: &mut Ui,
+    width: f32,
+    label: &str,
+    labels: [&str; 3],
+    values: [T; 3],
+    current: &mut T,
+    accent: Color32,
+) -> bool {
+    let active = values.iter().position(|v| v == current).unwrap();
+    let mut changed = false;
+    ui.push_id(label, |ui| {
+        theme::aligned_row(ui, width, 38.0, |ui| {
+            ui.label(egui::RichText::new(label).size(12.5).color(TEXT_PRIMARY));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.allocate_ui_with_layout(
+                    Vec2::new((width - 72.0).min(260.0), 38.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        if let Some(i) = theme::segmented_tabs(ui, &labels, active, accent) {
+                            *current = values[i];
+                            changed = true;
+                        }
+                    },
+                );
+            });
+        });
+    });
+    changed
+}
+
+fn background_option(
     ui: &mut Ui,
     label: &str,
-    width: f32,
+    preview_size: Vec2,
     active: bool,
     accent: Color32,
+    paint: impl FnOnce(&egui::Painter, Rect),
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(preview_size + Vec2::new(8.0, 28.0), Sense::click());
     if ui.is_rect_visible(rect) {
-        let (h, p) = hover_press(ui, resp.id, resp.hovered(), resp.is_pointer_button_down_on());
-        let a = ease_out_quint(
-            ui.ctx()
-                .animate_bool_with_time(resp.id.with("a"), active, 0.14),
-        );
-        let bg = lerp_color(
-            lerp_color(BG_CARD_ALT, BG_HOVER, h),
-            with_alpha(accent, 34),
-            a,
-        );
-        let border = lerp_color(
-            lerp_color(BORDER_SUBTLE, BORDER_STRONG, h),
-            accent.linear_multiply(0.75),
-            a,
-        );
-        let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, a.max(h * 0.7));
-        let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p));
-        ui.painter().rect(
-            draw_rect,
-            CornerRadius::same(7),
-            bg,
-            Stroke::new(1.0_f32, border),
-            StrokeKind::Inside,
-        );
-        ui.painter().text(
-            draw_rect.center(),
+        let border = if active {
+            accent
+        } else if resp.hovered() {
+            BORDER_STRONG
+        } else {
+            BORDER_SUBTLE
+        };
+        let bg = if active {
+            lerp_color(BG_CARD_ALT, accent, 0.16)
+        } else {
+            BG_CARD_ALT
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, 7, bg);
+        let preview = Rect::from_min_size(rect.min + Vec2::splat(4.0), preview_size);
+        paint(&painter.with_clip_rect(preview), preview);
+        painter.rect_stroke(rect, 7, Stroke::new(1.0_f32, border), StrokeKind::Inside);
+        painter.text(
+            rect.center_bottom() - Vec2::new(0.0, 12.0),
             Align2::CENTER_CENTER,
             label,
-            FontId::new(11.5, FontFamily::Proportional),
-            fg,
+            FontId::proportional(11.5),
+            if active || resp.hovered() { TEXT_PRIMARY } else { TEXT_SECONDARY },
         );
     }
+    theme::focus_ring(ui, &resp);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 

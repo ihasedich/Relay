@@ -403,12 +403,16 @@ impl RelayApp {
         }
     }
 
-    pub fn active_or_selected_relay_id(&self) -> Option<String> {
+    pub fn active_or_selected_relay(&self) -> Option<&Relay> {
         match &self.connection {
             ConnectionState::Connected { relay, .. }
-            | ConnectionState::Connecting { relay, .. } => Some(relay.id.clone()),
-            ConnectionState::Disconnected => self.selected_relay().map(|r| r.id.clone()),
+            | ConnectionState::Connecting { relay, .. } => Some(relay),
+            ConnectionState::Disconnected => self.selected_relay(),
         }
+    }
+
+    pub fn active_or_selected_relay_id(&self) -> Option<String> {
+        self.active_or_selected_relay().map(|relay| relay.id.clone())
     }
 
     pub fn refresh_relays(&mut self) {
@@ -959,17 +963,17 @@ impl RelayApp {
                     self.connection = ConnectionState::Connecting { relay, stage };
                 }
 
-                WorkerEvent::Connected { relay, config } => {
+                WorkerEvent::Connected { relay, config, stats } => {
                     self.connection = ConnectionState::Connected {
                         relay,
                         config,
                         exit_ip: None,
                         connected_at: Instant::now(),
-                        rx_bytes: 0,
-                        tx_bytes: 0,
+                        rx_bytes: stats.rx_bytes,
+                        tx_bytes: stats.tx_bytes,
                         rx_rate_bps: 0.0,
                         tx_rate_bps: 0.0,
-                        last_handshake_epoch_secs: 0,
+                        last_handshake_epoch_secs: stats.last_handshake_epoch_secs,
                     };
                 }
 
@@ -1277,7 +1281,7 @@ impl eframe::App for RelayApp {
                 let bounds = ui.max_rect();
                 ui.push_id(screen as u8, |ui| match screen {
                     Screen::Dashboard if setup => accounts::render_setup(self, ui),
-                    Screen::Dashboard => dashboard::render_dashboard_hero(self, ui),
+                    Screen::Dashboard => dashboard::render_dashboard_hero(self, ui, bg_base),
                     Screen::Locations if !self.persisted.has_any_account() => {
                         accounts::render_setup(self, ui)
                     }

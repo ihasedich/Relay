@@ -2,8 +2,12 @@ use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Response, Sense,
     Stroke, StrokeKind, Ui, Vec2,
 };
-use relay_core::{AccentTheme, BackgroundStyle, Provider, SurfaceTheme};
+use relay_core::{
+    AccentTheme, BackgroundEffects, BackgroundStyle, EffectLevel, FlatFill, Provider, SurfaceTheme,
+};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
+
+mod map;
 
 // Obsidian / Carbon Black-ish Palette (crisp contrast on deep obsidian)
 pub const BG_BASE: Color32 = Color32::from_rgb(10, 11, 14); // #0A0B0E
@@ -984,64 +988,74 @@ fn paint_smooth_radial_glow(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Paints the stylized obsidian background behind the Dashboard hero canvas.
-/// `shield_center` is the exact pixel center of the dashboard shield emblem so rings
-/// and radial glows align with 0.0px drift at every window size and connection state.
-#[allow(clippy::too_many_arguments)]
-pub fn paint_dashboard_background(
-    painter: &egui::Painter,
-    rect: Rect,
-    shield_center: Pos2,
-    style: BackgroundStyle,
-    accent: Color32,
-    connected: bool,
-    relay_coords: Option<(f64, f64)>,
-    time: f64,
-) {
-    let clipped = painter.with_clip_rect(rect);
+#[derive(Clone, Copy)]
+pub struct Background {
+    pub effects: BackgroundEffects,
+    pub accent: Color32,
+    pub surface: Color32,
+    pub connected: bool,
+    pub relay_coords: Option<(f64, f64)>,
+    pub zoom: f32,
+}
 
-    match style {
-        BackgroundStyle::PureObsidian => {}
-        BackgroundStyle::AmbientMesh => {
-            paint_ambient_mesh(&clipped, rect, shield_center, accent, connected);
-        }
-        BackgroundStyle::TopoGrid => {
-            paint_topo_grid(&clipped, rect, shield_center, accent, connected);
-        }
-        BackgroundStyle::WorldMap => {
-            paint_world_map_bg(
-                &clipped,
-                rect,
-                shield_center,
-                accent,
-                connected,
-                relay_coords,
-                time,
-            );
+impl Background {
+    /// `scale` is the number of preview points per dashboard point.
+    pub fn paint(
+        self,
+        painter: &egui::Painter,
+        rect: Rect,
+        center: Pos2,
+        style: BackgroundStyle,
+        scale: f32,
+        label_y: f32,
+    ) {
+        let p = &painter.with_clip_rect(rect);
+        match style {
+            BackgroundStyle::PureObsidian => {
+                let fill = match self.effects.flat_fill {
+                    FlatFill::Surface => return,
+                    FlatFill::Black => Color32::BLACK,
+                    FlatFill::Tinted => lerp_color(self.surface, self.accent, 0.12),
+                };
+                p.rect_filled(rect, if scale < 1.0 { 3 } else { 0 }, fill);
+            }
+            BackgroundStyle::AmbientMesh => paint_ambient_mesh(p, rect, center, self),
+            BackgroundStyle::TopoGrid => paint_topo_grid(p, rect, center, self, scale),
+            BackgroundStyle::WorldMap => {
+                map::paint(p, rect, center, self.relay_coords, self.zoom, self.accent);
+                if self.relay_coords.is_some() {
+                    map::paint_map_fade(p, rect, label_y, self.surface, scale);
+                }
+            }
         }
     }
 }
 
-fn paint_ambient_mesh(
-    painter: &egui::Painter,
-    rect: Rect,
-    shield_center: Pos2,
-    accent: Color32,
-    connected: bool,
-) {
+fn paint_ambient_mesh(painter: &egui::Painter, rect: Rect, shield_center: Pos2, bg: Background) {
+    let Background { accent, connected, effects, .. } = bg;
+    let strength = match effects.glow_strength {
+        EffectLevel::Low => 0.45,
+        EffectLevel::Normal => 1.0,
+        EffectLevel::High => 1.85,
+    };
+    let spread = match effects.glow_spread {
+        EffectLevel::Low => 0.36,
+        EffectLevel::Normal => 0.52,
+        EffectLevel::High => 0.76,
+    };
     let glow = if connected {
         accent
     } else {
         Color32::from_rgb(76, 98, 156)
     };
 
-    let primary_r = rect.width().max(rect.height()) * 0.52;
+    let primary_r = rect.width().max(rect.height()) * spread;
     paint_smooth_radial_glow(
         painter,
         shield_center,
         primary_r,
         glow,
-        if connected { 58.0 } else { 32.0 },
+        strength * if connected { 58.0 } else { 32.0 },
         2.3,
     );
 
@@ -1055,7 +1069,7 @@ fn paint_ambient_mesh(
         c2,
         primary_r * 0.55,
         Color32::from_rgb(56, 80, 146),
-        26.0,
+        strength * 26.0,
         2.1,
     );
 }
@@ -1064,9 +1078,15 @@ fn paint_topo_grid(
     painter: &egui::Painter,
     rect: Rect,
     shield_center: Pos2,
-    accent: Color32,
-    connected: bool,
+    bg: Background,
+    scale: f32,
 ) {
+    let Background { accent, connected, effects, .. } = bg;
+    let spacing = match effects.radar_spacing {
+        EffectLevel::Low => 0.78,
+        EffectLevel::Normal => 1.0,
+        EffectLevel::High => 1.32,
+    } * scale;
     let tint = if connected {
         accent
     } else {
@@ -1074,7 +1094,7 @@ fn paint_topo_grid(
     };
 
     // 1. Silky vertex-interpolated glow dead-centered on the shield (zero concentric banding!)
-    let glow_r = rect.width().min(rect.height()).clamp(220.0, 380.0) * 0.72;
+    let glow_r = rect.width().min(rect.height()).clamp(220.0 * scale, 380.0 * scale) * 0.72;
     paint_smooth_radial_glow(
         painter,
         shield_center,
@@ -1084,8 +1104,38 @@ fn paint_topo_grid(
         2.4,
     );
 
-    // 2. Symmetric micro-dot matrix anchored to `shield_center` with smooth radial edge fade
-    let step = 24.0_f32;
+    if effects.radar_dots {
+        let step = (24.0 * spacing).max(3.0);
+        let dot_color = Color32::from_rgb(92, 106, 140);
+        let near_color = if connected { lerp_color(dot_color, tint, 0.35) } else { dot_color };
+        paint_radar_dots(painter, rect, shield_center, step, scale, dot_color, near_color);
+    }
+
+    // Keep fine strokes legible even when the whole scene is reduced to a swatch.
+    let line_width = scale.max(0.7);
+    for (radius, alpha) in [(74.0, 28), (134.0, 19), (206.0, 12), (290.0, 7)] {
+        let a = if connected { alpha } else { (alpha as f32 * 0.72) as u8 };
+        painter.circle_stroke(shield_center, radius * spacing, Stroke::new(line_width, with_alpha(tint, a)));
+    }
+
+    let tick_r = 134.0 * spacing;
+    let half_tick = (3.0 * scale).max(1.0);
+    let stroke = Stroke::new(line_width, with_alpha(tint, if connected { 52 } else { 32 }));
+    for dir in [Vec2::RIGHT, Vec2::LEFT, Vec2::UP, Vec2::DOWN] {
+        let pos = shield_center + dir * tick_r;
+        painter.line_segment([pos - dir * half_tick, pos + dir * half_tick], stroke);
+    }
+}
+
+fn paint_radar_dots(
+    painter: &egui::Painter,
+    rect: Rect,
+    shield_center: Pos2,
+    step: f32,
+    scale: f32,
+    dot_color: Color32,
+    near_color: Color32,
+) {
     let max_fade_r = rect.width().max(rect.height()) * 0.58;
     let first_col = ((rect.left() - shield_center.x) / step).floor() as i32;
     let last_col = ((rect.right() - shield_center.x) / step).ceil() as i32;
@@ -1094,371 +1144,27 @@ fn paint_topo_grid(
 
     for row in first_row..=last_row {
         let y = shield_center.y + row as f32 * step;
-        if y < rect.top() + 4.0 || y > rect.bottom() - 4.0 {
+        if y < rect.top() + 4.0 * scale || y > rect.bottom() - 4.0 * scale {
             continue;
         }
         for col in first_col..=last_col {
             let x = shield_center.x + col as f32 * step;
-            if x < rect.left() + 4.0 || x > rect.right() - 4.0 {
+            if x < rect.left() + 4.0 * scale || x > rect.right() - 4.0 * scale {
                 continue;
             }
-            let dist = ((x - shield_center.x).hypot(y - shield_center.y)).max(0.0);
-            // Keep dots clear of the immediate medallion area (r = 54px), fade toward edges
-            if dist < 54.0 {
+            let dist = (x - shield_center.x).hypot(y - shield_center.y);
+            if dist < 54.0 * scale || dist >= max_fade_r {
                 continue;
             }
-            let edge_fade = (1.0 - (dist / max_fade_r).powf(1.6)).clamp(0.0, 1.0);
-            let inner_fade = ((dist - 54.0) / 36.0).clamp(0.0, 1.0);
+            let edge_fade = 1.0 - (dist / max_fade_r).powf(1.6);
+            let inner_fade = ((dist / scale - 54.0) / 36.0).min(1.0);
             let alpha = (edge_fade * inner_fade * 34.0) as u8;
             if alpha >= 4 {
-                let col_c = if connected && dist < 190.0 {
-                    lerp_color(Color32::from_rgb(92, 106, 140), tint, 0.35)
-                } else {
-                    Color32::from_rgb(92, 106, 140)
-                };
-                painter.circle_filled(Pos2::new(x, y), 1.0, with_alpha(col_c, alpha));
+                let color = if dist < 190.0 * scale { near_color } else { dot_color };
+                painter.circle_filled(Pos2::new(x, y), scale.max(0.35), with_alpha(color, alpha));
             }
         }
     }
-
-    // 3. Four crisp hairline radar rings starting cleanly outside at 74px, dead-centered
-    const RADII: [f32; 4] = [74.0, 134.0, 206.0, 290.0];
-    const ALPHAS: [u8; 4] = [28, 19, 12, 7];
-    for (&r, &base_a) in RADII.iter().zip(ALPHAS.iter()) {
-        let a = if connected {
-            base_a
-        } else {
-            (base_a as f32 * 0.72) as u8
-        };
-        painter.circle_stroke(shield_center, r, Stroke::new(1.0_f32, with_alpha(tint, a)));
-    }
-
-    // 4. Delicate 6px cardinal instrument ticks (N / S / E / W) on the second ring (r = 134px)
-    let tick_r = RADII[1];
-    let tick_len = 6.0;
-    let tick_stroke = Stroke::new(
-        1.0_f32,
-        with_alpha(tint, if connected { 52 } else { 32 }),
-    );
-    for (dx, dy) in [(1.0_f32, 0.0_f32), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
-        let p1 = Pos2::new(
-            shield_center.x + dx * (tick_r - tick_len * 0.5),
-            shield_center.y + dy * (tick_r - tick_len * 0.5),
-        );
-        let p2 = Pos2::new(
-            shield_center.x + dx * (tick_r + tick_len * 0.5),
-            shield_center.y + dy * (tick_r + tick_len * 0.5),
-        );
-        painter.line_segment([p1, p2], tick_stroke);
-    }
-}
-
-/// Triangulates a simple (possibly concave) 2D polygon via ear-clipping so semi-transparent fills
-/// never overlap or cut across bays/peninsulas.
-fn fill_simple_polygon(painter: &egui::Painter, pts: &[Pos2], fill: Color32) {
-    if pts.len() < 3 {
-        return;
-    }
-    let cross = |a: Pos2, b: Pos2, c: Pos2| -> f32 {
-        (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
-    };
-    let point_in_tri = |p: Pos2, a: Pos2, b: Pos2, c: Pos2| -> bool {
-        let c1 = cross(a, b, p);
-        let c2 = cross(b, c, p);
-        let c3 = cross(c, a, p);
-        let has_neg = (c1 < 0.0) || (c2 < 0.0) || (c3 < 0.0);
-        let has_pos = (c1 > 0.0) || (c2 > 0.0) || (c3 > 0.0);
-        !(has_neg && has_pos)
-    };
-
-    let mut area2 = 0.0_f32;
-    for i in 0..pts.len() {
-        let p = pts[i];
-        let q = pts[(i + 1) % pts.len()];
-        area2 += p.x * q.y - q.x * p.y;
-    }
-    let mut indices: Vec<usize> = if area2 >= 0.0 {
-        (0..pts.len()).collect()
-    } else {
-        (0..pts.len()).rev().collect()
-    };
-
-    let mut mesh = egui::Mesh::default();
-    let base_idx = mesh.vertices.len() as u32;
-    for &p in pts {
-        mesh.colored_vertex(p, fill);
-    }
-
-    let mut guard = indices.len() * indices.len() + 8;
-    while indices.len() > 3 && guard > 0 {
-        guard -= 1;
-        let n = indices.len();
-        let mut clipped = false;
-        for i in 0..n {
-            let prev = indices[(i + n - 1) % n];
-            let curr = indices[i];
-            let next = indices[(i + 1) % n];
-            let (a, b, c) = (pts[prev], pts[curr], pts[next]);
-            if cross(a, b, c) <= 1e-4 {
-                continue;
-            }
-            let contains_other = indices
-                .iter()
-                .copied()
-                .filter(|&k| k != prev && k != curr && k != next)
-                .any(|k| point_in_tri(pts[k], a, b, c));
-            if !contains_other {
-                mesh.add_triangle(
-                    base_idx + prev as u32,
-                    base_idx + curr as u32,
-                    base_idx + next as u32,
-                );
-                indices.remove(i);
-                clipped = true;
-                break;
-            }
-        }
-        if !clipped {
-            break;
-        }
-    }
-    if indices.len() == 3 {
-        mesh.add_triangle(
-            base_idx + indices[0] as u32,
-            base_idx + indices[1] as u32,
-            base_idx + indices[2] as u32,
-        );
-    }
-    if !mesh.indices.is_empty() {
-        painter.add(egui::Shape::mesh(mesh));
-    }
-}
-
-/// Stylized dark obsidian vector World Map with subtle graticule + live server beacon.
-#[allow(clippy::too_many_arguments)]
-fn paint_world_map_bg(
-    painter: &egui::Painter,
-    rect: Rect,
-    shield_center: Pos2,
-    accent: Color32,
-    connected: bool,
-    relay_coords: Option<(f64, f64)>,
-    time: f64,
-) {
-    let glow_tint = if connected {
-        accent
-    } else {
-        Color32::from_rgb(68, 92, 148)
-    };
-
-    // Smooth atmospheric radial tint centered on the shield (zero banding)
-    let bg_glow_r = rect.width().max(rect.height()).min(rect.height() * 1.6) * 0.55;
-    paint_smooth_radial_glow(
-        painter,
-        shield_center,
-        bg_glow_r,
-        glow_tint,
-        if connected { 44.0 } else { 24.0 },
-        2.3,
-    );
-
-    let (center_lon, center_lat, scale, map_origin) = if let Some((lat, lon)) = relay_coords {
-        // Keep the beacon beside the power button, clear of the status and location labels.
-        let scale = (rect.width() / 160.0).min(rect.height() / 100.0);
-        let offset = Vec2::new((rect.width() * 0.27).min(160.0), -12.0);
-        (lon as f32, lat as f32, scale, shield_center + offset)
-    } else {
-        let scale = (rect.width() / 320.0).min(rect.height() / 180.0);
-        (0.0, 12.0, scale, shield_center)
-    };
-
-    let project = |lon: f32, lat: f32| -> Pos2 {
-        let mut dlon = lon - center_lon;
-        while dlon > 180.0 {
-            dlon -= 360.0;
-        }
-        while dlon < -180.0 {
-            dlon += 360.0;
-        }
-        let dlat = lat - center_lat;
-        Pos2::new(
-            map_origin.x + dlon * scale * 0.85,
-            map_origin.y - dlat * scale * 1.05,
-        )
-    };
-
-    // Faint latitude / longitude graticule lines
-    let grid_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(46, 54, 76, 26));
-    for lat_i in (-60..=75).step_by(30) {
-        let p1 = project(center_lon - 175.0, lat_i as f32);
-        let p2 = project(center_lon + 175.0, lat_i as f32);
-        painter.line_segment([p1, p2], grid_stroke);
-    }
-    for lon_i in (-180..=180).step_by(30) {
-        let mut dlon = lon_i as f32 - center_lon;
-        while dlon > 180.0 {
-            dlon -= 360.0;
-        }
-        while dlon < -180.0 {
-            dlon += 360.0;
-        }
-        let x = map_origin.x + dlon * scale * 0.85;
-        if x >= rect.left() - 20.0 && x <= rect.right() + 20.0 {
-            painter.line_segment(
-                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
-                grid_stroke,
-            );
-        }
-    }
-
-    // Stylized vector continent outlines (lon, lat) in clean obsidian slate
-    const CONTINENTS: &[&[(f32, f32)]] = &[
-        // North America
-        &[
-            (-166.0, 60.0), (-150.0, 70.0), (-125.0, 70.0), (-95.0, 68.0),
-            (-78.0, 62.0), (-64.0, 58.0), (-54.0, 48.0), (-66.0, 44.0),
-            (-75.0, 35.0), (-81.0, 25.0), (-85.0, 30.0), (-97.0, 26.0),
-            (-90.0, 20.0), (-83.0, 10.0), (-78.0, 8.0), (-92.0, 14.0),
-            (-105.0, 20.0), (-117.0, 32.0), (-124.0, 42.0), (-125.0, 50.0),
-            (-138.0, 58.0), (-155.0, 57.0),
-        ],
-        // Greenland
-        &[
-            (-52.0, 60.0), (-42.0, 60.0), (-22.0, 70.0), (-18.0, 80.0),
-            (-45.0, 82.0), (-62.0, 76.0), (-54.0, 67.0),
-        ],
-        // South America
-        &[
-            (-78.0, 9.0), (-62.0, 10.0), (-50.0, 1.0), (-35.0, -6.0),
-            (-38.0, -14.0), (-42.0, -23.0), (-53.0, -33.0), (-65.0, -43.0),
-            (-68.0, -54.0), (-74.0, -50.0), (-72.0, -35.0), (-70.0, -18.0),
-            (-81.0, -5.0), (-79.0, 2.0),
-        ],
-        // Mainland Europe + Iberia + Italy + Balkans
-        &[
-            (-9.0, 37.0), (-9.0, 43.0), (-2.0, 43.0), (-4.0, 48.0),
-            (2.0, 51.0), (8.0, 54.0), (14.0, 54.0), (20.0, 55.0),
-            (28.0, 60.0), (40.0, 66.0), (58.0, 68.0), (60.0, 54.0),
-            (46.0, 46.0), (38.0, 44.0), (29.0, 41.0), (24.0, 38.0),
-            (20.0, 40.0), (16.0, 44.0), (13.0, 45.0), (16.0, 40.0),
-            (12.0, 41.0), (8.0, 44.0), (3.0, 42.0), (-5.0, 36.0),
-        ],
-        // Scandinavia
-        &[
-            (5.0, 59.0), (10.0, 59.0), (13.0, 56.0), (19.0, 60.0),
-            (21.0, 65.0), (28.0, 69.0), (30.0, 71.0), (18.0, 70.0),
-            (10.0, 64.0),
-        ],
-        // UK & Ireland
-        &[
-            (-6.0, 50.0), (1.5, 51.0), (1.0, 53.0), (-2.0, 56.0),
-            (-5.0, 58.5), (-7.0, 55.0), (-5.0, 52.0),
-        ],
-        // Africa
-        &[
-            (-17.0, 15.0), (-13.0, 28.0), (-6.0, 35.0), (10.0, 37.0),
-            (25.0, 32.0), (33.0, 31.0), (43.0, 12.0), (51.0, 11.0),
-            (41.0, -2.0), (40.0, -15.0), (33.0, -26.0), (20.0, -35.0),
-            (15.0, -26.0), (12.0, -12.0), (9.0, 4.0), (-8.0, 5.0),
-        ],
-        // Asia + Middle East + India + SE Asia
-        &[
-            (27.0, 41.0), (36.0, 37.0), (35.0, 31.0), (44.0, 13.0),
-            (59.0, 22.0), (50.0, 29.0), (66.0, 25.0), (73.0, 19.0),
-            (77.0, 8.0), (81.0, 16.0), (89.0, 22.0), (98.0, 16.0),
-            (101.0, 3.0), (104.0, 10.0), (109.0, 14.0), (108.0, 21.0),
-            (120.0, 25.0), (122.0, 32.0), (120.0, 40.0), (129.0, 35.0),
-            (131.0, 43.0), (141.0, 53.0), (160.0, 60.0), (175.0, 66.0),
-            (140.0, 72.0), (105.0, 75.0), (72.0, 71.0), (58.0, 68.0),
-            (60.0, 54.0), (46.0, 46.0), (38.0, 42.0),
-        ],
-        // Japan
-        &[
-            (130.0, 31.0), (136.0, 34.0), (141.0, 36.0), (142.0, 41.0),
-            (145.0, 44.0), (140.0, 43.0), (137.0, 37.0), (131.0, 34.0),
-        ],
-        // Australia
-        &[
-            (114.0, -22.0), (123.0, -16.0), (136.0, -12.0), (142.0, -11.0),
-            (153.0, -26.0), (150.0, -37.0), (138.0, -35.0), (125.0, -33.0),
-            (115.0, -34.0),
-        ],
-        // New Zealand
-        &[
-            (167.0, -45.0), (173.0, -41.0), (178.0, -37.0), (175.0, -35.0),
-            (172.0, -42.0), (168.0, -46.0),
-        ],
-    ];
-
-    let land_fill = Color32::from_rgba_unmultiplied(34, 43, 62, 160);
-    let land_stroke = Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(84, 105, 142, 128));
-
-    for poly in CONTINENTS {
-        let mut pts: Vec<Pos2> = Vec::with_capacity(poly.len() + 1);
-        let mut wraps = false;
-        let mut prev_x: Option<f32> = None;
-        for &(lon, lat) in *poly {
-            let p = project(lon, lat);
-            if let Some(px) = prev_x {
-                if (p.x - px).abs() > rect.width() * 0.9 {
-                    wraps = true;
-                }
-            }
-            prev_x = Some(p.x);
-            pts.push(p);
-        }
-        if wraps || pts.len() < 3 {
-            continue;
-        }
-
-        fill_simple_polygon(painter, &pts, land_fill);
-
-        let mut closed = pts;
-        closed.push(closed[0]);
-        painter.add(egui::Shape::line(closed, land_stroke));
-    }
-
-    if relay_coords.is_none() {
-        // Illustrative routes converge on the Relay shield, not a live server.
-        for (lon, lat) in [(-104.0, 39.0), (111.0, 27.0)] {
-            let node = project(lon, lat);
-            let bend = node.lerp(shield_center, 0.5) - Vec2::new(0.0, 37.0 * scale);
-            painter.add(egui::epaint::QuadraticBezierShape::from_points_stroke(
-                [node, bend, shield_center],
-                false,
-                Color32::TRANSPARENT,
-                Stroke::new(1.2_f32, with_alpha(accent, 148)),
-            ));
-            painter.circle_filled(node, 7.0, with_alpha(accent, 40));
-            painter.circle_filled(node, 3.0, accent);
-        }
-    }
-
-    // Glowing live server location beacon on the map
-    if let Some((lat, lon)) = relay_coords {
-        let beacon = project(lon as f32, lat as f32);
-        let beacon_col = if connected { accent } else { TEXT_SECONDARY };
-        if connected {
-            let pulse = ((time * 0.7) % 1.0) as f32;
-            let ring_r = 6.0 + pulse * 26.0;
-            let ring_a = ((1.0 - pulse).powf(1.5) * 110.0) as u8;
-            painter.circle_stroke(
-                beacon,
-                ring_r,
-                Stroke::new(1.3_f32, with_alpha(beacon_col, ring_a)),
-            );
-            painter.circle_filled(beacon, 10.0, with_alpha(beacon_col, 34));
-            painter.circle_filled(beacon, 4.0, beacon_col);
-        } else {
-            painter.circle_filled(beacon, 7.0, with_alpha(beacon_col, 24));
-            painter.circle_filled(beacon, 3.0, with_alpha(beacon_col, 140));
-        }
-    }
-
-    // Smooth dark obsidian vignette behind the hero typography so labels stay crystal clear
-    let vig_center = Pos2::new(shield_center.x, shield_center.y + 88.0);
-    let vig_r = rect.width().min(rect.height()) * 0.56;
-    paint_smooth_radial_glow(painter, vig_center, vig_r, BG_BASE, 165.0, 1.8);
 }
 
 // ============================================================================

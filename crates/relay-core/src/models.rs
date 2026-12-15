@@ -385,6 +385,44 @@ impl BackgroundStyle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum EffectLevel {
+    Low,
+    #[default]
+    Normal,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FlatFill {
+    #[default]
+    Surface,
+    Black,
+    Tinted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackgroundEffects {
+    pub glow_strength: EffectLevel,
+    pub glow_spread: EffectLevel,
+    pub radar_spacing: EffectLevel,
+    pub radar_dots: bool,
+    pub flat_fill: FlatFill,
+}
+
+impl Default for BackgroundEffects {
+    fn default() -> Self {
+        Self {
+            glow_strength: EffectLevel::Normal,
+            glow_spread: EffectLevel::Normal,
+            radar_spacing: EffectLevel::Normal,
+            radar_dots: true,
+            flat_fill: FlatFill::Surface,
+        }
+    }
+}
+
 /// Customizable base surface/backdrop tint for the window, header, and panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum SurfaceTheme {
@@ -546,6 +584,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub background_style: BackgroundStyle,
     #[serde(default)]
+    pub background_effects: BackgroundEffects,
+    #[serde(default)]
     pub surface_theme: SurfaceTheme,
     #[serde(default = "default_custom_surface_rgb")]
     pub custom_surface_rgb: [u8; 3],
@@ -602,6 +642,7 @@ impl Default for AppSettings {
             hide_ips: false,
             reduce_motion: false,
             background_style: BackgroundStyle::WorldMap,
+            background_effects: BackgroundEffects::default(),
             surface_theme: SurfaceTheme::Obsidian,
             custom_surface_rgb: default_custom_surface_rgb(),
             accent_theme: AccentTheme::Emerald,

@@ -36,16 +36,14 @@ pub fn render_setup(app: &mut RelayApp, ui: &mut Ui) {
         let (art, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), art_h), Sense::hover());
         let center = art.center();
         let painter = ui.painter();
-        theme::paint_dashboard_background(
-            painter,
-            art,
-            center,
-            app.persisted.settings.background_style,
+        theme::Background {
+            effects: app.persisted.settings.background_effects,
             accent,
-            false,
-            None,
-            0.0,
-        );
+            surface: app.surface_base(),
+            connected: false,
+            relay_coords: None,
+            zoom: 0.0,
+        }.paint(painter, art, center, app.persisted.settings.background_style, 1.0, center.y);
         for (radius, alpha) in [(58.0, 44), (44.0, 95)] {
             painter.circle_stroke(center, radius, Stroke::new(1.0_f32, with_alpha(accent, alpha)));
         }
