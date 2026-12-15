@@ -20,6 +20,7 @@
 ## Features
 
 - **Unified server browser** — Mullvad, PIA, and Proton VPN WireGuard relays in one searchable list
+- **Live ping & auto-connect** — Real-time server latency badges, ping sorting, and 1-click fastest server connect
 - **Multi-account** — Multiple Mullvad (with device kick), PIA, and Proton (SRP + 2FA) accounts
 - **Split tunneling & kill switch** — Per-app and IP/CIDR exclusions + IPv6 leak protection
 - **Zero-prompt daemon** — 1-click background service (`systemd` / `launchd` / Task Scheduler)
@@ -36,7 +37,7 @@
 
 ```bash
 # Arch / CachyOS
-sudo pacman -S --needed base-devel pkgconf nftables iproute2 libxkbcommon wayland gtk3
+sudo pacman -S --needed base-devel rust pkgconf nftables iproute2 libxkbcommon wayland gtk3
 
 # Ubuntu / Debian
 sudo apt install -y build-essential pkg-config nftables iproute2 \
@@ -61,11 +62,12 @@ relay
 
 ### macOS
 
-```bash
-brew install wireguard-go
+```zsh
+brew install wireguard-go rust
 git clone https://github.com/ihasedich/Relay.git
 cd Relay
 cargo build --release --bin relay
+sudo mkdir -p /usr/local/bin
 sudo install -m 755 target/release/relay /usr/local/bin/relay
 sudo /usr/local/bin/relay --install-service
 relay
