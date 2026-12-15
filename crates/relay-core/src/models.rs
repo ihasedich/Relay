@@ -542,6 +542,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub hide_ips: bool,
     #[serde(default)]
+    pub reduce_motion: bool,
+    #[serde(default)]
     pub background_style: BackgroundStyle,
     #[serde(default)]
     pub surface_theme: SurfaceTheme,
@@ -598,6 +600,7 @@ impl Default for AppSettings {
             custom_dns_input: "1.1.1.1".to_string(),
             mullvad_wg_port: 51820,
             hide_ips: false,
+            reduce_motion: false,
             background_style: BackgroundStyle::WorldMap,
             surface_theme: SurfaceTheme::Obsidian,
             custom_surface_rgb: default_custom_surface_rgb(),

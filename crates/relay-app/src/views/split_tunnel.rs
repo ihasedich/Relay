@@ -81,6 +81,7 @@ pub fn render_split_tunnel(app: &mut RelayApp, ui: &mut Ui) {
                                 lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, h.max(p)),
                             );
                         }
+                        theme::focus_ring(ui, &r_resp);
                         if r_resp.on_hover_text("Rescan apps").clicked() {
                             app.rescan_apps();
                         }
@@ -96,6 +97,12 @@ pub fn render_split_tunnel(app: &mut RelayApp, ui: &mut Ui) {
                         }
                     });
                 });
+                let hint = if app.persisted.settings.split_tunnel_enabled {
+                    "Enabled apps and IPs bypass the VPN."
+                } else {
+                    "Turn on to let selected apps and IPs bypass the VPN."
+                };
+                ui.label(egui::RichText::new(hint).size(12.5).color(TEXT_SECONDARY));
             });
     });
 

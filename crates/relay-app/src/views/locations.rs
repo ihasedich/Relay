@@ -1,8 +1,8 @@
-use crate::app::{RelayApp, Screen};
+use crate::app::RelayApp;
 use crate::theme::{
-    self, add_centered_singleline, centered_column, ease_in_out_cubic, ease_out_quint, lerp_color,
+    self, add_centered_singleline, centered_column, ease_out_quint, lerp_color,
     paint_bolt_icon, paint_chevron, paint_close_icon, paint_ping_badge, paint_provider_badge_at,
-    paint_refresh_icon, paint_search_icon, paint_star_icon, primary_action_button, section_heading,
+    paint_refresh_icon, paint_search_icon, paint_star_icon, section_heading,
     truncate_with_ellipsis, with_alpha, ACCENT_CONNECTING, BG_CARD, BG_CARD_ALT, BG_HOVER,
     BG_INPUT, BORDER_STRONG, BORDER_SUBTLE, MULLVAD_FG, PIA_FG, PROTON_FG, TEXT_DIM, TEXT_PRIMARY,
     TEXT_SECONDARY,
@@ -30,33 +30,6 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
     let accent = app.accent();
 
     centered_column(ui, content_w, 10.0, 6.0, |ui| {
-        if logged_in_count == 0 {
-            ui.add_space(64.0);
-            ui.vertical_centered(|ui| {
-                ui.label(
-                    egui::RichText::new("No accounts signed in")
-                        .size(15.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.add_space(16.0);
-                ui.allocate_ui(Vec2::new(180.0, 44.0), |ui| {
-                    if primary_action_button(
-                        ui,
-                        "Add account",
-                        accent,
-                        Color32::from_rgb(8, 14, 10),
-                        true,
-                    )
-                    .clicked()
-                    {
-                        app.navigate(Screen::Accounts);
-                    }
-                });
-            });
-            return;
-        }
-
         // Compact search bar + Sort (Ping / A-Z) pill + inline refresh button
         theme::aligned_row(ui, content_w, 34.0, |ui| {
             let gap = 8.0;
@@ -103,7 +76,9 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                     Stroke::new(1.0_f32, border),
                     StrokeKind::Inside,
                 );
-                let angle = if busy {
+                let angle = if ui.style().animation_time == 0.0 {
+                    0.0
+                } else if busy {
                     ui.ctx().request_repaint();
                     (ui.input(|i| i.time) * 5.5) as f32
                 } else {
@@ -114,13 +89,14 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                     draw_rect.center(),
                     6.2,
                     angle,
-                    lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t),
+                    if busy { accent } else { lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t) },
                 );
             }
+            theme::focus_ring(ui, &r_resp);
             if r_resp
-                .on_hover_text("Refresh servers & re-ping")
+                .on_hover_text(if busy { "Refreshing servers and latency…" } else { "Refresh servers and latency" })
                 .clicked()
-                && !app.relays_loading
+                && !busy
             {
                 app.refresh_relays();
             }
@@ -229,52 +205,48 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
         }
     });
 
-    if logged_in_count == 0 {
-        return;
-    }
-
-    let _ = app.effective_provider_filter();
-    let eff_filter = match (allow_mv, allow_pia, allow_proton) {
-        (true, false, false) => ProviderFilter::Mullvad,
-        (false, true, false) => ProviderFilter::Pia,
-        (false, false, true) => ProviderFilter::Proton,
-        _ => match app.provider_filter {
-            ProviderFilter::Mullvad if !allow_mv => ProviderFilter::All,
-            ProviderFilter::Pia if !allow_pia => ProviderFilter::All,
-            ProviderFilter::Proton if !allow_proton => ProviderFilter::All,
-            other => other,
-        },
-    };
-
+    let eff_filter = app.effective_provider_filter();
     let searching = !app.search_query.trim().is_empty();
-    let mut groups = app.catalog.grouped_allowed(
-        eff_filter,
+    // Grouping clones the relay catalog. Reuse it across hover and expansion frames.
+    let key = egui::Id::new((
+        eff_filter as u8,
         &app.search_query,
         allow_mv,
         allow_pia,
         allow_proton,
-    );
-    if app.sort_by_ping {
-        for country in &mut groups {
-            for city in &mut country.cities {
-                city.relays.sort_by(|a, b| {
-                    let pa = app.relay_ping_ms(a).unwrap_or(u32::MAX);
-                    let pb = app.relay_ping_ms(b).unwrap_or(u32::MAX);
-                    pa.cmp(&pb).then_with(|| a.display_label.cmp(&b.display_label))
+        app.sort_by_ping,
+    ));
+    let groups = match app.location_groups.take() {
+        Some((cached_key, groups)) if cached_key == key => groups,
+        _ => {
+            let mut groups = app.catalog.grouped_allowed(
+                eff_filter,
+                &app.search_query,
+                allow_mv,
+                allow_pia,
+                allow_proton,
+            );
+            if app.sort_by_ping {
+                for country in &mut groups {
+                    for city in &mut country.cities {
+                        city.relays.sort_by(|a, b| {
+                            let pa = app.relay_ping_ms(a).unwrap_or(u32::MAX);
+                            let pb = app.relay_ping_ms(b).unwrap_or(u32::MAX);
+                            pa.cmp(&pb).then_with(|| a.display_label.cmp(&b.display_label))
+                        });
+                    }
+                    // Catalog groups start alphabetized; stable sorting preserves ties.
+                    country.cities.sort_by_cached_key(|city| {
+                        app.city_best_ping_ms(&city.relays).unwrap_or(u32::MAX)
+                    });
+                }
+                groups.sort_by_cached_key(|country| {
+                    app.country_best_ping_ms(country).unwrap_or(u32::MAX)
                 });
             }
-            country.cities.sort_by(|a, b| {
-                let pa = app.city_best_ping_ms(&a.relays).unwrap_or(u32::MAX);
-                let pb = app.city_best_ping_ms(&b.relays).unwrap_or(u32::MAX);
-                pa.cmp(&pb).then_with(|| a.city.cmp(&b.city))
-            });
+            groups
         }
-        groups.sort_by(|a, b| {
-            let pa = app.country_best_ping_ms(a).unwrap_or(u32::MAX);
-            let pb = app.country_best_ping_ms(b).unwrap_or(u32::MAX);
-            pa.cmp(&pb).then_with(|| a.country_name.cmp(&b.country_name))
-        });
-    }
+    };
     let active_id = app.active_or_selected_relay_id();
     let fastest_preview: Option<(String, u32)> = app
         .current_fastest_relay(eff_filter)
@@ -379,12 +351,24 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                         ui.label(
                             egui::RichText::new(if app.relays_loading {
                                 "Fetching servers..."
-                            } else {
+                            } else if searching {
                                 "No matching servers"
+                            } else {
+                                "No servers available"
                             })
-                            .size(13.0)
+                            .size(14.0)
                             .color(TEXT_SECONDARY),
                         );
+                        if !app.relays_loading {
+                            let action = if searching { "Clear search" } else { "Retry" };
+                            if theme::subtle_button(ui, action, Some(142.0)).clicked() {
+                                if searching {
+                                    app.search_query.clear();
+                                } else {
+                                    app.refresh_relays();
+                                }
+                            }
+                        }
                     });
                     return;
                 }
@@ -393,7 +377,7 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
 
                 ui.push_id("all_locations_section", |ui| {
                     for country in &groups {
-                        let mut country_open = if searching {
+                        let country_open = if searching {
                             !app.search_collapsed_countries
                                 .contains(&country.country_code)
                         } else {
@@ -401,7 +385,7 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                         };
 
                         let country_ping = app.country_best_ping_ms(country);
-                        let (row_clicked, expand_clicked) = country_row(
+                        let (row_clicked, expand_clicked, country_t) = country_row(
                             ui,
                             list_w,
                             &country.country_code,
@@ -431,7 +415,6 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                             } else {
                                 app.expanded_countries.insert(country.country_code.clone());
                             }
-                            country_open = !country_open;
                         } else if row_clicked {
                             let all_in_country: Vec<Relay> = country
                                 .cities
@@ -448,16 +431,15 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                             }
                         }
 
-                        theme::animated_reveal(
+                        theme::reveal_body(
                             ui,
                             egui::Id::new(("loc_country_body", &country.country_code)),
-                            country_open,
-                            0.20,
+                            country_t,
                             |ui| {
                                 for city in &country.cities {
                                     let city_key =
                                         format!("{}:{}", country.country_code, city.city);
-                                    let mut city_open = if searching {
+                                    let city_open = if searching {
                                         !app.search_collapsed_cities.contains(&city_key)
                                     } else {
                                         app.expanded_cities.contains(&city_key)
@@ -481,7 +463,7 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                                         }
                                     } else {
                                         let city_ping = app.city_best_ping_ms(&city.relays);
-                                        let (city_clicked, city_exp_clicked) = city_row(
+                                        let (city_clicked, city_exp_clicked, city_t) = city_row(
                                             ui,
                                             list_w,
                                             &city_key,
@@ -506,8 +488,7 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                                             } else {
                                                 app.expanded_cities.insert(city_key.clone());
                                             }
-                                            city_open = !city_open;
-                                            if city_open {
+                                            if !city_open {
                                                 city_to_ping = Some((
                                                     city_key.clone(),
                                                     city.relays.clone(),
@@ -524,11 +505,10 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                                             }
                                         }
 
-                                        theme::animated_reveal(
+                                        theme::reveal_body(
                                             ui,
                                             egui::Id::new(("loc_city_body", &city_key)),
-                                            city_open,
-                                            0.18,
+                                            city_t,
                                             |ui| {
                                                 for relay in &city.relays {
                                                     let is_sel = active_id.as_deref()
@@ -560,6 +540,7 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
             });
         });
 
+    app.location_groups = Some((key, groups));
     if let Some((city_key, relays)) = city_to_ping {
         app.ping_city_relays(&city_key, &relays);
     }
@@ -632,6 +613,7 @@ fn sort_ping_button(ui: &mut Ui, width: f32, sort_by_ping: bool, accent: Color32
             fg,
         );
     }
+    theme::focus_ring(ui, &resp);
     resp.on_hover_text(if sort_by_ping {
         "Sorted by lowest ping (click for A–Z)"
     } else {
@@ -696,14 +678,7 @@ fn fastest_server_card(
             Stroke::new(1.0_f32, tone.linear_multiply(0.55)),
             StrokeKind::Inside,
         );
-        let bolt_col = if finding {
-            ui.ctx().request_repaint();
-            let pulse = 0.5 + 0.5 * ((ui.input(|i| i.time) * 5.0).sin() as f32 * 0.5 + 0.5);
-            with_alpha(ACCENT_CONNECTING, (pulse * 255.0) as u8)
-        } else {
-            accent
-        };
-        paint_bolt_icon(ui.painter(), icon_rect.center(), 6.0, bolt_col);
+        paint_bolt_icon(ui.painter(), icon_rect.center(), 6.0, tone);
 
         // Right chevron + live fastest ping
         paint_chevron(
@@ -750,6 +725,7 @@ fn fastest_server_card(
             TEXT_SECONDARY,
         );
     }
+    theme::focus_ring(ui, &resp);
     resp
 }
 
@@ -829,6 +805,7 @@ fn render_search_bar(ui: &mut Ui, query: &mut String, width: f32) {
             4.2 * (1.0 - 0.06 * p),
             lerp_color(TEXT_DIM, TEXT_PRIMARY, h.max(p)),
         );
+        theme::focus_ring(ui, &c_resp);
         if c_resp.clicked() {
             query.clear();
         }
@@ -847,7 +824,7 @@ fn country_row(
     count: usize,
     ping_ms: Option<u32>,
     expanded: bool,
-) -> (bool, bool) {
+) -> (bool, bool, f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::hover());
 
     let exp_w = 34.0;
@@ -861,6 +838,8 @@ fn country_row(
         .interact(exp_rect, ui.id().with(("country_e", code)), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
 
+    let toggle = exp_resp.clicked();
+    let open_t = theme::reveal_progress(ui.ctx(), exp_resp.id.with("open"), expanded ^ toggle, 0.18);
     if ui.is_rect_visible(rect) {
         let hovered = main_resp.hovered() || exp_resp.hovered();
         let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
@@ -873,16 +852,11 @@ fn country_row(
             exp_resp.hovered(),
             0.12,
         ));
-        let down = main_resp.is_pointer_button_down_on() || exp_resp.is_pointer_button_down_on();
+        let down = main_resp.is_pointer_button_down_on();
         let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
             main_resp.id.with("p"),
             down,
             if down { 0.06 } else { 0.14 },
-        ));
-        let open_t = ease_in_out_cubic(ui.ctx().animate_bool_with_time(
-            exp_resp.id.with("open"),
-            expanded,
-            0.18,
         ));
 
         let draw_rect = Rect::from_center_size(
@@ -993,7 +967,10 @@ fn country_row(
         );
     }
 
-    (main_resp.clicked(), exp_resp.clicked())
+    theme::focus_ring(ui, &main_resp);
+    theme::focus_ring(ui, &exp_resp);
+    exp_resp.on_hover_text(if expanded { "Collapse" } else { "Expand" });
+    (main_resp.on_hover_text("Connect here").clicked(), toggle, open_t)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1008,7 +985,7 @@ fn city_row(
     count: usize,
     ping_ms: Option<u32>,
     expanded: bool,
-) -> (bool, bool) {
+) -> (bool, bool, f32) {
     let indent = 12.0;
     let (outer, _) = ui.allocate_exact_size(Vec2::new(full_width, 32.0), Sense::hover());
     let rect = Rect::from_min_max(Pos2::new(outer.left() + indent, outer.top()), outer.max);
@@ -1024,6 +1001,8 @@ fn city_row(
         .interact(exp_rect, ui.id().with(("city_e", city_key)), Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand);
 
+    let toggle = exp_resp.clicked();
+    let open_t = theme::reveal_progress(ui.ctx(), exp_resp.id.with("open"), expanded ^ toggle, 0.18);
     if ui.is_rect_visible(rect) {
         let hovered = main_resp.hovered() || exp_resp.hovered();
         let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
@@ -1036,16 +1015,11 @@ fn city_row(
             exp_resp.hovered(),
             0.12,
         ));
-        let down = main_resp.is_pointer_button_down_on() || exp_resp.is_pointer_button_down_on();
+        let down = main_resp.is_pointer_button_down_on();
         let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
             main_resp.id.with("p"),
             down,
             if down { 0.06 } else { 0.14 },
-        ));
-        let open_t = ease_in_out_cubic(ui.ctx().animate_bool_with_time(
-            exp_resp.id.with("open"),
-            expanded,
-            0.18,
         ));
 
         let draw_rect = Rect::from_center_size(
@@ -1132,7 +1106,10 @@ fn city_row(
         );
     }
 
-    (main_resp.clicked(), exp_resp.clicked())
+    theme::focus_ring(ui, &main_resp);
+    theme::focus_ring(ui, &exp_resp);
+    exp_resp.on_hover_text(if expanded { "Collapse" } else { "Expand" });
+    (main_resp.on_hover_text("Connect here").clicked(), toggle, open_t)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1313,5 +1290,7 @@ fn relay_row(
         paint_star_icon(ui.painter(), star_center, star_r, is_fav, star_color);
     }
 
+    theme::focus_ring(ui, &main_resp);
+    theme::focus_ring(ui, &star_resp);
     (main_resp.clicked(), star_resp.clicked())
 }

@@ -36,45 +36,14 @@ pub fn render_settings(app: &mut RelayApp, ui: &mut Ui) {
         }
     });
 
-    let current_idx = match app.settings_tab {
-        SettingsTab::General => 0usize,
-        SettingsTab::Appearance => 1,
-        SettingsTab::Accounts => 2,
-    };
-    let tab_anim_id = ui.id().with("settings_tab_entrance");
-    let now = ui.input(|i| i.time);
-    let (prev_idx, prev_time): (usize, f64) = ui
-        .ctx()
-        .data(|d| d.get_temp(tab_anim_id))
-        .unwrap_or((current_idx, now - 1.0));
-    let switched_at = if prev_idx != current_idx {
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(tab_anim_id, (current_idx, now)));
-        now
-    } else {
-        ui.ctx()
-            .data_mut(|d| d.insert_temp(tab_anim_id, (prev_idx, prev_time)));
-        prev_time
-    };
-    let raw_fade = ((now - switched_at) as f32 / 0.18).clamp(0.0, 1.0);
-    let tab_alpha = ease_out_quint(raw_fade);
-    if raw_fade < 1.0 {
-        ui.ctx().request_repaint();
-    }
-
+    let tab = app.settings_tab as u8;
     egui::ScrollArea::vertical()
+        .id_salt(("settings", tab, app.account_provider))
         .auto_shrink([false, false])
         .show(ui, |ui| {
             centered_column(ui, content_w, 2.0, 14.0, |ui| {
-                ui.scope(|ui| {
-                    if raw_fade < 1.0 {
-                        ui.multiply_opacity(tab_alpha);
-                        let slide_y = (1.0 - tab_alpha) * 4.0;
-                        if slide_y > 0.1 {
-                            ui.add_space(slide_y);
-                        }
-                    }
-                    let inner_w = (content_w - 28.0).max(200.0);
+                ui.push_id(tab, |ui| {
+                    let inner_w = (content_w - 30.0).max(200.0);
                     match app.settings_tab {
                         SettingsTab::General => {
                             changed |= render_general_tab(app, ui, content_w, inner_w, accent);
@@ -258,6 +227,7 @@ fn render_general_tab(
     ui.spacing_mut().item_spacing.y = 0.0;
 
     let half = (content_w - 8.0) * 0.5;
+    let logs_were_open = app.show_logs;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         if footer_tool_button(ui, "Export .conf", half, app.exported_conf.is_some(), accent)
@@ -334,11 +304,11 @@ fn render_general_tab(
             .data_mut(|d| d.remove::<(String, String)>(export_cache_id));
     }
 
-    theme::animated_reveal(
+    let logs_t = theme::animated_reveal(
         ui,
         ui.id().with("logs_viewer_reveal"),
         app.show_logs,
-        0.22,
+        0.20,
         |ui| {
             ui.spacing_mut().item_spacing.y = prev_sy;
             ui.add_space(10.0);
@@ -371,7 +341,10 @@ fn render_general_tab(
                                     .color(TEXT_DIM),
                             );
                         } else {
+                            // Keep the viewport independent of the animated outer clip.
                             egui::ScrollArea::vertical()
+                                .id_salt("log_lines")
+                                .min_scrolled_height(150.0)
                                 .max_height(150.0)
                                 .stick_to_bottom(true)
                                 .show(ui, |ui| {
@@ -390,6 +363,10 @@ fn render_general_tab(
         },
     );
 
+    // Follow the reveal only until it opens. The user can then scroll freely.
+    if app.show_logs && (!logs_were_open || logs_t < 1.0) {
+        ui.scroll_to_cursor_animation(None, egui::style::ScrollAnimation::none());
+    }
     ui.spacing_mut().item_spacing.y = prev_sy;
 
     changed
@@ -433,6 +410,13 @@ fn render_appearance_tab(
             inner_w,
             "Hide IPs",
             &mut app.persisted.settings.hide_ips,
+            accent,
+        );
+        changed |= clean_toggle_row(
+            ui,
+            inner_w,
+            "Reduce motion",
+            &mut app.persisted.settings.reduce_motion,
             accent,
         );
 
@@ -595,9 +579,9 @@ fn render_appearance_tab(
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                     changed |= theme::toggle_chip(ui, "Exit IP", &mut tc.show_exit_ip, accent)
                         .changed();
-                    changed |= theme::toggle_chip(ui, "Local IP", &mut tc.show_local_ip, accent)
+                    changed |= theme::toggle_chip(ui, "Tunnel IP", &mut tc.show_local_ip, accent)
                         .changed();
-                    changed |= theme::toggle_chip(ui, "Entry", &mut tc.show_entry_ip, accent)
+                    changed |= theme::toggle_chip(ui, "VPN server", &mut tc.show_entry_ip, accent)
                         .changed();
                     changed |= theme::toggle_chip(ui, "Speeds", &mut tc.show_speeds, accent)
                         .changed();
@@ -638,8 +622,18 @@ fn clean_toggle_row(
     accent: Color32,
 ) -> bool {
     let mut changed = false;
-    theme::aligned_row(ui, width, 22.0, |ui| {
-        ui.label(egui::RichText::new(title).size(12.5).color(TEXT_PRIMARY));
+    theme::aligned_row(ui, width, 30.0, |ui| {
+        let (rect, label) = ui.allocate_exact_size(
+            Vec2::new(width - 48.0, 30.0),
+            Sense::click() - Sense::focusable_noninteractive(),
+        );
+        ui.painter().text(
+            rect.left_center(), Align2::LEFT_CENTER, title, FontId::proportional(13.5), TEXT_PRIMARY,
+        );
+        if label.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            *val = !*val;
+            changed = true;
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if toggle_switch_colored(ui, val, accent).changed() {
                 changed = true;
@@ -877,13 +871,10 @@ fn footer_tool_button(
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let (h, p) = hover_press(ui, resp.id, resp.hovered(), resp.is_pointer_button_down_on());
-        let a = ease_out_quint(
-            ui.ctx()
-                .animate_bool_with_time(resp.id.with("a"), active, 0.14),
-        );
+        let a = theme::reveal_progress(ui.ctx(), resp.id.with("a"), active, 0.14);
         let bg = lerp_color(
             lerp_color(BG_CARD_ALT, BG_HOVER, h),
-            with_alpha(accent, 28),
+            lerp_color(BG_CARD_ALT, accent, 0.14),
             a,
         );
         let border = lerp_color(
@@ -908,6 +899,7 @@ fn footer_tool_button(
             fg,
         );
     }
+    theme::focus_ring(ui, &resp);
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 

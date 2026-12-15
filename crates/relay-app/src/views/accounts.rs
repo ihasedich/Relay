@@ -1,4 +1,4 @@
-use crate::app::RelayApp;
+use crate::app::{RelayApp, Screen};
 use crate::theme::{
     self, add_centered_singleline, card_frame, centered_column, ease_out_quint, ip_or_dots,
     lerp_color, paint_eye_icon, paint_plus_icon, primary_action_button, provider_badge,
@@ -20,6 +20,68 @@ struct PendingLimitSnapshot {
     devices: Vec<(String, String, String)>,
 }
 
+const PROVIDERS: [Provider; 3] = [Provider::Mullvad, Provider::Pia, Provider::Proton];
+
+pub fn render_setup(app: &mut RelayApp, ui: &mut Ui) {
+    let servers = app.screen == Screen::Locations;
+    let accent = app.accent();
+    let width = (ui.available_width() - 40.0).min(390.0);
+    let height = ui.available_height();
+    let art_h = (height - 332.0).clamp(124.0, 220.0);
+    let top = ((height - art_h - 320.0) * 0.5).max(0.0);
+
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ui.add_space(top);
+        let (art, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), art_h), Sense::hover());
+        let center = art.center();
+        let painter = ui.painter();
+        theme::paint_dashboard_background(
+            painter,
+            art,
+            center,
+            app.persisted.settings.background_style,
+            accent,
+            false,
+            None,
+            0.0,
+        );
+        for (radius, alpha) in [(58.0, 44), (44.0, 95)] {
+            painter.circle_stroke(center, radius, Stroke::new(1.0_f32, with_alpha(accent, alpha)));
+        }
+        painter.circle_filled(center, 36.0, lerp_color(BG_CARD_ALT, accent, 0.08));
+        theme::paint_shield_icon(painter, center, 39.0, accent, 0.18);
+
+        ui.vertical_centered(|ui| {
+            let title = if servers { "Browse servers" } else { "Choose your VPN" };
+            ui.label(egui::RichText::new(title).size(26.0).strong().color(TEXT_PRIMARY));
+            ui.add_space(7.0);
+            let detail = if servers {
+                "Sign in to see your provider’s locations."
+            } else {
+                "Sign in with your existing provider account."
+            };
+            ui.label(egui::RichText::new(detail).size(13.5).color(TEXT_SECONDARY));
+        });
+        centered_column(ui, width, 16.0, 0.0, |ui| {
+            ui.spacing_mut().item_spacing.y = 10.0;
+            for provider in PROVIDERS {
+                if theme::provider_button(ui, provider).clicked() {
+                    app.account_provider = provider;
+                    app.navigate(Screen::Accounts);
+                }
+            }
+        });
+        ui.add_space(16.0);
+        ui.vertical_centered(|ui| {
+            let status = ui.label(egui::RichText::new("VPN disconnected").size(12.5).color(TEXT_SECONDARY));
+            ui.painter().circle_filled(
+                status.rect.left_center() - Vec2::new(9.0, 0.0), 3.0, ACCENT_UNSECURED,
+            );
+        });
+    });
+}
+
 pub fn render_accounts(app: &mut RelayApp, ui: &mut Ui) {
     let avail_w = ui.available_width();
     let content_w = (avail_w - 28.0).clamp(280.0, 520.0);
@@ -34,6 +96,23 @@ pub fn render_accounts(app: &mut RelayApp, ui: &mut Ui) {
 }
 
 pub fn render_accounts_content(app: &mut RelayApp, ui: &mut Ui, content_w: f32) {
+    if !app.persisted.has_any_account() {
+        let selected = app.account_provider;
+        ui.push_id(selected, |ui| match selected {
+            Provider::Mullvad => render_mullvad_section(app, ui, content_w),
+            Provider::Pia => render_pia_section(app, ui, content_w),
+            Provider::Proton => render_proton_section(app, ui, content_w),
+        });
+        ui.add_space(12.0);
+        theme::section_heading(ui, "Other providers");
+        for provider in PROVIDERS {
+            if provider != selected && theme::provider_button(ui, provider).clicked() {
+                app.account_provider = provider;
+                ui.ctx().request_repaint();
+            }
+        }
+        return;
+    }
     render_mullvad_section(app, ui, content_w);
     ui.add_space(10.0);
     render_pia_section(app, ui, content_w);
@@ -372,7 +451,9 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                                             }
                                         } else {
                                             ui.horizontal(|ui| {
-                                                ui.spinner();
+                                                if ui.style().animation_time > 0.0 {
+                                                    ui.spinner();
+                                                }
                                                 ui.label(
                                                     egui::RichText::new("Loading...")
                                                         .size(11.0)
@@ -584,7 +665,7 @@ fn render_pia_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                     ui,
                     "pia_user_input",
                     &mut app.pia_user_input,
-                    "p1234567",
+                    "PIA username (p1234567)",
                     inner_w,
                     false,
                 );
@@ -844,7 +925,7 @@ fn render_proton_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                             ui,
                             verify_label,
                             PROTON_FG,
-                            Color32::WHITE,
+                            theme::contrast_text_on(PROTON_FG),
                             can_verify,
                         )
                         .clicked()
@@ -903,7 +984,7 @@ fn render_proton_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                     ui,
                     btn_label,
                     PROTON_FG,
-                    Color32::WHITE,
+                    theme::contrast_text_on(PROTON_FG),
                     !app.proton_busy,
                 )
                 .clicked()

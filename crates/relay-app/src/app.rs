@@ -1,14 +1,13 @@
 use crate::desktop_apps::{scan_installed_apps, spawn_user_app, InstalledApp};
 use crate::theme::{
     self, apply_obsidian_theme, lerp_color, paint_close_icon, paint_shield_icon, ACCENT_SECURED,
-    ACCENT_SECURED_BG, ACCENT_UNSECURED, ACCENT_UNSECURED_BG, BG_BASE, BG_CARD_ALT, BORDER_STRONG, BORDER_SUBTLE, MULLVAD_FG, PIA_FG, PROTON_FG, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    ACCENT_SECURED_BG, ACCENT_UNSECURED, ACCENT_UNSECURED_BG, BG_CARD_ALT, BORDER_SUBTLE,
+    TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::views::{accounts, dashboard, locations, settings, split_tunnel};
 use crate::worker::{BackendBridge, WorkerCmd, WorkerEvent};
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Sense, Stroke,
-    StrokeKind, Ui, Vec2,
+    Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use relay_core::{
     CountryGroup, ExcludedApp, MullvadAccountState, MullvadDevice, MullvadPendingDeviceLimit,
@@ -57,7 +56,7 @@ pub enum ConnectionState {
 
 pub struct RelayApp {
     pub screen: Screen,
-    pub screen_changed_at: Instant,
+    pub account_provider: Provider,
     pub connection: ConnectionState,
     pub persisted: PersistedState,
     pub store: StateStore,
@@ -72,6 +71,7 @@ pub struct RelayApp {
     // Locations screen state
     pub search_query: String,
     pub last_search_query: String,
+    pub location_groups: Option<(egui::Id, Vec<CountryGroup>)>,
     pub provider_filter: ProviderFilter,
     pub sort_by_ping: bool,
     pub expanded_countries: HashSet<String>,
@@ -126,9 +126,8 @@ pub struct RelayApp {
     pub logs: Vec<String>,
     pub show_logs: bool,
 
-    // Banner notification: (text, is_error, created_at)
-    pub banner: Option<(String, bool, Instant)>,
-    banner_cache: Option<(String, bool)>,
+    // Message, error severity, and start time for the current notification.
+    banner: Option<(String, bool, Instant)>,
 
     bridge: BackendBridge,
 }
@@ -157,7 +156,7 @@ impl RelayApp {
 
         Self {
             screen: Screen::Dashboard,
-            screen_changed_at: Instant::now(),
+            account_provider: Provider::Mullvad,
             connection: ConnectionState::Disconnected,
             persisted,
             store,
@@ -168,6 +167,7 @@ impl RelayApp {
             service_busy: false,
             search_query: String::new(),
             last_search_query: String::new(),
+            location_groups: None,
             provider_filter: ProviderFilter::All,
             sort_by_ping: false,
             expanded_countries: HashSet::new(),
@@ -211,7 +211,6 @@ impl RelayApp {
             logs: Vec::new(),
             show_logs: false,
             banner: None,
-            banner_cache: None,
             bridge,
         }
     }
@@ -245,7 +244,6 @@ impl RelayApp {
                 self.bridge.send(WorkerCmd::CheckServiceStatus);
             }
             self.screen = resolved;
-            self.screen_changed_at = Instant::now();
         }
     }
 
@@ -416,6 +414,7 @@ impl RelayApp {
     pub fn refresh_relays(&mut self) {
         self.relays_loading = true;
         self.relay_pings.clear();
+        self.location_groups = None;
         self.city_pings.clear();
         self.pinged_city_keys.clear();
         self.bridge.send(WorkerCmd::RefreshRelays {
@@ -733,9 +732,13 @@ impl RelayApp {
 
     fn drain_worker_events(&mut self) {
         while let Ok(evt) = self.bridge.rx.try_recv() {
+            let first_sign_in = !self.persisted.has_any_account()
+                && self.screen == Screen::Settings
+                && self.settings_tab == SettingsTab::Accounts;
             match evt {
                 WorkerEvent::RelaysLoaded { catalog, warnings } => {
                     self.catalog = catalog;
+                    self.location_groups = None;
                     self.relays_loading = false;
                     self.ensure_valid_selection();
                     if !warnings.is_empty() {
@@ -777,10 +780,17 @@ impl RelayApp {
                     if is_full_scan && done {
                         self.pings_loading = false;
                     }
+                    // Update latency badges live, but don't reorder the list on each ping.
+                    if done && self.sort_by_ping {
+                        self.location_groups = None;
+                    }
                 }
 
                 WorkerEvent::FastestFound { relay, ping_ms } => {
                     self.finding_fastest = false;
+                    if self.sort_by_ping {
+                        self.location_groups = None;
+                    }
                     self.relay_pings.insert(relay.id.clone(), ping_ms);
                     let key = (
                         relay.provider,
@@ -835,6 +845,7 @@ impl RelayApp {
 
                 WorkerEvent::MullvadMaxDevices(pending) => {
                     self.mv_busy = false;
+                    self.account_provider = Provider::Mullvad;
                     self.mv_pending_limit = Some(pending);
                     self.set_error(
                         "Device limit reached (5/5). Kick an old device below to sign in.",
@@ -921,6 +932,7 @@ impl RelayApp {
 
                 WorkerEvent::ProtonNeeds2Fa(pending) => {
                     self.proton_busy = false;
+                    self.account_provider = Provider::Proton;
                     self.proton_2fa_input.clear();
                     self.proton_pending_2fa = Some(pending);
                     self.set_notice("Enter your 6-digit Proton VPN 2FA code");
@@ -1020,226 +1032,196 @@ impl RelayApp {
                     }
                 }
             }
-        }
-
-        if let Some((_, is_err, created)) = &self.banner {
-            if !is_err && created.elapsed() > Duration::from_secs(5) {
-                self.banner = None;
+            if first_sign_in && self.persisted.has_any_account() {
+                self.navigate(Screen::Dashboard);
             }
         }
     }
 
     fn render_top_header(&mut self, ui: &mut Ui) {
-        ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-        let avail_w = ui.available_width();
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(avail_w, 52.0), Sense::hover());
-
-        ui.painter().line_segment(
-            [rect.left_bottom(), rect.right_bottom()],
+        let accent = self.accent();
+        let (header, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
+        let painter = ui.painter();
+        painter.line_segment(
+            [header.left_bottom(), header.right_bottom()],
             Stroke::new(1.0_f32, BORDER_SUBTLE),
         );
 
-        let accent_col = self.accent();
-        let inner = rect.shrink2(Vec2::new(14.0, 0.0));
-        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
-            ui.horizontal_centered(|ui| {
-                // Brand mark (clicking returns to Dashboard)
-                let (brand_rect, brand_resp) =
-                    ui.allocate_exact_size(Vec2::new(104.0, 32.0), Sense::click());
-                if ui.is_rect_visible(brand_rect) {
-                    let accent = match &self.connection {
-                        ConnectionState::Connected { .. } => accent_col,
-                        ConnectionState::Connecting { .. } => theme::ACCENT_CONNECTING,
-                        ConnectionState::Disconnected => TEXT_PRIMARY,
-                    };
-                    paint_shield_icon(
-                        ui.painter(),
-                        Pos2::new(brand_rect.left() + 9.0, brand_rect.center().y),
-                        16.0,
-                        accent,
-                        0.15,
-                    );
-                    ui.painter().text(
-                        Pos2::new(brand_rect.left() + 24.0, brand_rect.center().y),
-                        Align2::LEFT_CENTER,
-                        "Relay",
-                        FontId::new(14.0, FontFamily::Proportional),
-                        TEXT_PRIMARY,
-                    );
+        let brand = Rect::from_center_size(
+            Pos2::new(header.left() + 43.0, header.center().y),
+            Vec2::new(68.0, 36.0),
+        );
+        let logo_color = match self.connection {
+            ConnectionState::Connected { .. } => ACCENT_SECURED,
+            ConnectionState::Connecting { .. } => theme::ACCENT_CONNECTING,
+            ConnectionState::Disconnected => accent,
+        };
+        paint_shield_icon(
+            painter,
+            brand.left_center() + Vec2::new(14.0, 0.0),
+            20.0,
+            logo_color,
+            0.17,
+        );
+        painter.text(
+            brand.left_center() + Vec2::new(30.0, 0.0),
+            Align2::LEFT_CENTER,
+            "Relay",
+            FontId::proportional(16.0),
+            TEXT_PRIMARY,
+        );
 
-                    // Provider status dots (Mullvad, PIA, Proton)
-                    let mv_on = self.persisted.is_logged_in(Provider::Mullvad);
-                    let pia_on = self.persisted.is_logged_in(Provider::Pia);
-                    let proton_on = self.persisted.is_logged_in(Provider::Proton);
-                    ui.painter().circle_filled(
-                        Pos2::new(brand_rect.left() + 68.0, brand_rect.center().y),
-                        3.0,
-                        if mv_on { MULLVAD_FG } else { BORDER_STRONG },
-                    );
-                    ui.painter().circle_filled(
-                        Pos2::new(brand_rect.left() + 77.0, brand_rect.center().y),
-                        3.0,
-                        if pia_on { PIA_FG } else { BORDER_STRONG },
-                    );
-                    ui.painter().circle_filled(
-                        Pos2::new(brand_rect.left() + 86.0, brand_rect.center().y),
-                        3.0,
-                        if proton_on { PROTON_FG } else { BORDER_STRONG },
-                    );
-                }
-                if brand_resp
-                    .on_hover_cursor(egui::CursorIcon::PointingHand)
-                    .clicked()
-                {
-                    self.navigate(Screen::Dashboard);
-                }
-
-                // Clean 1-click top navigation with smoothly gliding active pill indicator
-                let split_on = self.persisted.settings.split_tunnel_enabled;
-                let mut clicked_screen: Option<Screen> = None;
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    clicked_screen =
-                        render_top_nav_tabs(ui, self.screen, split_on, accent_col);
-                });
-                if let Some(target) = clicked_screen {
-                    self.navigate(target);
-                }
-            });
-        });
+        let nav_width = (header.width() - 94.0).min(344.0);
+        let nav = Rect::from_center_size(
+            header.right_center() - Vec2::new(10.0 + nav_width * 0.5, 0.0),
+            Vec2::new(nav_width, 36.0),
+        );
+        if let Some(target) = render_top_nav_tabs(
+            ui,
+            nav,
+            self.screen,
+            self.persisted.settings.split_tunnel_enabled,
+            accent,
+        ) {
+            self.navigate(target);
+        }
+        let home = ui
+            .interact(brand, ui.id().with("home"), Sense::click() - Sense::focusable_noninteractive())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("VPN dashboard");
+        if home.clicked() {
+            self.navigate(Screen::Dashboard);
+        }
     }
 
-    fn render_banner(&mut self, ctx: &egui::Context) {
-        if let Some((msg, is_error, _)) = &self.banner {
-            self.banner_cache = Some((msg.clone(), *is_error));
-        }
-
-        let is_open = self.banner.is_some();
-        let banner_t = ctx.animate_bool_with_time(egui::Id::new("banner_anim"), is_open, 0.20);
-        if banner_t <= 0.002 && !is_open {
-            self.banner_cache = None;
-            return;
-        }
-
-        let Some((msg, is_error)) = self.banner_cache.clone() else {
+    fn render_banner(&mut self, ui: &Ui, bounds: Rect) {
+        let Some((message, is_error, created)) = &self.banner else {
             return;
         };
-
-        if banner_t > 0.002 && banner_t < 0.998 {
+        let ctx = ui.ctx();
+        let age = created.elapsed();
+        let lifetime = Duration::from_secs(5);
+        let fade = Duration::from_secs_f32(ui.style().animation_time);
+        let mut opacity = 1.0;
+        if !is_error {
+            let remaining = lifetime.saturating_sub(age);
+            if remaining.is_zero() {
+                self.banner = None;
+                return;
+            }
+            if remaining > fade {
+                ctx.request_repaint_after(remaining - fade);
+            } else {
+                opacity = remaining.as_secs_f32() / fade.as_secs_f32();
+                ctx.request_repaint();
+            }
+        }
+        if age < fade {
+            opacity = theme::ease_out_quint(age.as_secs_f32() / fade.as_secs_f32());
             ctx.request_repaint();
         }
 
-        let ease = theme::ease_out_quint(banner_t);
-        let (raw_bg, fg, raw_border) = if is_error {
-            (
-                ACCENT_UNSECURED_BG,
-                ACCENT_UNSECURED,
-                ACCENT_UNSECURED.linear_multiply(0.45),
-            )
+        let (accent, tint) = if *is_error {
+            (ACCENT_UNSECURED, ACCENT_UNSECURED_BG)
         } else {
-            (
-                ACCENT_SECURED_BG,
-                ACCENT_SECURED,
-                ACCENT_SECURED.linear_multiply(0.45),
-            )
+            (ACCENT_SECURED, ACCENT_SECURED_BG)
         };
-        let bg = lerp_color(BG_BASE, raw_bg, ease);
-        let border = theme::with_alpha(raw_border, (raw_border.a() as f32 * ease).round() as u8);
-        let v_pad = (8.0 * ease).round() as i8;
-        let height_id = egui::Id::new("banner_natural_h");
-
-        let mut dismiss = false;
-        egui::TopBottomPanel::top("notification_banner")
-            .frame(
-                egui::Frame::new()
-                    .fill(bg)
-                    .stroke(Stroke::new(1.0_f32, border))
-                    .inner_margin(egui::Margin::symmetric(12, v_pad)),
-            )
-            .show_separator_line(false)
+        // Size the text before positioning the overlay. Neither a wrapped message nor a
+        // replacement notice should shift the underlying controls or the dismiss target.
+        let max_width = (bounds.width() - 28.0).min(420.0);
+        let text_width = max_width - 92.0;
+        let galley = ui.painter().layout(
+            message.clone(),
+            FontId::proportional(13.5),
+            TEXT_PRIMARY,
+            text_width,
+        );
+        let max_text_h = (bounds.height() * 0.32).min(136.0);
+        let text_h = galley.size().y.min(max_text_h);
+        let size = Vec2::new(
+            (galley.size().x + 92.0).max(248.0).min(max_width),
+            (text_h + 24.0).max(50.0),
+        );
+        // Keep the dashboard dock and the other screens' search/tab controls accessible.
+        let top = if self.screen == Screen::Dashboard {
+            bounds.top() + 14.0
+        } else {
+            bounds.bottom() - size.y - 14.0
+        };
+        let pos = Pos2::new(bounds.center().x - size.x * 0.5, top);
+        let dismiss = egui::Area::new(egui::Id::new("notification"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .default_size(size)
+            .movable(false)
+            .fade_in(false)
             .show(ctx, |ui| {
-                ui.multiply_opacity(ease);
-
-                let mut render_row = |ui: &mut Ui| {
-                    let total_w = ui.available_width();
-                    let close_btn_w = 24.0;
-                    let gap = 8.0;
-                    let text_w = (total_w - close_btn_w - gap).max(80.0);
-
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(text_w, 0.0),
-                            Layout::top_down(Align::LEFT),
-                            |ui| {
-                                ui.set_max_width(text_w);
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&msg).size(11.5).color(fg),
-                                    )
-                                    .wrap(),
-                                );
-                            },
-                        );
-
-                        let (c_rect, c_resp) =
-                            ui.allocate_exact_size(Vec2::new(close_btn_w, 24.0), Sense::click());
-                        if ui.is_rect_visible(c_rect) {
-                            let hover_t = ui.ctx().animate_bool_with_time(
-                                c_resp.id,
-                                c_resp.hovered(),
-                                0.12,
-                            );
-                            if hover_t > 0.01 {
-                                ui.painter().rect_filled(
-                                    c_rect,
-                                    CornerRadius::same(6),
-                                    theme::with_alpha(fg, (hover_t * 36.0) as u8),
-                                );
-                            }
-                            paint_close_icon(ui.painter(), c_rect.center(), 4.5, fg);
-                        }
-                        if c_resp.clicked() {
-                            dismiss = true;
-                        }
-                    });
+                ui.multiply_opacity(opacity);
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                let radius = CornerRadius::same(13);
+                let shadow = egui::Shadow {
+                    offset: [0, 4],
+                    blur: 16,
+                    spread: 0,
+                    color: Color32::from_black_alpha(110),
                 };
+                ui.painter().add(shadow.as_shape(rect, radius));
+                ui.painter().rect(
+                    rect,
+                    radius,
+                    lerp_color(BG_CARD_ALT, tint, 0.36),
+                    Stroke::new(1.0_f32, theme::with_alpha(accent, 92)),
+                    StrokeKind::Inside,
+                );
 
-                if ease >= 0.995 && is_open {
-                    let resp = ui.scope(|ui| render_row(ui));
-                    let h = resp.response.rect.height();
-                    if h > 0.0 {
-                        ui.ctx().data_mut(|d| d.insert_temp(height_id, h));
-                    }
+                let center = rect.left_center() + Vec2::new(25.0, 0.0);
+                ui.painter().circle_filled(center, 12.0, theme::with_alpha(accent, 36));
+                if *is_error {
+                    ui.painter().vline(center.x, center.y - 5.0..=center.y + 1.0, Stroke::new(2.0_f32, accent));
+                    ui.painter().circle_filled(center + Vec2::new(0.0, 4.5), 1.25, accent);
                 } else {
-                    let last_h: f32 = ui
-                        .ctx()
-                        .data(|d| d.get_temp(height_id))
-                        .unwrap_or(24.0);
-                    let cur_h = (last_h * ease).max(1.0);
-                    let avail_w = ui.available_width().max(1.0);
-                    let (alloc_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(avail_w, cur_h), Sense::hover());
-                    let child_max = Rect::from_min_size(
-                        alloc_rect.min,
-                        Vec2::new(alloc_rect.width(), last_h.max(200.0)),
-                    );
-                    let mut child = ui.new_child(
-                        egui::UiBuilder::new()
-                            .max_rect(child_max)
-                            .layout(*ui.layout()),
-                    );
-                    child.set_clip_rect(alloc_rect.intersect(ui.clip_rect()));
-                    render_row(&mut child);
-                    let measured = child.min_rect().height();
-                    if is_open && measured > 0.0 {
-                        ui.ctx().data_mut(|d| d.insert_temp(height_id, measured));
-                    }
+                    theme::paint_check_icon(ui.painter(), center, 5.5, accent);
                 }
-            });
 
+                let text_pos = rect.left_center() + Vec2::new(46.0, -text_h * 0.5);
+                if galley.size().y > text_h {
+                    let text_rect = Rect::from_min_size(text_pos, Vec2::new(rect.width() - 88.0, text_h));
+                    let mut body = ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
+                    egui::ScrollArea::vertical()
+                        .id_salt(created)
+                        .max_height(text_h)
+                        .show(&mut body, |ui| {
+                            let (area, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                            ui.painter().galley(area.min, galley, TEXT_PRIMARY);
+                        });
+                } else {
+                    ui.painter().galley(text_pos, galley, TEXT_PRIMARY);
+                }
+
+                let close = Rect::from_center_size(
+                    rect.right_center() - Vec2::new(24.0, 0.0),
+                    Vec2::splat(34.0),
+                );
+                let response = ui.interact(close, ui.id().with("close"), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Dismiss notification");
+                let hover = ctx.animate_bool(response.id, response.hovered());
+                let alpha = if response.is_pointer_button_down_on() { 36 } else { (hover * 21.0) as u8 };
+                ui.painter().rect_filled(close, CornerRadius::same(8), Color32::from_white_alpha(alpha));
+                paint_close_icon(
+                    ui.painter(),
+                    close.center(),
+                    4.5,
+                    lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover),
+                );
+                theme::focus_ring(ui, &response);
+                response.clicked()
+            })
+            .inner;
         if dismiss {
             self.banner = None;
+            ctx.request_repaint();
         }
     }
 }
@@ -1255,20 +1237,13 @@ impl eframe::App for RelayApp {
             self.navigate(Screen::Dashboard);
         }
 
-        let transition_t = (self.screen_changed_at.elapsed().as_secs_f32() / 0.22).clamp(0.0, 1.0);
-        let ease = theme::ease_out_quint(transition_t);
-        let in_transition = transition_t < 1.0;
-
-        if in_transition
-            || self.relays_loading
-            || matches!(
-                self.connection,
-                ConnectionState::Connected { .. } | ConnectionState::Connecting { .. }
-            )
-        {
-            ctx.request_repaint_after(Duration::from_millis(16));
+        let duration = if self.persisted.settings.reduce_motion {
+            0.0
         } else {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            theme::MOTION_TIME
+        };
+        if ctx.style().animation_time != duration {
+            ctx.style_mut(|style| style.animation_time = duration);
         }
 
         let target_base = self.surface_base();
@@ -1283,9 +1258,11 @@ impl eframe::App for RelayApp {
                 self.render_top_header(ui);
             });
 
-        self.render_banner(ctx);
-
-        if self.screen == Screen::Dashboard {
+        let setup = !self.persisted.has_any_account()
+            && matches!(self.connection, ConnectionState::Disconnected)
+            && !self.finding_fastest;
+        let screen = self.screen;
+        if screen == Screen::Dashboard && !setup {
             egui::TopBottomPanel::bottom("dashboard_dock")
                 .frame(egui::Frame::new().fill(bg_base))
                 .show_separator_line(false)
@@ -1297,28 +1274,19 @@ impl eframe::App for RelayApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(bg_base))
             .show(ctx, |ui| {
-                let slide_y = 8.0 * (1.0 - ease);
-                let full_rect = ui.max_rect();
-                let shifted_rect = if slide_y > 0.05 {
-                    Rect::from_min_size(
-                        Pos2::new(full_rect.left(), full_rect.top() + slide_y),
-                        full_rect.size(),
-                    )
-                } else {
-                    full_rect
-                };
-
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(shifted_rect), |ui| {
-                    ui.set_clip_rect(full_rect);
-                    ui.multiply_opacity(ease);
-                    match self.screen {
-                        Screen::Dashboard => dashboard::render_dashboard_hero(self, ui),
-                        Screen::Locations => locations::render_locations(self, ui),
-                        Screen::Accounts => accounts::render_accounts(self, ui),
-                        Screen::SplitTunnel => split_tunnel::render_split_tunnel(self, ui),
-                        Screen::Settings => settings::render_settings(self, ui),
+                let bounds = ui.max_rect();
+                ui.push_id(screen as u8, |ui| match screen {
+                    Screen::Dashboard if setup => accounts::render_setup(self, ui),
+                    Screen::Dashboard => dashboard::render_dashboard_hero(self, ui),
+                    Screen::Locations if !self.persisted.has_any_account() => {
+                        accounts::render_setup(self, ui)
                     }
+                    Screen::Locations => locations::render_locations(self, ui),
+                    Screen::Accounts => accounts::render_accounts(self, ui),
+                    Screen::SplitTunnel => split_tunnel::render_split_tunnel(self, ui),
+                    Screen::Settings => settings::render_settings(self, ui),
                 });
+                self.render_banner(ui, bounds);
             });
     }
 
@@ -1331,142 +1299,55 @@ impl eframe::App for RelayApp {
 
 fn render_top_nav_tabs(
     ui: &mut Ui,
-    current_screen: Screen,
+    bar: Rect,
+    current: Screen,
     split_on: bool,
     accent: Color32,
 ) -> Option<Screen> {
-    let items: [(Screen, &str, bool); 4] = [
-        (Screen::Dashboard, "VPN", false),
-        (Screen::Locations, "Servers", false),
-        (Screen::SplitTunnel, "Split", split_on),
-        (Screen::Settings, "Settings", false),
+    let items = [
+        (Screen::Dashboard, "VPN"),
+        (Screen::Locations, "Servers"),
+        (Screen::SplitTunnel, "Split"),
+        (Screen::Settings, "Settings"),
     ];
-
-    let font = FontId::new(12.0, FontFamily::Proportional);
-    let gap = 4.0_f32;
-    let tab_h = 28.0_f32;
-
-    let mut galleys = Vec::with_capacity(items.len());
-    let mut widths = [0.0_f32; 4];
-    let mut total_w = 0.0_f32;
-    for (i, &(_, lbl, has_dot)) in items.iter().enumerate() {
-        let galley = ui
-            .painter()
-            .layout_no_wrap(lbl.to_string(), font.clone(), TEXT_PRIMARY);
-        let dot_extra = if has_dot { 9.0 } else { 0.0 };
-        let w = (galley.size().x + 20.0 + dot_extra).max(46.0);
-        widths[i] = w;
-        total_w += w;
-        if i + 1 < items.len() {
-            total_w += gap;
-        }
-        galleys.push((galley, dot_extra));
-    }
-
-    let (bar_rect, bar_resp) = ui.allocate_exact_size(Vec2::new(total_w, tab_h), Sense::hover());
-    let bar_id = bar_resp.id;
-
-    let mut tab_rects = [Rect::NOTHING; 4];
-    let mut x = bar_rect.left();
-    for i in 0..items.len() {
-        tab_rects[i] = Rect::from_min_size(Pos2::new(x, bar_rect.top()), Vec2::new(widths[i], tab_h));
-        x += widths[i] + gap;
-    }
-
+    // Reserve room for the split indicator even when it is off.
+    let edges = [0.0, 0.20, 0.48, 0.71, 1.0];
     let mut clicked = None;
-    let mut hovered = [false; 4];
-    let mut active_idx = match current_screen {
-        Screen::Dashboard => 0,
-        Screen::Locations => 1,
-        Screen::SplitTunnel => 2,
-        Screen::Settings | Screen::Accounts => 3,
-    };
-
-    for (i, &(scr, _, _)) in items.iter().enumerate() {
-        let resp = ui
-            .interact(tab_rects[i], bar_id.with(("nav_tab", i)), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        hovered[i] = resp.hovered();
-        if resp.clicked() {
-            clicked = Some(scr);
-            active_idx = i;
-        }
-    }
-
-    if ui.is_rect_visible(bar_rect) {
-        // Hover backgrounds for inactive tabs
-        for i in 0..items.len() {
-            let hover_t = theme::ease_out_quint(ui.ctx().animate_bool_with_time(
-                bar_id.with(("nav_h", i)),
-                hovered[i] && i != active_idx,
-                0.13,
-            ));
-            if hover_t > 0.01 {
-                ui.painter().rect_filled(
-                    tab_rects[i].shrink2(Vec2::new(1.5, 1.5)),
-                    CornerRadius::same(6),
-                    theme::with_alpha(BG_CARD_ALT, (hover_t * 140.0) as u8),
-                );
-            }
-        }
-
-        // Smoothly sliding active pill indicator (relative to bar_rect.left() for resize stability)
-        let target_rect = tab_rects[active_idx];
-        let target_rel_x = target_rect.left() - bar_rect.left();
-        let target_w = target_rect.width();
-        let anim_rel_x =
-            ui.ctx()
-                .animate_value_with_time(bar_id.with("pill_x"), target_rel_x, 0.20);
-        let anim_w = ui
-            .ctx()
-            .animate_value_with_time(bar_id.with("pill_w"), target_w, 0.20);
-        if (anim_rel_x - target_rel_x).abs() > 0.25 || (anim_w - target_w).abs() > 0.25 {
-            ui.ctx().request_repaint();
-        }
-        let pill_rect = Rect::from_min_size(
-            Pos2::new(bar_rect.left() + anim_rel_x, bar_rect.top()),
-            Vec2::new(anim_w, tab_h),
+    for (i, (screen, label)) in items.into_iter().enumerate() {
+        let rect = Rect::from_min_max(
+            Pos2::new(bar.left() + bar.width() * edges[i], bar.top()),
+            Pos2::new(bar.left() + bar.width() * edges[i + 1], bar.bottom()),
         );
+        let resp = ui.interact(rect, ui.id().with(("nav", i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() {
+            clicked = Some(screen);
+        }
+        let active = current == screen || (current == Screen::Accounts && screen == Screen::Settings);
+        let hover = ui.ctx().animate_bool(resp.id, resp.hovered());
+        let (fill, stroke) = if active {
+            (
+                lerp_color(BG_CARD_ALT, accent, 0.13),
+                Stroke::new(1.0_f32, theme::with_alpha(accent, 92)),
+            )
+        } else {
+            (theme::with_alpha(BG_CARD_ALT, (hover * 220.0) as u8), Stroke::NONE)
+        };
         ui.painter().rect(
-            pill_rect,
-            CornerRadius::same(7),
-            BG_CARD_ALT,
-            Stroke::new(1.0_f32, theme::with_alpha(BORDER_STRONG, 210)),
+            rect.shrink(1.0),
+            CornerRadius::same(9),
+            fill,
+            stroke,
             StrokeKind::Inside,
         );
-
-        // Labels & split indicator dots on top
-        for (i, ((galley, dot_extra), &(_, _, has_dot))) in
-            galleys.into_iter().zip(items.iter()).enumerate()
-        {
-            let rect = tab_rects[i];
-            let active_t = theme::ease_out_quint(ui.ctx().animate_bool_with_time(
-                bar_id.with(("nav_a", i)),
-                i == active_idx,
-                0.16,
-            ));
-            let hover_t = theme::ease_out_quint(ui.ctx().animate_bool_with_time(
-                bar_id.with(("nav_th", i)),
-                hovered[i],
-                0.13,
-            ));
-            let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, active_t.max(hover_t * 0.75));
-            let content_w = galley.size().x + dot_extra;
-            let start_x = rect.center().x - content_w * 0.5;
-            if has_dot {
-                ui.painter().circle_filled(
-                    Pos2::new(start_x + 2.5, rect.center().y),
-                    2.5,
-                    accent,
-                );
-            }
-            let text_pos = Pos2::new(
-                start_x + dot_extra,
-                rect.center().y - galley.size().y * 0.5,
-            );
-            ui.painter().galley(text_pos, galley, fg);
+        let dot = split_on && screen == Screen::SplitTunnel;
+        let center = rect.center() - Vec2::new(if dot { 4.0 } else { 0.0 }, 0.0);
+        let color = if active { TEXT_PRIMARY } else { lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover) };
+        ui.painter().text(center, Align2::CENTER_CENTER, label, FontId::proportional(12.5), color);
+        if dot {
+            ui.painter().circle_filled(center + Vec2::new(18.0, 0.0), 2.5, accent);
         }
+        theme::focus_ring(ui, &resp);
     }
-
     clicked
 }

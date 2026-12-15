@@ -4,7 +4,7 @@ use crate::theme::{
     ip_or_dots, lerp_color, paint_bolt_icon, paint_chevron, paint_dashboard_background,
     paint_eye_icon, paint_ping_badge, paint_provider_badge_at, paint_refresh_icon,
     paint_signal_bars,
-    paint_shield_emblem_animated, ping_color, primary_action_button, subtle_arrow_button,
+    paint_shield_emblem_animated, ping_color, primary_action_button,
     truncate_with_ellipsis, with_alpha, ACCENT_CONNECTING, ACCENT_UNSECURED, BG_CARD, BG_CARD_ALT,
     BG_HOVER, BORDER_STRONG, BORDER_SUBTLE, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY,
 };
@@ -30,7 +30,8 @@ struct TelemetrySnapshot {
 /// Renders the customizable obsidian hero canvas with World Map / Ambient / Topo background.
 pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
     let available = ui.available_rect_before_wrap();
-    let time = ui.input(|i| i.time);
+    let reduced = app.persisted.settings.reduce_motion;
+    let time = if reduced { 0.0 } else { ui.input(|i| i.time) };
     let accent = app.accent();
 
     let (status_label, target_status_color, is_connected, is_connecting) = match &app.connection {
@@ -41,6 +42,13 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
         }
         ConnectionState::Disconnected => ("Unsecured", ACCENT_UNSECURED, false, false),
     };
+    if is_connecting && !reduced {
+        ui.ctx().request_repaint();
+    } else if is_connected {
+        // Keep uptime current without running an idle animation loop on other screens.
+        let interval = if reduced { 1000 } else { 33 };
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(interval));
+    }
     let status_color = theme::smooth_color(
         ui.ctx(),
         egui::Id::new("hero_status_col"),
@@ -49,37 +57,21 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
     );
     let emblem_accent = if is_connected { status_color } else { accent };
 
-    let active_relay: Option<Relay> = match &app.connection {
+    let active_relay = match &app.connection {
         ConnectionState::Connected { relay, .. } | ConnectionState::Connecting { relay, .. } => {
-            Some(relay.clone())
+            Some(relay)
         }
-        ConnectionState::Disconnected => app.selected_relay().cloned(),
+        ConnectionState::Disconnected => app.selected_relay(),
     };
 
-    let relay_coords = active_relay.as_ref().and_then(|r| r.effective_coords());
+    let relay_coords = active_relay.and_then(|r| r.effective_coords());
 
-    let card_cfg = app.persisted.settings.tunnel_card.clone();
+    let card_cfg = &app.persisted.settings.tunnel_card;
     let hide_ips = app.persisted.settings.hide_ips;
 
-    // Cache last non-empty connecting stage & telemetry snapshot so collapsing reveals stay populated
-    let stage_cache_id = egui::Id::new("dash_last_connecting_stage");
-    if let ConnectionState::Connecting { stage, .. } = &app.connection {
-        if !stage.is_empty() {
-            ui.ctx()
-                .data_mut(|d| d.insert_temp(stage_cache_id, stage.clone()));
-        }
-    }
-    let display_stage: String = match &app.connection {
-        ConnectionState::Connecting { stage, .. } if !stage.is_empty() => stage.clone(),
-        ConnectionState::Disconnected if app.finding_fastest => {
-            "Measuring lowest-ping server...".to_string()
-        }
-        _ => ui
-            .ctx()
-            .data(|d| d.get_temp::<String>(stage_cache_id))
-            .unwrap_or_else(|| "Connecting...".to_string()),
-    };
-
+    let telemetry_open = is_connected && card_cfg.visible;
+    let telemetry_id = ui.id().with("telemetry");
+    let telemetry_t = theme::reveal_progress(ui.ctx(), telemetry_id, telemetry_open, 0.20);
     let telemetry_cache_id = egui::Id::new("dash_last_telemetry");
     let display_telemetry: Option<TelemetrySnapshot> = match &app.connection {
         ConnectionState::Connected {
@@ -92,7 +84,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
             tx_rate_bps,
             last_handshake_epoch_secs,
             ..
-        } => {
+        } if telemetry_open => {
             let local_v4 = config
                 .address_v4
                 .split('/')
@@ -114,56 +106,25 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 .data_mut(|d| d.insert_temp(telemetry_cache_id, snap.clone()));
             Some(snap)
         }
-        _ => ui
+        _ if telemetry_t > 0.0 => ui
             .ctx()
             .data(|d| d.get_temp::<TelemetrySnapshot>(telemetry_cache_id)),
+        _ => None,
     };
 
-    // Estimate hero content height so it centers cleanly at ANY window height
-    let content_h: f32 = match &app.connection {
-        ConnectionState::Connected { .. } => {
-            if card_cfg.visible {
-                let mut rows = 1.0_f32;
-                if card_cfg.show_exit_ip || card_cfg.show_local_ip {
-                    rows += 1.0;
-                }
-                if card_cfg.show_entry_ip {
-                    rows += 1.0;
-                }
-                if card_cfg.show_speeds || card_cfg.show_totals {
-                    rows += 1.3;
-                }
-                208.0 + rows * 25.0
-            } else {
-                200.0
-            }
-        }
-        ConnectionState::Connecting { .. } => 252.0,
-        ConnectionState::Disconnected if app.finding_fastest => 252.0,
-        ConnectionState::Disconnected => {
-            if active_relay.is_some() {
-                200.0
-            } else {
-                184.0
-            }
-        }
-    };
-    let target_top_pad = ((available.height() - content_h) * 0.44).max(16.0);
-    let top_pad = ui
-        .ctx()
-        .animate_value_with_time(egui::Id::new("hero_top_pad"), target_top_pad, 0.22);
-    if (top_pad - target_top_pad).abs() > 0.25 {
-        ui.ctx().request_repaint();
-    }
+    // The power button and details move on one timeline, not two competing tweens.
+    let rows = u8::from(card_cfg.show_exit_ip)
+        + u8::from(card_cfg.show_local_ip)
+        + u8::from(card_cfg.show_entry_ip);
+    let traffic_h = if card_cfg.show_speeds || card_cfg.show_totals { 38.0 } else { 0.0 };
+    let card_h = 56.0 + 22.0 * f32::from(rows) + traffic_h;
+    let compact = available.height() < 380.0;
+    let resting_pad = ((available.height() - 218.0) * 0.44).max(16.0);
+    let expanded_pad = (resting_pad - card_h * 0.44).max(if compact { 5.0 } else { 16.0 });
+    let top_pad = egui::lerp(resting_pad..=expanded_pad, telemetry_t);
+    let diameter = if compact { egui::lerp(96.0..=60.0, telemetry_t) } else { 96.0 };
     let col_w = (available.width() - 32.0).clamp(240.0, 420.0);
-
-    // Exact content rect starting right at the medallion's top pixel so `shield_center` is
-    // mathematically identical (0.0px drift) between background rings/glow and the 96x96 medallion.
-    let content_rect = Rect::from_min_max(
-        Pos2::new(available.left(), available.top() + top_pad),
-        available.max,
-    );
-    let shield_center = Pos2::new(content_rect.center().x, content_rect.top() + 48.0);
+    let shield_center = Pos2::new(available.center().x, available.top() + top_pad + diameter * 0.5);
 
     // Paint customizable obsidian background anchored directly on `shield_center`
     paint_dashboard_background(
@@ -181,12 +142,12 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
     let mut medallion_clicked = false;
     let mut open_locations = false;
 
-    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            // 1. Minimalist 96x96 focal toggle button — exact center matches `shield_center`
+            ui.add_space(top_pad);
             let (shield_rect, shield_resp) =
-                ui.allocate_exact_size(Vec2::new(96.0, 96.0), Sense::click());
+                ui.allocate_exact_size(Vec2::splat(diameter), Sense::click());
             let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
                 shield_resp.id.with("h"),
                 shield_resp.hovered(),
@@ -200,7 +161,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
             ));
             paint_shield_emblem_animated(
                 ui.painter(),
-                shield_rect.center(),
+                shield_rect,
                 status_color,
                 emblem_accent,
                 is_connected,
@@ -209,10 +170,13 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 press_t,
                 time,
             );
+            theme::focus_ring(ui, &shield_resp);
             let shield_tip = if is_connected {
                 "Disconnect"
             } else if is_connecting {
                 "Cancel"
+            } else if active_relay.is_none() {
+                "Select location"
             } else {
                 "Connect"
             };
@@ -224,7 +188,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 medallion_clicked = true;
             }
 
-            ui.add_space(14.0);
+            ui.add_space(if compact { 4.0 } else { 14.0 });
 
             // 2. Clean borderless status dot + 1-word status
             paint_centered_status_row(
@@ -235,17 +199,17 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 time,
             );
 
-            ui.add_space(4.0);
+            ui.add_space(if compact { 2.0 } else { 4.0 });
 
             // 3. Bold Country + single crisp inline subtitle (`[MV] Düsseldorf · de-dus-wg-101`)
-            if let Some(relay) = &active_relay {
+            if let Some(relay) = active_relay {
                 ui.label(
                     egui::RichText::new(&relay.country_name)
-                        .size(28.0)
+                        .size(if compact { 22.0 } else { 28.0 })
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
-                ui.add_space(6.0);
+                ui.add_space(if compact { 2.0 } else { 6.0 });
                 let city = if !relay.city.is_empty()
                     && !relay.city.eq_ignore_ascii_case(&relay.country_name)
                 {
@@ -263,19 +227,6 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 ) {
                     open_locations = true;
                 }
-            } else if !app.persisted.has_any_account() {
-                ui.label(
-                    egui::RichText::new("Not signed in")
-                        .size(24.0)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.add_space(3.0);
-                ui.label(
-                    egui::RichText::new("Add Mullvad, PIA, or Proton to connect")
-                        .size(12.5)
-                        .color(TEXT_SECONDARY),
-                );
             } else {
                 ui.label(
                     egui::RichText::new(if app.relays_loading {
@@ -289,51 +240,31 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 );
             }
 
-            // 4a. Connecting stage pill (smooth reveal / collapse)
-            theme::animated_reveal(
-                ui,
-                egui::Id::new("dash_connecting_stage"),
-                is_connecting,
-                0.20,
-                |ui| {
-                    ui.add_space(16.0);
-                    egui::Frame::new()
-                        .fill(with_alpha(BG_CARD, 232))
-                        .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(egui::Margin::symmetric(14, 10))
-                        .show(ui, |ui| {
-                            ui.set_width((col_w - 28.0).max(200.0));
-                            ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new(&display_stage)
-                                        .size(12.0)
-                                        .color(TEXT_SECONDARY),
-                                );
-                            });
-                        });
-                },
-            );
+            // Never stack a closing progress box on top of the incoming details.
+            if is_connecting && telemetry_t == 0.0 {
+                let stage = match &app.connection {
+                    ConnectionState::Connecting { stage, .. } if !stage.is_empty() => stage.as_str(),
+                    _ if app.finding_fastest => "Measuring server latency…",
+                    _ => "Connecting…",
+                };
+                ui.add_space(16.0);
+                ui.label(egui::RichText::new(stage).size(12.5).color(TEXT_SECONDARY));
+            }
 
-            // 4b. Connected telemetry card (smooth reveal / collapse + inline Hide IP eye button)
-            let telemetry_open = is_connected && card_cfg.visible;
-            theme::animated_reveal(
+            theme::reveal_body(
                 ui,
-                egui::Id::new("dash_telemetry_card"),
-                telemetry_open,
-                0.24,
+                telemetry_id,
+                telemetry_t,
                 |ui| {
                     let Some(snap) = &display_telemetry else {
                         return;
                     };
-                    ui.add_space(16.0);
+                    ui.add_space(if compact { 8.0 } else { 16.0 });
                     egui::Frame::new()
                         .fill(with_alpha(BG_CARD, 230))
                         .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
                         .corner_radius(CornerRadius::same(11))
-                        .inner_margin(egui::Margin::symmetric(13, 10))
+                        .inner_margin(egui::Margin::symmetric(13, if compact { 7 } else { 10 }))
                         .show(ui, |ui| {
                             ui.set_width((col_w - 26.0).max(220.0));
 
@@ -394,6 +325,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                         ),
                                     );
                                 }
+                                theme::focus_ring(ui, &eye_resp);
                                 if telemetry_open
                                     && eye_resp
                                         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -431,91 +363,39 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                 });
                             });
 
-                            // Row 1: Public Exit IP + Local Tunnel IP
-                            if card_cfg.show_exit_ip || card_cfg.show_local_ip {
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    if card_cfg.show_exit_ip {
-                                        ui.label(
-                                            egui::RichText::new("Out")
-                                                .size(11.0)
-                                                .color(TEXT_DIM),
-                                        );
-                                        if let Some(pub_ip) = &snap.exit_ip {
-                                            ip_or_dots(ui, pub_ip, hide_ips, 11.5, TEXT_PRIMARY);
-                                        } else {
-                                            ui.label(
-                                                egui::RichText::new("Checking")
-                                                    .size(11.0)
-                                                    .color(TEXT_DIM),
-                                            );
-                                        }
-                                    }
-
-                                    if card_cfg.show_local_ip {
-                                        if card_cfg.show_exit_ip {
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    ip_or_dots(
-                                                        ui,
-                                                        &snap.local_v4,
-                                                        hide_ips,
-                                                        11.0,
-                                                        TEXT_SECONDARY,
-                                                    );
-                                                    ui.label(
-                                                        egui::RichText::new("In")
-                                                            .size(11.0)
-                                                            .color(TEXT_DIM),
-                                                    );
-                                                },
-                                            );
-                                        } else {
-                                            ui.label(
-                                                egui::RichText::new("In")
-                                                    .size(11.0)
-                                                    .color(TEXT_DIM),
-                                            );
-                                            ip_or_dots(
-                                                ui,
-                                                &snap.local_v4,
-                                                hide_ips,
-                                                11.5,
-                                                TEXT_PRIMARY,
-                                            );
-                                        }
-                                    }
-                                });
+                            if card_cfg.show_exit_ip {
+                                address_row(
+                                    ui,
+                                    "Exit IP",
+                                    "Public IP seen by sites reached through the VPN",
+                                    snap.exit_ip.as_deref(),
+                                    hide_ips,
+                                );
                             }
-
-                            // Row 2: WireGuard Entry Gateway Endpoint
+                            if card_cfg.show_local_ip {
+                                address_row(
+                                    ui,
+                                    "Tunnel IP",
+                                    "Private address assigned to this device inside the VPN",
+                                    Some(&snap.local_v4),
+                                    hide_ips,
+                                );
+                            }
                             if card_cfg.show_entry_ip {
+                                address_row(
+                                    ui,
+                                    "VPN server",
+                                    "WireGuard server address and port",
+                                    Some(&snap.endpoint),
+                                    hide_ips,
+                                );
+                            }
+                            if app.persisted.settings.split_tunnel_enabled {
                                 ui.add_space(4.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("Entry")
-                                            .size(10.5)
-                                            .color(TEXT_DIM),
-                                    );
-                                    ip_or_dots(ui, &snap.endpoint, hide_ips, 10.5, TEXT_SECONDARY);
-
-                                    if app.persisted.settings.split_tunnel_enabled {
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    egui::RichText::new("Split")
-                                                        .size(10.0)
-                                                        .color(accent),
-                                                );
-                                            },
-                                        );
-                                    }
-                                });
+                                ui.label(egui::RichText::new("Split tunneling on").size(11.0).color(accent));
                             }
 
-                            // Row 3: Live Speeds / Data Transferred
+                            // Live speeds and totals
                             if card_cfg.show_speeds || card_cfg.show_totals {
                                 ui.add_space(5.0);
                                 ui.separator();
@@ -542,21 +422,10 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                                     (false, false) => String::new(),
                                 };
 
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(rx_str)
-                                            .size(11.0)
-                                            .monospace()
-                                            .color(TEXT_PRIMARY),
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            egui::RichText::new(tx_str)
-                                                .size(11.0)
-                                                .monospace()
-                                                .color(TEXT_SECONDARY),
-                                        );
-                                    });
+                                ui.horizontal_wrapped(|ui| {
+                                    for (text, color) in [(rx_str, TEXT_PRIMARY), (tx_str, TEXT_SECONDARY)] {
+                                        ui.label(egui::RichText::new(text).size(11.5).monospace().color(color));
+                                    }
                                 });
                             }
                         });
@@ -565,10 +434,6 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
         });
     });
 
-    if toggle_hide_ips {
-        app.persisted.settings.hide_ips = !app.persisted.settings.hide_ips;
-        app.save_state();
-    }
     if open_locations {
         app.navigate(Screen::Locations);
     } else if medallion_clicked {
@@ -580,11 +445,9 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 app.disconnect();
             }
             ConnectionState::Disconnected => {
-                if !app.persisted.has_any_account() {
-                    app.navigate(Screen::Accounts);
-                } else if let Some(relay) = active_relay {
+                if let Some(relay) = active_relay {
                     if app.persisted.is_logged_in(relay.provider) {
-                        app.connect_to_relay(relay);
+                        app.connect_to_relay(relay.clone());
                     } else {
                         app.navigate(Screen::Accounts);
                     }
@@ -593,7 +456,25 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 }
             }
         }
+    } else if toggle_hide_ips {
+        app.persisted.settings.hide_ips = !app.persisted.settings.hide_ips;
+        app.save_state();
     }
+}
+
+fn address_row(ui: &mut Ui, label: &str, hint: &str, address: Option<&str>, hidden: bool) {
+    ui.add_space(4.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(label).size(12.0).color(TEXT_SECONDARY))
+            .on_hover_text(hint);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(address) = address {
+                ip_or_dots(ui, address, hidden, 12.0, TEXT_PRIMARY);
+            } else {
+                ui.label(egui::RichText::new("Checking…").size(12.0).color(TEXT_DIM));
+            }
+        });
+    });
 }
 
 /// Renders the bottom action dock inside its own TopBottomPanel, strictly centered at ANY
@@ -615,53 +496,9 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
     centered_column(ui, max_dock_w, 14.0, 16.0, |ui| {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
 
-        if !app.persisted.has_any_account() {
-            egui::Frame::new()
-                .fill(BG_CARD)
-                .stroke(Stroke::new(1.0_f32, BORDER_STRONG))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(12, 10))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.spacing_mut().item_spacing.y = 2.0;
-                            ui.label(
-                                egui::RichText::new("No account")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            ui.label(
-                                egui::RichText::new("Add Mullvad, PIA, or Proton")
-                                    .size(11.0)
-                                    .color(TEXT_SECONDARY),
-                            );
-                        });
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if subtle_arrow_button(ui, "Sign in", 82.0).clicked() {
-                                app.navigate(Screen::Accounts);
-                            }
-                        });
-                    });
-                });
-
-            if primary_action_button(
-                ui,
-                "Add account",
-                accent,
-                theme::contrast_text_on(accent),
-                true,
-            )
-            .clicked()
-            {
-                app.navigate(Screen::Accounts);
-            }
-            return;
-        }
-
-        // Location Selector Card + 1-click Fastest Auto-Connect button
-        let selected = app.selected_relay().cloned();
-        let selected_ping = selected.as_ref().and_then(|r| app.relay_ping_ms(r));
+        // Location selector and fastest server
+        let selected = app.selected_relay();
+        let selected_ping = selected.and_then(|r| app.relay_ping_ms(r));
         let fastest_preview_ms = app
             .current_fastest_relay(ProviderFilter::All)
             .map(|(_, ms)| ms);
@@ -673,7 +510,7 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
             let fastest_w = 96.0;
             ui.spacing_mut().item_spacing.x = gap;
             let loc_w = (max_dock_w - fastest_w - gap).max(130.0);
-            if switch_location_button(ui, selected.as_ref(), selected_ping, loc_w).clicked() {
+            if switch_location_button(ui, selected, selected_ping, loc_w).clicked() {
                 open_locations = true;
             }
             if fastest_connect_button(
@@ -689,6 +526,47 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
             }
         });
 
+        // Keep action targets stable while connection state changes.
+        let is_connected = matches!(&app.connection, ConnectionState::Connected { .. });
+        let is_connecting =
+            matches!(&app.connection, ConnectionState::Connecting { .. }) || app.finding_fastest;
+        let can_connect = selected.is_some();
+
+        let (label, fill, fg) = if is_connected {
+            ("Disconnect", Color32::from_rgb(172, 54, 54), Color32::WHITE)
+        } else if is_connecting {
+            ("Cancel", theme::ACCENT_UNSECURED_BG, TEXT_PRIMARY)
+        } else if can_connect {
+            ("Connect", accent, theme::contrast_text_on(accent))
+        } else {
+            ("Select location", BG_CARD_ALT, TEXT_PRIMARY)
+        };
+        let fill = theme::smooth_color(ui.ctx(), egui::Id::new("dock_action_base"), fill, 0.16);
+        let mut primary_clicked = false;
+        let mut reconnect_clicked = false;
+
+        ui.horizontal(|ui| {
+            let main_w = ui.available_width() - if is_connected { 52.0 } else { 0.0 };
+            ui.allocate_ui(Vec2::new(main_w, 44.0), |ui| {
+                primary_clicked = primary_action_button(ui, label, fill, fg, true).clicked();
+            });
+            if is_connected {
+                let (rect, resp) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
+                let hover = ui.ctx().animate_bool(resp.id, resp.hovered());
+                ui.painter().rect(
+                    rect,
+                    CornerRadius::same(10),
+                    lerp_color(BG_CARD_ALT, BG_HOVER, hover),
+                    Stroke::new(1.0_f32, lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover)),
+                    StrokeKind::Inside,
+                );
+                paint_refresh_icon(ui.painter(), rect.center(), 7.2, 0.0, TEXT_PRIMARY);
+                theme::focus_ring(ui, &resp);
+                reconnect_clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text("Reconnect").clicked();
+            }
+        });
+
         if open_locations {
             app.navigate(Screen::Locations);
         } else if trigger_fastest {
@@ -697,215 +575,13 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
             } else {
                 app.connect_fastest(ProviderFilter::All);
             }
-        }
-
-        // Primary Action Row (smoothly cross-fades colors & slides Reconnect button in/out)
-        let is_connected = matches!(&app.connection, ConnectionState::Connected { .. });
-        let is_connecting =
-            matches!(&app.connection, ConnectionState::Connecting { .. }) || app.finding_fastest;
-        let can_connect = selected
-            .as_ref()
-            .map(|r| app.persisted.is_logged_in(r.provider))
-            .unwrap_or(false);
-
-        let (label, target_base, target_hover, target_press, target_fg) = if is_connected {
-            (
-                "Disconnect",
-                Color32::from_rgb(172, 54, 54),
-                Color32::from_rgb(202, 68, 68),
-                Color32::from_rgb(148, 44, 44),
-                Color32::WHITE,
-            )
-        } else if is_connecting {
-            (
-                "Cancel",
-                Color32::from_rgb(54, 28, 30),
-                Color32::from_rgb(68, 34, 38),
-                Color32::from_rgb(44, 22, 24),
-                ACCENT_UNSECURED,
-            )
-        } else if can_connect {
-            (
-                "Connect",
-                accent,
-                lerp_color(accent, Color32::WHITE, 0.10),
-                lerp_color(accent, Color32::BLACK, 0.14),
-                theme::contrast_text_on(accent),
-            )
-        } else {
-            (
-                "Select location",
-                BG_CARD_ALT,
-                BG_HOVER,
-                Color32::from_rgb(36, 41, 56),
-                TEXT_PRIMARY,
-            )
-        };
-
-        let cur_base = theme::smooth_color(
-            ui.ctx(),
-            egui::Id::new("dock_action_base"),
-            target_base,
-            0.22,
-        );
-        let cur_hover = theme::smooth_color(
-            ui.ctx(),
-            egui::Id::new("dock_action_hover"),
-            target_hover,
-            0.22,
-        );
-        let cur_press = theme::smooth_color(
-            ui.ctx(),
-            egui::Id::new("dock_action_press"),
-            target_press,
-            0.22,
-        );
-        let cur_fg = theme::smooth_color(
-            ui.ctx(),
-            egui::Id::new("dock_action_fg"),
-            target_fg,
-            0.22,
-        );
-
-        let raw_rec_t = ui.ctx().animate_bool_with_time(
-            egui::Id::new("dock_reconnect_t"),
-            is_connected,
-            0.22,
-        );
-        let rec_t = ease_out_quint(raw_rec_t);
-        if raw_rec_t > 0.002 && raw_rec_t < 0.998 {
-            ui.ctx().request_repaint();
-        }
-
-        let mut primary_clicked = false;
-        let mut reconnect_clicked = false;
-
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            let total_w = ui.available_width();
-            let show_rec = raw_rec_t > 0.004;
-            let gap_w = if show_rec { 8.0 * rec_t } else { 0.0 };
-            let rec_w = if show_rec {
-                (44.0 * rec_t).max(1.0)
-            } else {
-                0.0
-            };
-            let main_w = (total_w - gap_w - rec_w).max(120.0);
-
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(main_w, 44.0), Sense::click());
-            if ui.is_rect_visible(rect) {
-                let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
-                    resp.id.with("h"),
-                    resp.hovered(),
-                    0.14,
-                ));
-                let down = resp.is_pointer_button_down_on();
-                let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
-                    resp.id.with("p"),
-                    down,
-                    if down { 0.06 } else { 0.14 },
-                ));
-                let bg = lerp_color(lerp_color(cur_base, cur_hover, hover_t), cur_press, press_t);
-                let draw_rect = Rect::from_center_size(
-                    rect.center(),
-                    rect.size() * (1.0 - 0.025 * press_t),
-                );
-                ui.painter()
-                    .rect_filled(draw_rect, CornerRadius::same(10), bg);
-                ui.painter().text(
-                    draw_rect.center(),
-                    Align2::CENTER_CENTER,
-                    label,
-                    FontId::new(14.5, FontFamily::Proportional),
-                    cur_fg,
-                );
-            }
-            if resp
-                .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .clicked()
-            {
-                primary_clicked = true;
-            }
-
-            if show_rec {
-                if gap_w > 0.0 {
-                    ui.add_space(gap_w);
-                }
-                let (r_rect, r_resp) = ui.allocate_exact_size(
-                    Vec2::new(rec_w, 44.0),
-                    if is_connected {
-                        Sense::click()
-                    } else {
-                        Sense::hover()
-                    },
-                );
-                if ui.is_rect_visible(r_rect) {
-                    let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
-                        r_resp.id.with("h"),
-                        is_connected && r_resp.hovered(),
-                        0.14,
-                    ));
-                    let down = is_connected && r_resp.is_pointer_button_down_on();
-                    let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
-                        r_resp.id.with("p"),
-                        down,
-                        if down { 0.06 } else { 0.14 },
-                    ));
-                    let bg_raw = lerp_color(
-                        lerp_color(BG_CARD_ALT, BG_HOVER, hover_t),
-                        Color32::from_rgb(36, 41, 56),
-                        press_t,
-                    );
-                    let border_raw = lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t);
-                    let alpha_u8 = |c: Color32| -> Color32 {
-                        with_alpha(c, ((c.a() as f32) * rec_t).round().clamp(0.0, 255.0) as u8)
-                    };
-                    let draw_rect = Rect::from_center_size(
-                        r_rect.center(),
-                        r_rect.size() * (1.0 - 0.03 * press_t),
-                    );
-                    let clipped = ui.painter().with_clip_rect(r_rect.intersect(ui.clip_rect()));
-                    clipped.rect(
-                        draw_rect,
-                        CornerRadius::same(10),
-                        alpha_u8(bg_raw),
-                        Stroke::new(1.0_f32, alpha_u8(border_raw)),
-                        StrokeKind::Inside,
-                    );
-                    paint_refresh_icon(
-                        &clipped,
-                        draw_rect.center(),
-                        7.2 * (1.0 - 0.03 * press_t),
-                        hover_t * 0.65,
-                        alpha_u8(TEXT_PRIMARY),
-                    );
-                }
-                if is_connected
-                    && r_resp
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Reconnect")
-                        .clicked()
-                {
-                    reconnect_clicked = true;
-                }
-            }
-        });
-
-        if primary_clicked {
-            if is_connected || is_connecting {
-                app.disconnect();
-            } else if let Some(relay) = selected {
-                if app.persisted.is_logged_in(relay.provider) {
-                    app.connect_to_relay(relay);
-                } else {
-                    app.navigate(Screen::Accounts);
-                }
+        } else if primary_clicked && (is_connected || is_connecting) {
+            app.disconnect();
+        } else if primary_clicked || reconnect_clicked {
+            if let Some(relay) = selected {
+                app.connect_to_relay(relay.clone());
             } else {
                 app.navigate(Screen::Locations);
-            }
-        } else if reconnect_clicked {
-            if let Some(relay) = selected {
-                app.connect_to_relay(relay);
             }
         }
     });
@@ -965,9 +641,6 @@ fn paint_centered_location_subtitle(
         None => host.to_string(),
     };
     let font = FontId::new(12.2, FontFamily::Proportional);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(subtitle, font.clone(), TEXT_SECONDARY);
     let sep_galley = ping_ms.map(|_| {
         ui.painter()
             .layout_no_wrap("·".to_string(), font.clone(), TEXT_DIM)
@@ -999,6 +672,9 @@ fn paint_centered_location_subtitle(
         }
         _ => 0.0,
     };
+    let max_w = ui.available_width() - 2.0 * pad_x - badge_w - gap - ping_extra;
+    let clipped = truncate_with_ellipsis(ui.painter(), &subtitle, &font, max_w);
+    let galley = ui.painter().layout_no_wrap(clipped, font, TEXT_SECONDARY);
     let total_w = pad_x + badge_w + gap + galley.size().x + ping_extra + pad_x;
     let row_h = 24.0;
 
@@ -1058,7 +734,9 @@ fn paint_centered_location_subtitle(
         }
     }
 
+    theme::focus_ring(ui, &resp);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(subtitle)
         .clicked()
 }
 
@@ -1109,7 +787,7 @@ fn switch_location_button(
         );
 
         let mut right_limit = draw_rect.right() - 26.0;
-        if let Some(ms) = ping_ms {
+        if let Some(ms) = ping_ms.filter(|_| width >= 240.0) {
             right_limit = paint_ping_badge(ui.painter(), right_limit, draw_rect.center().y, ms) - 8.0;
         }
 
@@ -1162,6 +840,7 @@ fn switch_location_button(
         }
     }
 
+    theme::focus_ring(ui, &resp);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -1212,20 +891,7 @@ fn fastest_connect_button(
             StrokeKind::Inside,
         );
 
-        let pulse = if finding {
-            ui.ctx().request_repaint();
-            let t = ui.input(|i| i.time);
-            0.55 + 0.45 * ((t * 5.0).sin() as f32 * 0.5 + 0.5)
-        } else {
-            1.0
-        };
-
-        let bolt_col = if finding {
-            with_alpha(ACCENT_CONNECTING, (pulse * 255.0) as u8)
-        } else {
-            lerp_color(accent, TEXT_PRIMARY, hover_t * 0.35)
-        };
-
+        let bolt_col = lerp_color(active_col, TEXT_PRIMARY, hover_t * 0.35);
         let title = if finding { "Finding..." } else { "Fastest" };
         let title_font = FontId::new(12.0, FontFamily::Proportional);
         let title_g = ui
@@ -1270,6 +936,7 @@ fn fastest_connect_button(
         }
     }
 
+    theme::focus_ring(ui, &resp);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(if finding {
             "Cancel fastest server search"
