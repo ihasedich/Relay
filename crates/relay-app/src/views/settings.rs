@@ -116,7 +116,8 @@ fn render_general_tab(
         };
 
         let stacked = inner_w < 305.0 && (app.service_active || app.service_installed);
-        ui.horizontal(|ui| {
+        let row_h = if stacked { 22.0 } else { 26.0 };
+        theme::aligned_row(ui, inner_w, row_h, |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             ui.label(
                 egui::RichText::new("Background daemon")
@@ -152,18 +153,21 @@ fn render_general_tab(
 
         changed |= clean_toggle_row(
             ui,
+            inner_w,
             "Kill switch",
             &mut app.persisted.settings.kill_switch,
             accent,
         );
         changed |= clean_toggle_row(
             ui,
+            inner_w,
             "Local network (LAN)",
             &mut app.persisted.settings.allow_lan,
             accent,
         );
         changed |= clean_toggle_row(
             ui,
+            inner_w,
             "IPv6 (Mullvad)",
             &mut app.persisted.settings.enable_ipv6,
             accent,
@@ -178,7 +182,7 @@ fn render_general_tab(
 
         let custom_active = matches!(app.persisted.settings.dns_mode, DnsMode::Custom(_));
         ui.spacing_mut().item_spacing.y = 0.0;
-        ui.horizontal(|ui| {
+        theme::aligned_row(ui, inner_w, 26.0, |ui| {
             ui.label(egui::RichText::new("DNS").size(12.5).color(TEXT_PRIMARY));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
@@ -286,7 +290,7 @@ fn render_general_tab(
                 ui.add_space(10.0);
                 card_frame().show(ui, |ui| {
                     ui.set_width(inner_w);
-                    ui.horizontal(|ui| {
+                    theme::aligned_row(ui, inner_w, 26.0, |ui| {
                         ui.label(egui::RichText::new(&title).size(12.0).strong().color(accent));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -333,7 +337,7 @@ fn render_general_tab(
             ui.add_space(10.0);
             card_frame().show(ui, |ui| {
                 ui.set_width(inner_w);
-                ui.horizontal(|ui| {
+                theme::aligned_row(ui, inner_w, 26.0, |ui| {
                     ui.label(
                         egui::RichText::new(format!("Logs ({})", app.logs.len()))
                             .size(12.0)
@@ -419,6 +423,7 @@ fn render_appearance_tab(
 
         changed |= clean_toggle_row(
             ui,
+            inner_w,
             "Hide IPs",
             &mut app.persisted.settings.hide_ips,
             accent,
@@ -497,7 +502,7 @@ fn render_appearance_tab(
 
         let prev_sy = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
-        changed |= clean_toggle_row(ui, "Telemetry card", &mut tc.visible, accent);
+        changed |= clean_toggle_row(ui, inner_w, "Telemetry card", &mut tc.visible, accent);
 
         theme::animated_reveal(
             ui,
@@ -546,9 +551,15 @@ fn hover_press(ui: &Ui, id: egui::Id, hovered: bool, pressed: bool) -> (f32, f32
     (h, p)
 }
 
-fn clean_toggle_row(ui: &mut Ui, title: &str, val: &mut bool, accent: Color32) -> bool {
+fn clean_toggle_row(
+    ui: &mut Ui,
+    width: f32,
+    title: &str,
+    val: &mut bool,
+    accent: Color32,
+) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
+    theme::aligned_row(ui, width, 22.0, |ui| {
         ui.label(egui::RichText::new(title).size(12.5).color(TEXT_PRIMARY));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if toggle_switch_colored(ui, val, accent).changed() {

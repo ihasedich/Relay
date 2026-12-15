@@ -250,6 +250,29 @@ pub fn centered_column<R>(
     result
 }
 
+/// Renders a single-row horizontal strip of exact height `height` where left-aligned labels,
+/// badges, toggles, and right-aligned buttons all share the exact same vertical midpoint.
+/// Avoids egui's default `ui.horizontal` quirk where early labels center inside 18px before a
+/// taller right-hand button expands the row downward.
+pub fn aligned_row<R>(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_height(height);
+            ui.set_width(width);
+            ui.spacing_mut().interact_size.y = height;
+            add_contents(ui)
+        },
+    )
+    .inner
+}
+
 /// Calm sentence-case section heading (`apple-design`: hierarchy via weight + tone, not ALL CAPS).
 pub fn section_heading(ui: &mut Ui, title: &str) {
     ui.label(
@@ -389,33 +412,29 @@ pub fn add_centered_singleline(
         ui.memory_mut(|m| m.request_focus(id));
     }
 
-    let mut out_resp = None;
-    let mut enter = false;
-    ui.allocate_new_ui(
+    // Use `new_child` (not `allocate_new_ui`) so the inset `text_rect` NEVER rewinds
+    // or overwrites the parent `ui`'s layout cursor after `outer_rect` was allocated.
+    let mut child_ui = ui.new_child(
         egui::UiBuilder::new()
+            .id_salt(id.with("inner"))
             .max_rect(text_rect)
             .layout(Layout::left_to_right(Align::Center)),
-        |ui| {
-            let mut edit = egui::TextEdit::singleline(value)
-                .id(id)
-                .hint_text(hint)
-                .font(font)
-                .margin(egui::Margin::ZERO)
-                .vertical_align(Align::Center)
-                .frame(false)
-                .desired_width(text_rect.width());
-            if password {
-                edit = edit.password(true);
-            }
-            let resp = ui.add_sized(text_rect.size(), edit);
-            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                enter = true;
-            }
-            out_resp = Some(resp);
-        },
     );
+    let mut edit = egui::TextEdit::singleline(value)
+        .id(id)
+        .hint_text(hint)
+        .font(font)
+        .margin(egui::Margin::ZERO)
+        .vertical_align(Align::Center)
+        .frame(false)
+        .desired_width(text_rect.width());
+    if password {
+        edit = edit.password(true);
+    }
+    let resp = child_ui.add_sized(text_rect.size(), edit);
+    let enter = resp.lost_focus() && child_ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-    (out_resp.unwrap(), enter)
+    (resp, enter)
 }
 
 /// Renders either a monospace IP address or a sleek row of privacy dots (`●●●.●●●.●●●.●●●`)
@@ -1669,6 +1688,15 @@ pub fn paint_plus_icon(painter: &egui::Painter, center: Pos2, r: f32, color: Col
         ],
         stroke,
     );
+}
+
+pub fn paint_check_icon(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
+    let p1 = Pos2::new(center.x - r * 0.85, center.y + r * 0.05);
+    let p2 = Pos2::new(center.x - r * 0.18, center.y + r * 0.72);
+    let p3 = Pos2::new(center.x + r * 0.92, center.y - r * 0.62);
+    let stroke = Stroke::new(1.65_f32, color);
+    painter.line_segment([p1, p2], stroke);
+    painter.line_segment([p2, p3], stroke);
 }
 
 /// GPU-interpolated vertical gradient circle (gives anodized obsidian surface depth).

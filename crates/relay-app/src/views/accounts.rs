@@ -60,7 +60,7 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
         let prev_sy = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
 
-        ui.horizontal(|ui| {
+        theme::aligned_row(ui, inner_w, 24.0, |ui| {
             provider_badge(ui, Provider::Mullvad);
             ui.label(
                 egui::RichText::new("Mullvad")
@@ -133,7 +133,7 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                         .show(ui, |ui| {
                             let pw = (inner_w - 18.0).max(160.0);
                             ui.set_width(pw);
-                            ui.horizontal(|ui| {
+                            theme::aligned_row(ui, pw, 22.0, |ui| {
                                 ui.label(
                                     egui::RichText::new(format!(
                                         "Device limit ({}/5) · {}",
@@ -234,7 +234,7 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                         ui.set_width(sub_w);
                         ui.spacing_mut().item_spacing.y = 0.0;
 
-                        ui.horizontal(|ui| {
+                        theme::aligned_row(ui, sub_w, 24.0, |ui| {
                             if active_selector_pill(ui, is_active, MULLVAD_FG).clicked()
                                 && !is_active
                             {
@@ -335,7 +335,7 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                                             ui.add_space(4.0);
                                             for dev in devs {
                                                 let is_this = dev.id == acc.device_id;
-                                                ui.horizontal(|ui| {
+                                                theme::aligned_row(ui, (sub_w - 16.0).max(140.0), 24.0, |ui| {
                                                     ui.label(
                                                         egui::RichText::new(if is_this {
                                                             format!("{} (this)", dev.name)
@@ -476,7 +476,7 @@ fn render_pia_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
         let prev_sy = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
 
-        ui.horizontal(|ui| {
+        theme::aligned_row(ui, inner_w, 24.0, |ui| {
             provider_badge(ui, Provider::Pia);
             ui.label(
                 egui::RichText::new("PIA")
@@ -529,7 +529,7 @@ fn render_pia_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                         let sub_w = (inner_w - 18.0).max(160.0);
                         ui.set_width(sub_w);
 
-                        ui.horizontal(|ui| {
+                        theme::aligned_row(ui, sub_w, 24.0, |ui| {
                             if active_selector_pill(ui, is_active, PIA_FG).clicked() && !is_active
                             {
                                 action_select_idx = Some(idx);
@@ -653,7 +653,7 @@ fn render_proton_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
         let prev_sy = ui.spacing().item_spacing.y;
         ui.spacing_mut().item_spacing.y = 0.0;
 
-        ui.horizontal(|ui| {
+        theme::aligned_row(ui, inner_w, 24.0, |ui| {
             provider_badge(ui, Provider::Proton);
             ui.label(
                 egui::RichText::new("Proton VPN")
@@ -725,7 +725,7 @@ fn render_proton_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
 
-                        ui.horizontal(|ui| {
+                        theme::aligned_row(ui, sub_w, 24.0, |ui| {
                             if active_selector_pill(ui, is_active, PROTON_FG).clicked()
                                 && !is_active
                             {
@@ -803,7 +803,7 @@ fn render_proton_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                         let pw = (inner_w - 18.0).max(160.0);
                         ui.set_width(pw);
 
-                        ui.horizontal(|ui| {
+                        theme::aligned_row(ui, pw, 22.0, |ui| {
                             ui.label(
                                 egui::RichText::new("2FA code")
                                     .size(11.5)

@@ -544,8 +544,8 @@ impl ProtonClient {
             .await;
 
         match session_attempt {
-            Ok(AuthCallResult::Ok(cert)) => return Ok(AuthCallResult::Ok(cert)),
-            Ok(AuthCallResult::Unauthorized) => return Ok(AuthCallResult::Unauthorized),
+            Ok(AuthCallResult::Ok(cert)) => Ok(AuthCallResult::Ok(cert)),
+            Ok(AuthCallResult::Unauthorized) => Ok(AuthCallResult::Unauthorized),
             Err(session_err) => {
                 // Fall back to persistent mode with DeviceName if session mode is rejected
                 let persistent_attempt = self

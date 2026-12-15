@@ -83,6 +83,8 @@ pub struct RelayApp {
     // Split Tunneling screen state
     pub installed_apps: Vec<InstalledApp>,
     pub split_search_query: String,
+    pub split_only_running: bool,
+    pub split_show_all_apps: bool,
     pub split_ip_input: String,
     pub split_custom_bin_input: String,
 
@@ -161,6 +163,8 @@ impl RelayApp {
             search_collapsed_cities: HashSet::new(),
             installed_apps,
             split_search_query: String::new(),
+            split_only_running: false,
+            split_show_all_apps: false,
             split_ip_input: String::new(),
             split_custom_bin_input: String::new(),
             mv_account_input: String::new(),

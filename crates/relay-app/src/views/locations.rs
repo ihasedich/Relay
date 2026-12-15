@@ -55,10 +55,11 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
         }
 
         // Compact search bar + inline refresh button
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+        theme::aligned_row(ui, content_w, 34.0, |ui| {
+            let gap = 8.0;
+            ui.spacing_mut().item_spacing.x = gap;
             let refresh_w = 34.0;
-            let search_w = (content_w - refresh_w - 6.0).max(160.0);
+            let search_w = (content_w - refresh_w - gap).max(160.0);
             render_search_bar(ui, &mut app.search_query, search_w);
 
             let (r_rect, r_resp) =

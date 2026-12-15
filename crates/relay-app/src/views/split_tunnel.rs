@@ -1,16 +1,19 @@
 use crate::app::RelayApp;
+use crate::desktop_apps::InstalledApp;
 use crate::theme::{
-    self, add_centered_singleline, card_frame, centered_column, ease_out_quint, lerp_color,
-    paint_close_icon, paint_plus_icon, paint_refresh_icon, paint_search_icon, section_heading,
-    toggle_switch_colored, truncate_with_ellipsis, with_alpha, ACCENT_SECURED, ACCENT_UNSECURED,
-    BG_CARD, BG_CARD_ALT, BG_HOVER, BG_INPUT, BORDER_STRONG, BORDER_SUBTLE, TEXT_DIM,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    self, add_centered_singleline, aligned_row, card_frame, centered_column, ease_out_quint,
+    lerp_color, paint_check_icon, paint_close_icon, paint_plus_icon, paint_refresh_icon,
+    paint_search_icon, section_heading, toggle_switch_colored, truncate_with_ellipsis, with_alpha,
+    ACCENT_SECURED, ACCENT_UNSECURED, BG_CARD, BG_CARD_ALT, BG_HOVER, BG_INPUT, BORDER_STRONG,
+    BORDER_SUBTLE, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout, Pos2, Rect,
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
 use relay_core::ExcludedApp;
+
+const DEFAULT_VISIBLE_APPS: usize = 12;
 
 pub fn render_split_tunnel(app: &mut RelayApp, ui: &mut Ui) {
     let mut split_changed = false;
@@ -20,17 +23,17 @@ pub fn render_split_tunnel(app: &mut RelayApp, ui: &mut Ui) {
     let content_w = (avail_w - 28.0).clamp(260.0, 560.0);
     let accent = app.accent();
 
-    // Compact top control bar: title + master toggle + refresh
+    // Compact top control bar: title + master toggle + refresh (exact vertical centering)
     centered_column(ui, content_w, 10.0, 6.0, |ui| {
         egui::Frame::new()
             .fill(BG_CARD)
             .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(egui::Margin::symmetric(12, 7))
+            .inner_margin(egui::Margin::symmetric(12, 8))
             .show(ui, |ui| {
                 let bar_w = (content_w - 24.0).max(180.0);
                 ui.set_width(bar_w);
-                ui.horizontal(|ui| {
+                aligned_row(ui, bar_w, 26.0, |ui| {
                     ui.label(
                         egui::RichText::new("Split tunneling")
                             .size(14.0)
@@ -127,7 +130,7 @@ pub fn render_split_tunnel(app: &mut RelayApp, ui: &mut Ui) {
                                 app.persisted.settings.excluded_apps.iter_mut().enumerate()
                             {
                                 let (rect, _) = ui
-                                    .allocate_exact_size(Vec2::new(inner_w, 36.0), Sense::hover());
+                                    .allocate_exact_size(Vec2::new(inner_w, 38.0), Sense::hover());
 
                                 if ui.is_rect_visible(rect) {
                                     ui.painter().rect(
@@ -138,7 +141,7 @@ pub fn render_split_tunnel(app: &mut RelayApp, ui: &mut Ui) {
                                         StrokeKind::Inside,
                                     );
 
-                                    let controls_w = 136.0;
+                                    let controls_w = 138.0;
                                     let text_x = rect.left() + 10.0;
                                     let max_w =
                                         (rect.right() - controls_w - text_x - 6.0).max(40.0);
@@ -165,7 +168,7 @@ pub fn render_split_tunnel(app: &mut RelayApp, ui: &mut Ui) {
                                         );
                                     } else {
                                         ui.painter().text(
-                                            Pos2::new(text_x, rect.center().y - 5.5),
+                                            Pos2::new(text_x, rect.center().y - 6.0),
                                             Align2::LEFT_CENTER,
                                             trunc_name,
                                             name_font,
@@ -192,31 +195,30 @@ pub fn render_split_tunnel(app: &mut RelayApp, ui: &mut Ui) {
                                     Pos2::new((rect.right() - 138.0).max(rect.left()), rect.top()),
                                     Pos2::new(rect.right() - 8.0, rect.bottom()),
                                 );
-                                ui.allocate_new_ui(
+                                let mut ctrl_ui = ui.new_child(
                                     egui::UiBuilder::new()
+                                        .id_salt(("bypass_ctrl", idx))
                                         .max_rect(ctrl_rect)
                                         .layout(Layout::right_to_left(Align::Center)),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        if remove_x_button(ui, ("rm_app", idx)).clicked() {
-                                            remove_idx = Some(idx);
-                                        }
-                                        if toggle_switch_colored(ui, &mut entry.enabled, accent)
-                                            .changed()
-                                        {
-                                            split_changed = true;
-                                        }
-                                        if small_pill_btn(ui, "Launch", accent, ("launch_app", idx))
-                                            .on_hover_text("Launch outside VPN")
-                                            .clicked()
-                                        {
-                                            launch_app = Some(entry.clone());
-                                        }
-                                    },
                                 );
+                                ctrl_ui.spacing_mut().item_spacing.x = 6.0;
+                                if remove_x_button(&mut ctrl_ui, ("rm_app", idx)).clicked() {
+                                    remove_idx = Some(idx);
+                                }
+                                if toggle_switch_colored(&mut ctrl_ui, &mut entry.enabled, accent)
+                                    .changed()
+                                {
+                                    split_changed = true;
+                                }
+                                if small_pill_btn(&mut ctrl_ui, "Launch", accent, ("launch_app", idx))
+                                    .on_hover_text("Launch outside VPN")
+                                    .clicked()
+                                {
+                                    launch_app = Some(entry.clone());
+                                }
 
                                 if idx + 1 < count {
-                                    ui.add_space(4.0);
+                                    ui.add_space(5.0);
                                 }
                             }
 
@@ -230,198 +232,240 @@ pub fn render_split_tunnel(app: &mut RelayApp, ui: &mut Ui) {
                     },
                 );
 
-                // 2. Add App Card
+                // 2. Add App Card — clean 2-col picker with All/Running filter, multi-word search,
+                //    zero nested ScrollArea clipping, full-tile click-to-toggle, and inline custom add
                 card_frame().show(ui, |ui| {
                     ui.set_width(inner_w);
-                    section_heading(ui, "Add app");
-                    ui.add_space(6.0);
 
-                    render_inline_search(
+                    let total_apps = app.installed_apps.len();
+                    let running_count = app.installed_apps.iter().filter(|a| a.is_running).count();
+
+                    // Header row: title + All / Running filter pills
+                    aligned_row(ui, inner_w, 24.0, |ui| {
+                        section_heading(ui, "Add app");
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let run_lbl = format!("Running ({running_count})");
+                            if filter_pill(ui, &run_lbl, app.split_only_running, accent).clicked() {
+                                app.split_only_running = true;
+                            }
+                            let all_lbl = format!("All ({total_apps})");
+                            if filter_pill(ui, &all_lbl, !app.split_only_running, accent).clicked()
+                            {
+                                app.split_only_running = false;
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+
+                    let search_enter = render_inline_search(
                         ui,
                         "split_app_search",
                         &mut app.split_search_query,
-                        "Search apps...",
+                        "Search apps or type a binary name...",
                         inner_w,
                     );
+
                     ui.add_space(8.0);
 
-                    let q = app.split_search_query.trim().to_ascii_lowercase();
+                    let raw_query = app.split_search_query.trim().to_string();
+                    let query_lower = raw_query.to_ascii_lowercase();
+                    let query_tokens: Vec<&str> = query_lower.split_whitespace().collect();
+                    let searching = !query_tokens.is_empty();
+
+                    let matched_indices: Vec<usize> = app
+                        .installed_apps
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, inst)| {
+                            if app.split_only_running && !inst.is_running {
+                                return false;
+                            }
+                            if !searching {
+                                return true;
+                            }
+                            let name_l = inst.name.to_ascii_lowercase();
+                            let bin_l = inst.binary_name.to_ascii_lowercase();
+                            let exec_l = inst.exec.to_ascii_lowercase();
+                            query_tokens.iter().all(|tok| {
+                                name_l.contains(tok) || bin_l.contains(tok) || exec_l.contains(tok)
+                            })
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+
                     let mut to_add: Option<ExcludedApp> = None;
                     let mut to_remove_bin: Option<String> = None;
+                    let mut clear_search = false;
 
-                    egui::ScrollArea::vertical()
-                        .id_salt("installed_apps_scroll")
-                        .max_height(210.0)
-                        .show(ui, |ui| {
-                            let sw = (inner_w - 6.0).max(160.0);
-                            ui.set_width(sw);
-                            let mut shown = 0usize;
-                            for inst in &app.installed_apps {
-                                if !q.is_empty()
-                                    && !inst.name.to_ascii_lowercase().contains(&q)
-                                    && !inst.binary_name.to_ascii_lowercase().contains(&q)
-                                {
-                                    continue;
-                                }
-                                shown += 1;
-                                let is_added = app.persisted.settings.excluded_apps.iter().any(
-                                    |a| a.binary_name.eq_ignore_ascii_case(&inst.binary_name),
-                                );
+                    // Enter shortcut inside search box: add single match or custom binary
+                    if search_enter && searching {
+                        if matched_indices.len() == 1 {
+                            let inst = &app.installed_apps[matched_indices[0]];
+                            let is_added = app
+                                .persisted
+                                .settings
+                                .excluded_apps
+                                .iter()
+                                .any(|a| a.binary_name.eq_ignore_ascii_case(&inst.binary_name));
+                            if !is_added {
+                                to_add = Some(ExcludedApp {
+                                    name: inst.name.clone(),
+                                    binary_name: inst.binary_name.clone(),
+                                    exec: inst.exec.clone(),
+                                    enabled: true,
+                                });
+                                clear_search = true;
+                            }
+                        } else if matched_indices.is_empty() && !raw_query.contains(' ') {
+                            to_add = Some(ExcludedApp {
+                                name: raw_query.clone(),
+                                binary_name: raw_query.clone(),
+                                exec: raw_query.clone(),
+                                enabled: true,
+                            });
+                            clear_search = true;
+                        }
+                    }
 
-                                let (rect, row_resp) =
-                                    ui.allocate_exact_size(Vec2::new(sw, 34.0), Sense::hover());
-                                let btn_w = if is_added { 62.0 } else { 54.0 };
-                                let btn_rect = Rect::from_center_size(
-                                    Pos2::new(rect.right() - btn_w * 0.5 - 4.0, rect.center().y),
-                                    Vec2::new(btn_w, 22.0),
-                                );
-                                let resp = ui
-                                    .interact(
-                                        btn_rect,
-                                        ui.id().with(("pick_app", &inst.binary_name)),
-                                        Sense::click(),
-                                    )
-                                    .on_hover_cursor(CursorIcon::PointingHand);
+                    // Show all matches when searching or filtering to Running; otherwise paginate cleanly
+                    let cap = if searching || app.split_only_running || app.split_show_all_apps {
+                        matched_indices.len()
+                    } else {
+                        DEFAULT_VISIBLE_APPS.min(matched_indices.len())
+                    };
+                    let visible = &matched_indices[..cap];
 
-                                if ui.is_rect_visible(rect) {
-                                    let row_h = ease_out_quint(ui.ctx().animate_bool_with_time(
-                                        resp.id.with("rh"),
-                                        row_resp.hovered() || resp.hovered(),
-                                        0.14,
-                                    ));
-                                    let h = ease_out_quint(ui.ctx().animate_bool_with_time(
-                                        resp.id.with("h"),
-                                        resp.hovered(),
-                                        0.14,
-                                    ));
-                                    let down = resp.is_pointer_button_down_on();
-                                    let p = ease_out_quint(ui.ctx().animate_bool_with_time(
-                                        resp.id.with("p"),
-                                        down,
-                                        if down { 0.06 } else { 0.14 },
-                                    ));
-                                    let added_t = ease_out_quint(ui.ctx().animate_bool_with_time(
-                                        resp.id.with("added"),
-                                        is_added,
-                                        0.16,
-                                    ));
+                    if !visible.is_empty() {
+                        let cols = if inner_w >= 410.0 { 2 } else { 1 };
+                        let col_gap = 6.0;
+                        let tile_w = if cols == 2 {
+                            (inner_w - col_gap) * 0.5
+                        } else {
+                            inner_w
+                        };
 
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        CornerRadius::same(7),
-                                        lerp_color(
-                                            Color32::from_rgb(13, 15, 21),
-                                            Color32::from_rgb(19, 22, 31),
-                                            row_h,
-                                        ),
+                        for (row_idx, chunk) in visible.chunks(cols).enumerate() {
+                            if row_idx > 0 {
+                                ui.add_space(6.0);
+                            }
+                            aligned_row(ui, inner_w, 42.0, |ui| {
+                                ui.spacing_mut().item_spacing.x = col_gap;
+                                for &inst_idx in chunk {
+                                    let inst = &app.installed_apps[inst_idx];
+                                    let is_added = app.persisted.settings.excluded_apps.iter().any(
+                                        |a| a.binary_name.eq_ignore_ascii_case(&inst.binary_name),
                                     );
-
-                                    let mut text_x = rect.left() + 9.0;
-                                    if inst.is_running {
-                                        ui.painter().circle_filled(
-                                            Pos2::new(text_x + 3.0, rect.center().y),
-                                            3.0,
-                                            ACCENT_SECURED,
-                                        );
-                                        text_x += 11.0;
-                                    }
-
-                                    let max_w = (btn_rect.left() - text_x - 8.0).max(40.0);
-                                    let name_font = FontId::new(11.8, FontFamily::Proportional);
-                                    let trunc_name = truncate_with_ellipsis(
-                                        ui.painter(),
-                                        &inst.name,
-                                        &name_font,
-                                        max_w,
-                                    );
-                                    ui.painter().text(
-                                        Pos2::new(text_x, rect.center().y - 5.5),
-                                        Align2::LEFT_CENTER,
-                                        trunc_name,
-                                        name_font,
-                                        TEXT_PRIMARY,
-                                    );
-                                    let bin_font = FontId::monospace(9.5);
-                                    let trunc_bin = truncate_with_ellipsis(
-                                        ui.painter(),
-                                        &inst.binary_name,
-                                        &bin_font,
-                                        max_w,
-                                    );
-                                    ui.painter().text(
-                                        Pos2::new(text_x, rect.center().y + 6.5),
-                                        Align2::LEFT_CENTER,
-                                        trunc_bin,
-                                        bin_font,
-                                        TEXT_DIM,
-                                    );
-
-                                    let off_bg = lerp_color(
-                                        lerp_color(BG_CARD_ALT, BG_HOVER, h),
-                                        Color32::from_rgb(36, 41, 56),
-                                        p,
-                                    );
-                                    let on_bg = lerp_color(
-                                        with_alpha(accent, 34),
-                                        with_alpha(accent, 52),
-                                        h.max(p),
-                                    );
-                                    let bg = lerp_color(off_bg, on_bg, added_t);
-
-                                    let off_border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, h);
-                                    let on_border = accent.linear_multiply(0.65 + 0.20 * h);
-                                    let border = lerp_color(off_border, on_border, added_t);
-
-                                    let fg = lerp_color(TEXT_PRIMARY, accent, added_t);
-                                    let draw_btn = Rect::from_center_size(
-                                        btn_rect.center(),
-                                        btn_rect.size() * (1.0 - 0.035 * p),
-                                    );
-                                    ui.painter().rect(
-                                        draw_btn,
-                                        CornerRadius::same(6),
-                                        bg,
-                                        Stroke::new(1.0_f32, border),
-                                        StrokeKind::Inside,
-                                    );
-                                    ui.painter().text(
-                                        draw_btn.center(),
-                                        Align2::CENTER_CENTER,
-                                        if is_added { "Added" } else { "+ Add" },
-                                        FontId::new(10.5, FontFamily::Proportional),
-                                        fg,
-                                    );
-                                }
-
-                                if resp.clicked() {
-                                    if is_added {
-                                        to_remove_bin = Some(inst.binary_name.clone());
-                                    } else {
-                                        to_add = Some(ExcludedApp {
-                                            name: inst.name.clone(),
-                                            binary_name: inst.binary_name.clone(),
-                                            exec: inst.exec.clone(),
-                                            enabled: true,
-                                        });
+                                    if app_picker_tile(ui, inst, tile_w, is_added, accent).clicked()
+                                    {
+                                        if is_added {
+                                            to_remove_bin = Some(inst.binary_name.clone());
+                                        } else {
+                                            to_add = Some(ExcludedApp {
+                                                name: inst.name.clone(),
+                                                binary_name: inst.binary_name.clone(),
+                                                exec: inst.exec.clone(),
+                                                enabled: true,
+                                            });
+                                        }
                                     }
                                 }
-                                ui.add_space(4.0);
+                            });
+                        }
+
+                        // Expand / collapse button when browsing All apps
+                        if !searching
+                            && !app.split_only_running
+                            && matched_indices.len() > DEFAULT_VISIBLE_APPS
+                        {
+                            ui.add_space(8.0);
+                            let label = if app.split_show_all_apps {
+                                "Show fewer".to_string()
+                            } else {
+                                format!(
+                                    "Show all {} apps (+{})",
+                                    matched_indices.len(),
+                                    matched_indices.len() - DEFAULT_VISIBLE_APPS
+                                )
+                            };
+                            if subtle_wide_button(ui, inner_w, &label, "toggle_show_all_apps")
+                                .clicked()
+                            {
+                                app.split_show_all_apps = !app.split_show_all_apps;
                             }
-                            if shown == 0 {
-                                ui.label(
-                                    egui::RichText::new("No matching apps")
-                                        .size(11.5)
-                                        .color(TEXT_DIM),
-                                );
-                            }
+                        }
+                    } else if !searching && app.split_only_running {
+                        ui.label(
+                            egui::RichText::new("No running apps detected")
+                                .size(11.5)
+                                .color(TEXT_DIM),
+                        );
+                    }
+
+                    // Inline custom binary quick-add whenever searching a binary not already matched
+                    if searching && !raw_query.contains(' ') {
+                        let exact_in_list = matched_indices.iter().any(|&i| {
+                            app.installed_apps[i]
+                                .binary_name
+                                .eq_ignore_ascii_case(&raw_query)
                         });
+                        let already_excluded = app
+                            .persisted
+                            .settings
+                            .excluded_apps
+                            .iter()
+                            .any(|a| a.binary_name.eq_ignore_ascii_case(&raw_query));
+                        if !exact_in_list && !already_excluded {
+                            if !visible.is_empty() {
+                                ui.add_space(6.0);
+                            }
+                            if quick_add_custom_row(
+                                ui,
+                                inner_w,
+                                &raw_query,
+                                matched_indices.is_empty(),
+                                accent,
+                            )
+                            .clicked()
+                            {
+                                to_add = Some(ExcludedApp {
+                                    name: raw_query.clone(),
+                                    binary_name: raw_query.clone(),
+                                    exec: raw_query.clone(),
+                                    enabled: true,
+                                });
+                                clear_search = true;
+                            }
+                        } else if visible.is_empty() {
+                            ui.label(
+                                egui::RichText::new("Already bypassed")
+                                    .size(11.5)
+                                    .color(TEXT_DIM),
+                            );
+                        }
+                    } else if searching && visible.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No matching apps")
+                                .size(11.5)
+                                .color(TEXT_DIM),
+                        );
+                    }
 
                     if let Some(new_app) = to_add {
-                        app.persisted.settings.excluded_apps.push(new_app);
-                        if !app.persisted.settings.split_tunnel_enabled {
-                            app.persisted.settings.split_tunnel_enabled = true;
+                        if !app
+                            .persisted
+                            .settings
+                            .excluded_apps
+                            .iter()
+                            .any(|a| a.binary_name.eq_ignore_ascii_case(&new_app.binary_name))
+                        {
+                            app.persisted.settings.excluded_apps.push(new_app);
+                            if !app.persisted.settings.split_tunnel_enabled {
+                                app.persisted.settings.split_tunnel_enabled = true;
+                            }
+                            split_changed = true;
                         }
-                        split_changed = true;
                     }
                     if let Some(bin) = to_remove_bin {
                         app.persisted
@@ -430,12 +474,26 @@ pub fn render_split_tunnel(app: &mut RelayApp, ui: &mut Ui) {
                             .retain(|a| !a.binary_name.eq_ignore_ascii_case(&bin));
                         split_changed = true;
                     }
+                    if clear_search {
+                        app.split_search_query.clear();
+                    }
 
-                    // Inline custom binary row
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        let add_w = 54.0;
-                        let input_w = (inner_w - add_w - 6.0).max(120.0);
+                    // Hairline divider before custom binary bar
+                    ui.add_space(10.0);
+                    let (div_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover());
+                    ui.painter().line_segment(
+                        [div_rect.left_center(), div_rect.right_center()],
+                        Stroke::new(1.0_f32, BORDER_SUBTLE),
+                    );
+                    ui.add_space(10.0);
+
+                    // Cleanly spaced Custom binary input + Add button
+                    aligned_row(ui, inner_w, 32.0, |ui| {
+                        let gap = 8.0;
+                        let add_w = 66.0;
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let input_w = (inner_w - add_w - gap).max(120.0);
                         let enter = render_compact_input(
                             ui,
                             "split_custom_bin",
@@ -477,9 +535,11 @@ pub fn render_split_tunnel(app: &mut RelayApp, ui: &mut Ui) {
                     section_heading(ui, "Bypassed IPs");
                     ui.add_space(6.0);
 
-                    ui.horizontal(|ui| {
-                        let add_w = 54.0;
-                        let input_w = (inner_w - add_w - 6.0).max(120.0);
+                    aligned_row(ui, inner_w, 32.0, |ui| {
+                        let gap = 8.0;
+                        let add_w = 66.0;
+                        ui.spacing_mut().item_spacing.x = gap;
+                        let input_w = (inner_w - add_w - gap).max(120.0);
                         let enter = render_compact_input(
                             ui,
                             "split_ip_input",
@@ -544,6 +604,312 @@ pub fn render_split_tunnel(app: &mut RelayApp, ui: &mut Ui) {
     }
 }
 
+fn app_picker_tile(
+    ui: &mut Ui,
+    inst: &InstalledApp,
+    width: f32,
+    is_added: bool,
+    accent: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 42.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+
+    if ui.is_rect_visible(rect) {
+        let id = ui.id().with(("app_tile", &inst.binary_name));
+        let h = ease_out_quint(ui.ctx().animate_bool_with_time(
+            id.with("h"),
+            resp.hovered(),
+            0.14,
+        ));
+        let down = resp.is_pointer_button_down_on();
+        let p = ease_out_quint(ui.ctx().animate_bool_with_time(
+            id.with("p"),
+            down,
+            if down { 0.06 } else { 0.14 },
+        ));
+        let added_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            id.with("a"),
+            is_added,
+            0.16,
+        ));
+
+        let draw_rect = Rect::from_center_size(
+            rect.center(),
+            Vec2::new(
+                rect.width() * (1.0 - 0.012 * p),
+                rect.height() * (1.0 - 0.03 * p),
+            ),
+        );
+
+        let base_bg = lerp_color(
+            Color32::from_rgb(13, 15, 21),
+            Color32::from_rgb(20, 24, 34),
+            h.max(p * 0.8),
+        );
+        let added_bg = lerp_color(with_alpha(accent, 22), with_alpha(accent, 34), h);
+        let bg = lerp_color(base_bg, added_bg, added_t);
+
+        let base_border = lerp_color(BORDER_SUBTLE, BORDER_STRONG, h.max(p));
+        let added_border = accent.linear_multiply(0.55 + 0.25 * h);
+        let border = lerp_color(base_border, added_border, added_t);
+
+        ui.painter().rect(
+            draw_rect,
+            CornerRadius::same(8),
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+
+        // Right-hand square status badge (+ or checkmark)
+        let badge_size = 22.0;
+        let badge_rect = Rect::from_center_size(
+            Pos2::new(
+                draw_rect.right() - 10.0 - badge_size * 0.5,
+                draw_rect.center().y,
+            ),
+            Vec2::splat(badge_size),
+        );
+        let badge_bg = lerp_color(
+            lerp_color(BG_CARD_ALT, BG_HOVER, h),
+            with_alpha(accent, 42),
+            added_t,
+        );
+        let badge_border = lerp_color(
+            lerp_color(BORDER_SUBTLE, BORDER_STRONG, h),
+            accent.linear_multiply(0.75),
+            added_t,
+        );
+        ui.painter().rect(
+            badge_rect,
+            CornerRadius::same(6),
+            badge_bg,
+            Stroke::new(1.0_f32, badge_border),
+            StrokeKind::Inside,
+        );
+        if is_added {
+            paint_check_icon(ui.painter(), badge_rect.center(), 4.4, accent);
+        } else {
+            paint_plus_icon(
+                ui.painter(),
+                badge_rect.center(),
+                3.8,
+                lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, h.max(p)),
+            );
+        }
+
+        // Left-hand live indicator dot + title + binary name
+        let mut text_x = draw_rect.left() + 10.0;
+        if inst.is_running {
+            ui.painter().circle_filled(
+                Pos2::new(text_x + 3.0, draw_rect.center().y),
+                3.0,
+                ACCENT_SECURED,
+            );
+            text_x += 12.0;
+        }
+
+        let max_w = (badge_rect.left() - text_x - 8.0).max(32.0);
+        let name_font = FontId::new(11.8, FontFamily::Proportional);
+        let trunc_name = truncate_with_ellipsis(ui.painter(), &inst.name, &name_font, max_w);
+
+        if inst.name.eq_ignore_ascii_case(&inst.binary_name) {
+            ui.painter().text(
+                Pos2::new(text_x, draw_rect.center().y),
+                Align2::LEFT_CENTER,
+                trunc_name,
+                name_font,
+                TEXT_PRIMARY,
+            );
+        } else {
+            ui.painter().text(
+                Pos2::new(text_x, draw_rect.center().y - 6.0),
+                Align2::LEFT_CENTER,
+                trunc_name,
+                name_font,
+                TEXT_PRIMARY,
+            );
+            let bin_font = FontId::monospace(9.5);
+            let trunc_bin =
+                truncate_with_ellipsis(ui.painter(), &inst.binary_name, &bin_font, max_w);
+            ui.painter().text(
+                Pos2::new(text_x, draw_rect.center().y + 6.5),
+                Align2::LEFT_CENTER,
+                trunc_bin,
+                bin_font,
+                TEXT_DIM,
+            );
+        }
+    }
+
+    resp
+}
+
+fn quick_add_custom_row(
+    ui: &mut Ui,
+    width: f32,
+    binary: &str,
+    show_enter_hint: bool,
+    accent: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 36.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let h = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("h"),
+            resp.hovered(),
+            0.14,
+        ));
+        let down = resp.is_pointer_button_down_on();
+        let p = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            down,
+            if down { 0.06 } else { 0.14 },
+        ));
+        let draw_rect = Rect::from_center_size(
+            rect.center(),
+            Vec2::new(
+                rect.width() * (1.0 - 0.01 * p),
+                rect.height() * (1.0 - 0.03 * p),
+            ),
+        );
+        let bg = lerp_color(with_alpha(accent, 18), with_alpha(accent, 34), h.max(p));
+        let border = accent.linear_multiply(0.45 + 0.35 * h);
+        ui.painter().rect(
+            draw_rect,
+            CornerRadius::same(8),
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        paint_plus_icon(
+            ui.painter(),
+            Pos2::new(draw_rect.left() + 15.0, draw_rect.center().y),
+            4.0,
+            accent,
+        );
+        let right_reserve = if show_enter_hint { 54.0 } else { 12.0 };
+        let label = format!("Add \"{binary}\" as custom binary");
+        let font = FontId::new(11.5, FontFamily::Proportional);
+        let trunc = truncate_with_ellipsis(
+            ui.painter(),
+            &label,
+            &font,
+            (draw_rect.width() - 28.0 - right_reserve).max(40.0),
+        );
+        ui.painter().text(
+            Pos2::new(draw_rect.left() + 26.0, draw_rect.center().y),
+            Align2::LEFT_CENTER,
+            trunc,
+            font,
+            TEXT_PRIMARY,
+        );
+        if show_enter_hint {
+            ui.painter().text(
+                Pos2::new(draw_rect.right() - 10.0, draw_rect.center().y),
+                Align2::RIGHT_CENTER,
+                "Enter",
+                FontId::monospace(9.5),
+                TEXT_DIM,
+            );
+        }
+    }
+    resp
+}
+
+fn filter_pill(ui: &mut Ui, label: &str, active: bool, accent: Color32) -> egui::Response {
+    let font = FontId::new(10.5, FontFamily::Proportional);
+    let text_w = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), TEXT_PRIMARY)
+        .size()
+        .x;
+    let w = (text_w + 16.0).max(52.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let h = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("h"),
+            resp.hovered(),
+            0.12,
+        ));
+        let down = resp.is_pointer_button_down_on();
+        let p = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            down,
+            if down { 0.06 } else { 0.14 },
+        ));
+        let a = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("a"),
+            active,
+            0.14,
+        ));
+        let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p));
+        let bg = lerp_color(
+            lerp_color(BG_CARD_ALT, BG_HOVER, h),
+            with_alpha(accent, 34),
+            a,
+        );
+        let border = lerp_color(
+            lerp_color(BORDER_SUBTLE, BORDER_STRONG, h),
+            accent.linear_multiply(0.75),
+            a,
+        );
+        let fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, a.max(h * 0.7));
+        ui.painter().rect(
+            draw_rect,
+            CornerRadius::same(6),
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        ui.painter()
+            .text(draw_rect.center(), Align2::CENTER_CENTER, label, font, fg);
+    }
+    resp
+}
+
+fn subtle_wide_button(ui: &mut Ui, width: f32, label: &str, id_salt: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let id = ui.id().with(id_salt);
+        let h = ease_out_quint(ui.ctx().animate_bool_with_time(
+            id.with("h"),
+            resp.hovered(),
+            0.14,
+        ));
+        let down = resp.is_pointer_button_down_on();
+        let p = ease_out_quint(ui.ctx().animate_bool_with_time(
+            id.with("p"),
+            down,
+            if down { 0.06 } else { 0.14 },
+        ));
+        let draw_rect = Rect::from_center_size(
+            rect.center(),
+            Vec2::new(
+                rect.width() * (1.0 - 0.008 * p),
+                rect.height() * (1.0 - 0.03 * p),
+            ),
+        );
+        ui.painter().rect(
+            draw_rect,
+            CornerRadius::same(7),
+            lerp_color(BG_CARD_ALT, BG_HOVER, h.max(p)),
+            Stroke::new(1.0_f32, lerp_color(BORDER_SUBTLE, BORDER_STRONG, h.max(p))),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            draw_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::new(11.0, FontFamily::Proportional),
+            lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, h.max(p)),
+        );
+    }
+    resp
+}
+
 fn is_valid_ip_or_cidr(raw: &str) -> bool {
     if let Some((ip, prefix)) = raw.split_once('/') {
         if let Ok(p) = prefix.parse::<u8>() {
@@ -560,7 +926,13 @@ fn is_valid_ip_or_cidr(raw: &str) -> bool {
     }
 }
 
-fn render_inline_search(ui: &mut Ui, id_salt: &str, query: &mut String, hint: &str, width: f32) {
+fn render_inline_search(
+    ui: &mut Ui,
+    id_salt: &str,
+    query: &mut String,
+    hint: &str,
+    width: f32,
+) -> bool {
     let height = 34.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let focus_id = ui.id().with(id_salt);
@@ -585,7 +957,7 @@ fn render_inline_search(ui: &mut Ui, id_salt: &str, query: &mut String, hint: &s
     );
 
     let has_text = !query.is_empty();
-    let _ = add_centered_singleline(
+    let (_, enter) = add_centered_singleline(
         ui,
         rect,
         29.0,
@@ -635,6 +1007,8 @@ fn render_inline_search(ui: &mut Ui, id_salt: &str, query: &mut String, hint: &s
             query.clear();
         }
     }
+
+    enter
 }
 
 fn render_compact_input(
@@ -664,8 +1038,8 @@ fn render_compact_input(
     let (_, enter) = add_centered_singleline(
         ui,
         rect,
-        9.0,
-        9.0,
+        10.0,
+        10.0,
         focus_id,
         value,
         hint,
@@ -704,17 +1078,29 @@ fn add_plus_button(ui: &mut Ui, width: f32, label: &str, id_salt: &str) -> bool 
             Stroke::new(1.0_f32, lerp_color(BORDER_SUBTLE, BORDER_STRONG, h.max(p))),
             StrokeKind::Inside,
         );
+
+        // Center the "+ Add" icon + text pair symmetrically inside the button
+        let font = FontId::new(11.5, FontFamily::Proportional);
+        let text_w = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), font.clone(), TEXT_PRIMARY)
+            .size()
+            .x;
+        let icon_r = 3.6;
+        let icon_gap = 6.0;
+        let content_w = icon_r * 2.0 + icon_gap + text_w;
+        let start_x = draw_rect.center().x - content_w * 0.5;
         paint_plus_icon(
             ui.painter(),
-            Pos2::new(draw_rect.left() + 13.0, draw_rect.center().y),
-            3.6,
+            Pos2::new(start_x + icon_r, draw_rect.center().y),
+            icon_r,
             TEXT_PRIMARY,
         );
         ui.painter().text(
-            Pos2::new(draw_rect.left() + 22.0, draw_rect.center().y),
+            Pos2::new(start_x + icon_r * 2.0 + icon_gap, draw_rect.center().y),
             Align2::LEFT_CENTER,
             label,
-            FontId::new(11.5, FontFamily::Proportional),
+            font,
             TEXT_PRIMARY,
         );
     }
@@ -855,5 +1241,5 @@ fn ip_chip(ui: &mut Ui, ip: &str, idx: usize) -> egui::Response {
             lerp_color(TEXT_DIM, ACCENT_UNSECURED, h.max(p)),
         );
     }
-    resp.on_hover_text("Click to remove")
+    resp
 }
