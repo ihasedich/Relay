@@ -2,12 +2,11 @@ use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Response, Sense,
     Stroke, StrokeKind, Ui, Vec2,
 };
-use relay_core::{AccentTheme, BackgroundStyle, Provider};
+use relay_core::{AccentTheme, BackgroundStyle, Provider, SurfaceTheme};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 // Obsidian / Carbon Black-ish Palette (crisp contrast on deep obsidian)
 pub const BG_BASE: Color32 = Color32::from_rgb(10, 11, 14); // #0A0B0E
-pub const BG_HEADER: Color32 = Color32::from_rgb(13, 15, 20); // #0D0F14
 pub const BG_CARD: Color32 = Color32::from_rgb(17, 19, 26); // #11131A
 pub const BG_CARD_ALT: Color32 = Color32::from_rgb(23, 26, 35); // #171A23
 pub const BG_HOVER: Color32 = Color32::from_rgb(30, 34, 46); // #1E222E
@@ -34,14 +33,105 @@ pub const PIA_BG: Color32 = Color32::from_rgb(17, 40, 29);
 pub const PROTON_FG: Color32 = Color32::from_rgb(138, 110, 255); // Crisp Proton violet #8A6EFF
 pub const PROTON_BG: Color32 = Color32::from_rgb(30, 22, 54); // #1E1636
 
-pub fn accent_color(theme: AccentTheme) -> Color32 {
+pub fn accent_color_with_custom(theme: AccentTheme, custom_rgb: [u8; 3]) -> Color32 {
     match theme {
         AccentTheme::Emerald => Color32::from_rgb(44, 200, 115),
         AccentTheme::OceanBlue => Color32::from_rgb(68, 156, 248),
-        AccentTheme::MullvadGold => Color32::from_rgb(232, 184, 78),
+        AccentTheme::Cyan => Color32::from_rgb(34, 211, 238),
         AccentTheme::Violet => Color32::from_rgb(156, 118, 245),
-        AccentTheme::Crimson => Color32::from_rgb(232, 96, 116),
+        AccentTheme::Rose => Color32::from_rgb(244, 93, 142),
+        AccentTheme::Crimson => Color32::from_rgb(232, 93, 104),
+        AccentTheme::Amber => Color32::from_rgb(245, 158, 11),
+        AccentTheme::MullvadGold => Color32::from_rgb(232, 184, 78),
+        AccentTheme::Mono => Color32::from_rgb(226, 232, 240),
+        AccentTheme::Custom => Color32::from_rgb(custom_rgb[0], custom_rgb[1], custom_rgb[2]),
     }
+}
+
+pub fn surface_base_color(theme: SurfaceTheme, custom_rgb: [u8; 3]) -> Color32 {
+    match theme {
+        SurfaceTheme::Obsidian => BG_BASE,
+        SurfaceTheme::Pitch => Color32::from_rgb(4, 4, 6),
+        SurfaceTheme::Midnight => Color32::from_rgb(9, 14, 27),
+        SurfaceTheme::Graphite => Color32::from_rgb(17, 18, 22),
+        SurfaceTheme::Nord => Color32::from_rgb(18, 23, 33),
+        SurfaceTheme::Custom => Color32::from_rgb(custom_rgb[0], custom_rgb[1], custom_rgb[2]),
+    }
+}
+
+pub fn surface_header_color(base: Color32) -> Color32 {
+    Color32::from_rgb(
+        base.r().saturating_add(4),
+        base.g().saturating_add(5),
+        base.b().saturating_add(7),
+    )
+}
+
+/// Picks crisp dark or light foreground text automatically for any preset or custom accent color.
+pub fn contrast_text_on(bg: Color32) -> Color32 {
+    let luma = 0.299 * (bg.r() as f32) + 0.587 * (bg.g() as f32) + 0.114 * (bg.b() as f32);
+    if luma >= 140.0 {
+        Color32::from_rgb(8, 12, 14)
+    } else {
+        Color32::from_rgb(248, 250, 252)
+    }
+}
+
+pub fn format_hex_rgb(rgb: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+}
+
+pub fn parse_hex_rgb(input: &str) -> Option<[u8; 3]> {
+    let s = input.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+pub fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = h.rem_euclid(360.0);
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = match (h as u32) / 60 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    [
+        ((r + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((g + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+        ((b + m) * 255.0).round().clamp(0.0, 255.0) as u8,
+    ]
+}
+
+pub fn rgb_to_hsv(rgb: [u8; 3]) -> (f32, f32, f32) {
+    let r = rgb[0] as f32 / 255.0;
+    let g = rgb[1] as f32 / 255.0;
+    let b = rgb[2] as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let delta = max - min;
+    let h = if delta < 1e-5 {
+        0.0
+    } else if (max - r).abs() < 1e-5 {
+        60.0 * (((g - b) / delta).rem_euclid(6.0))
+    } else if (max - g).abs() < 1e-5 {
+        60.0 * ((b - r) / delta + 2.0)
+    } else {
+        60.0 * ((r - g) / delta + 4.0)
+    };
+    let s = if max < 1e-5 { 0.0 } else { delta / max };
+    (h, s, max)
 }
 
 pub fn provider_colors(provider: Provider) -> (Color32, Color32) {
@@ -866,13 +956,14 @@ pub fn segmented_tabs(
         let base_pill_rect = Rect::from_min_size(
             Pos2::new(outer.left() + pad + slide * slot_w, outer.top() + pad),
             Vec2::new(slot_w, slot_h),
-        );
+        )
+        .shrink2(Vec2::new(1.0, 0.5));
         let pill_rect = Rect::from_center_size(
             base_pill_rect.center(),
             base_pill_rect.size() * (1.0 - 0.025 * pill_press_t),
         );
-        let pill_bg = lerp_color(BG_CARD_ALT, accent, 0.14);
-        let pill_border = with_alpha(accent, 92);
+        let pill_bg = lerp_color(BG_CARD_ALT, accent, 0.13);
+        let pill_border = with_alpha(accent, 78);
         ui.painter().rect(
             pill_rect,
             CornerRadius::same(7),
@@ -905,14 +996,20 @@ pub fn segmented_tabs(
                 if down { 0.06 } else { 0.14 },
             ));
             if hover_t > 0.01 {
+                let inset_rect = seg_rect.shrink2(Vec2::new(3.0, 2.0));
                 let hover_rect = Rect::from_center_size(
-                    seg_rect.center(),
-                    seg_rect.size() * (1.0 - 0.025 * press_t),
+                    inset_rect.center(),
+                    inset_rect.size() * (1.0 - 0.025 * press_t),
+                );
+                let hover_fill = lerp_color(
+                    BG_INPUT,
+                    Color32::from_rgb(20, 23, 32),
+                    (hover_t * 0.78 + press_t * 0.22).min(1.0),
                 );
                 ui.painter().rect_filled(
                     hover_rect,
-                    CornerRadius::same(7),
-                    with_alpha(TEXT_SECONDARY, (hover_t * 20.0 + press_t * 10.0) as u8),
+                    CornerRadius::same(6),
+                    hover_fill,
                 );
             }
             let inactive_fg = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t);
@@ -1756,7 +1853,7 @@ pub fn paint_signal_bars(painter: &egui::Painter, left_x: f32, center_y: f32, ms
 /// Paints right-aligned `[3-bar icon] 18 ms` ending at `right_x` and returns the left edge `x`.
 pub fn paint_ping_badge(painter: &egui::Painter, right_x: f32, center_y: f32, ms: u32) -> f32 {
     let label = format!("{ms} ms");
-    let font = FontId::monospace(10.0);
+    let font = FontId::new(10.8, FontFamily::Proportional);
     let col = ping_color(ms);
     let galley = painter.layout_no_wrap(label, font, col);
     let text_x = right_x - galley.size().x;

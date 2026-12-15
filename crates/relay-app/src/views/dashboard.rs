@@ -3,6 +3,7 @@ use crate::theme::{
     self, aligned_row, centered_column, ease_out_quint, format_bytes, format_rate, format_uptime,
     ip_or_dots, lerp_color, paint_bolt_icon, paint_chevron, paint_dashboard_background,
     paint_eye_icon, paint_ping_badge, paint_provider_badge_at, paint_refresh_icon,
+    paint_signal_bars,
     paint_shield_emblem_animated, ping_color, primary_action_button, subtle_arrow_button,
     truncate_with_ellipsis, with_alpha, ACCENT_CONNECTING, ACCENT_UNSECURED, BG_CARD, BG_CARD_ALT,
     BG_HOVER, BORDER_STRONG, BORDER_SUBTLE, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY,
@@ -182,6 +183,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
 
     ui.allocate_new_ui(egui::UiBuilder::new().max_rect(content_rect), |ui| {
         ui.with_layout(Layout::top_down(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
             // 1. Minimalist 96x96 focal toggle button — exact center matches `shield_center`
             let (shield_rect, shield_resp) =
                 ui.allocate_exact_size(Vec2::new(96.0, 96.0), Sense::click());
@@ -222,7 +224,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 medallion_clicked = true;
             }
 
-            ui.add_space(12.0);
+            ui.add_space(14.0);
 
             // 2. Clean borderless status dot + 1-word status
             paint_centered_status_row(
@@ -233,7 +235,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 time,
             );
 
-            ui.add_space(8.0);
+            ui.add_space(4.0);
 
             // 3. Bold Country + single crisp inline subtitle (`[MV] Düsseldorf · de-dus-wg-101`)
             if let Some(relay) = &active_relay {
@@ -243,7 +245,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 let city = if !relay.city.is_empty()
                     && !relay.city.eq_ignore_ascii_case(&relay.country_name)
                 {
@@ -647,7 +649,7 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
                 ui,
                 "Add account",
                 accent,
-                Color32::from_rgb(8, 12, 14),
+                theme::contrast_text_on(accent),
                 true,
             )
             .clicked()
@@ -728,7 +730,7 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
                 accent,
                 lerp_color(accent, Color32::WHITE, 0.10),
                 lerp_color(accent, Color32::BLACK, 0.14),
-                Color32::from_rgb(8, 12, 12),
+                theme::contrast_text_on(accent),
             )
         } else {
             (
@@ -962,18 +964,24 @@ fn paint_centered_location_subtitle(
         Some(c) => format!("{c} · {host}"),
         None => host.to_string(),
     };
-    let font = FontId::new(12.5, FontFamily::Proportional);
+    let font = FontId::new(12.2, FontFamily::Proportional);
     let galley = ui
         .painter()
-        .layout_no_wrap(subtitle, font, TEXT_SECONDARY);
-    let ping_galley = ping_ms.map(|ms| {
-        let col = ping_color(ms);
-        (
-            ui.painter()
-                .layout_no_wrap(format!("· {ms} ms"), FontId::monospace(11.0), col),
-            col,
-        )
+        .layout_no_wrap(subtitle, font.clone(), TEXT_SECONDARY);
+    let sep_galley = ping_ms.map(|_| {
+        ui.painter()
+            .layout_no_wrap("·".to_string(), font.clone(), TEXT_DIM)
     });
+    let ping_info = ping_ms.map(|ms| {
+        let col = ping_color(ms);
+        let g = ui.painter().layout_no_wrap(
+            format!("{ms} ms"),
+            FontId::new(11.5, FontFamily::Proportional),
+            col,
+        );
+        (ms, g, col)
+    });
+
     let badge_w = if provider.short_tag().len() <= 2 {
         24.0
     } else {
@@ -982,10 +990,15 @@ fn paint_centered_location_subtitle(
     let badge_h: f32 = 16.0;
     let pad_x = 8.0;
     let gap = 7.0;
-    let ping_extra = ping_galley
-        .as_ref()
-        .map(|(g, _)| 6.0 + g.size().x)
-        .unwrap_or(0.0);
+    let sep_gap = 6.0;
+    let bars_w = 9.2;
+    let bars_gap = 4.0;
+    let ping_extra = match (&sep_galley, &ping_info) {
+        (Some(sg), Some((_, pg, _))) => {
+            sep_gap + sg.size().x + sep_gap + bars_w + bars_gap + pg.size().x
+        }
+        _ => 0.0,
+    };
     let total_w = pad_x + badge_w + gap + galley.size().x + ping_extra + pad_x;
     let row_h = 24.0;
 
@@ -1007,13 +1020,14 @@ fn paint_centered_location_subtitle(
             ui.painter().rect_filled(
                 draw_rect,
                 CornerRadius::same(7),
-                with_alpha(BG_HOVER, (hover_t * 145.0 + press_t * 45.0) as u8),
+                with_alpha(BG_HOVER, (hover_t * 120.0 + press_t * 40.0) as u8),
             );
         }
 
+        let cy = draw_rect.center().y;
         let (fg, pbg) = theme::provider_colors(provider);
         let badge_rect = Rect::from_center_size(
-            Pos2::new(draw_rect.left() + pad_x + badge_w * 0.5, draw_rect.center().y),
+            Pos2::new(draw_rect.left() + pad_x + badge_w * 0.5, cy),
             Vec2::new(badge_w, badge_h),
         );
         paint_provider_badge_at(ui.painter(), badge_rect, provider, fg, pbg);
@@ -1021,12 +1035,23 @@ fn paint_centered_location_subtitle(
         let text_col = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t * 0.75);
         let text_x = badge_rect.right() + gap;
         let text_w = galley.size().x;
-        let text_pos = Pos2::new(text_x, draw_rect.center().y - galley.size().y * 0.5);
-        ui.painter().galley(text_pos, galley, text_col);
+        ui.painter().galley(
+            Pos2::new(text_x, cy - galley.size().y * 0.5),
+            galley,
+            text_col,
+        );
 
-        if let Some((pg, pcol)) = ping_galley {
+        if let (Some(sg), Some((ms, pg, pcol))) = (sep_galley, ping_info) {
+            let sep_x = text_x + text_w + sep_gap;
+            let sep_w = sg.size().x;
+            ui.painter()
+                .galley(Pos2::new(sep_x, cy - sg.size().y * 0.5), sg, TEXT_DIM);
+
+            let bars_x = sep_x + sep_w + sep_gap;
+            paint_signal_bars(ui.painter(), bars_x, cy, ms);
+
             ui.painter().galley(
-                Pos2::new(text_x + text_w + 6.0, draw_rect.center().y - pg.size().y * 0.5),
+                Pos2::new(bars_x + bars_w + bars_gap, cy - pg.size().y * 0.5),
                 pg,
                 pcol,
             );

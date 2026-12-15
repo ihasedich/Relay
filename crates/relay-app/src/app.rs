@@ -1,8 +1,7 @@
 use crate::desktop_apps::{scan_installed_apps, spawn_user_app, InstalledApp};
 use crate::theme::{
     self, apply_obsidian_theme, lerp_color, paint_close_icon, paint_shield_icon, ACCENT_SECURED,
-    ACCENT_SECURED_BG, ACCENT_UNSECURED, ACCENT_UNSECURED_BG, BG_BASE, BG_CARD_ALT, BG_HEADER,
-    BG_HOVER, BORDER_STRONG, BORDER_SUBTLE, MULLVAD_FG, PIA_FG, PROTON_FG, TEXT_PRIMARY,
+    ACCENT_SECURED_BG, ACCENT_UNSECURED, ACCENT_UNSECURED_BG, BG_BASE, BG_CARD_ALT, BORDER_STRONG, BORDER_SUBTLE, MULLVAD_FG, PIA_FG, PROTON_FG, TEXT_PRIMARY,
     TEXT_SECONDARY,
 };
 use crate::views::{accounts, dashboard, locations, settings, split_tunnel};
@@ -121,6 +120,8 @@ pub struct RelayApp {
 
     // Settings / diagnostics
     pub settings_tab: SettingsTab,
+    pub custom_accent_hex: String,
+    pub custom_surface_hex: String,
     pub exported_conf: Option<(String, String)>,
     pub logs: Vec<String>,
     pub show_logs: bool,
@@ -143,6 +144,8 @@ impl RelayApp {
         let mv_add_open = persisted.mullvad_accounts.is_empty();
         let pia_add_open = persisted.pia_accounts.is_empty();
         let proton_add_open = persisted.proton_accounts.is_empty();
+        let custom_accent_hex = theme::format_hex_rgb(persisted.settings.custom_accent_rgb);
+        let custom_surface_hex = theme::format_hex_rgb(persisted.settings.custom_surface_rgb);
 
         let bridge = BackendBridge::spawn(cc.egui_ctx.clone());
         bridge.send(WorkerCmd::RefreshRelays {
@@ -202,6 +205,8 @@ impl RelayApp {
             proton_busy: false,
             proton_add_open,
             settings_tab: SettingsTab::General,
+            custom_accent_hex,
+            custom_surface_hex,
             exported_conf: None,
             logs: Vec::new(),
             show_logs: false,
@@ -212,7 +217,17 @@ impl RelayApp {
     }
 
     pub fn accent(&self) -> Color32 {
-        theme::accent_color(self.persisted.settings.accent_theme)
+        theme::accent_color_with_custom(
+            self.persisted.settings.accent_theme,
+            self.persisted.settings.custom_accent_rgb,
+        )
+    }
+
+    pub fn surface_base(&self) -> Color32 {
+        theme::surface_base_color(
+            self.persisted.settings.surface_theme,
+            self.persisted.settings.custom_surface_rgb,
+        )
     }
 
     pub fn navigate(&mut self, target: Screen) {
@@ -1256,9 +1271,13 @@ impl eframe::App for RelayApp {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
+        let target_base = self.surface_base();
+        let bg_base = theme::smooth_color(ctx, egui::Id::new("app_surface_base"), target_base, 0.22);
+        let bg_header = theme::surface_header_color(bg_base);
+
         // Top Header Panel
         egui::TopBottomPanel::top("top_header")
-            .frame(egui::Frame::new().fill(BG_HEADER))
+            .frame(egui::Frame::new().fill(bg_header))
             .show_separator_line(false)
             .show(ctx, |ui| {
                 self.render_top_header(ui);
@@ -1268,7 +1287,7 @@ impl eframe::App for RelayApp {
 
         if self.screen == Screen::Dashboard {
             egui::TopBottomPanel::bottom("dashboard_dock")
-                .frame(egui::Frame::new().fill(BG_BASE))
+                .frame(egui::Frame::new().fill(bg_base))
                 .show_separator_line(false)
                 .show(ctx, |ui| {
                     dashboard::render_dashboard_dock(self, ui);
@@ -1276,7 +1295,7 @@ impl eframe::App for RelayApp {
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(BG_BASE))
+            .frame(egui::Frame::new().fill(bg_base))
             .show(ctx, |ui| {
                 let slide_y = 8.0 * (1.0 - ease);
                 let full_rect = ui.max_rect();
@@ -1384,9 +1403,9 @@ fn render_top_nav_tabs(
             ));
             if hover_t > 0.01 {
                 ui.painter().rect_filled(
-                    tab_rects[i],
-                    CornerRadius::same(7),
-                    lerp_color(Color32::TRANSPARENT, BG_HOVER, hover_t * 0.7),
+                    tab_rects[i].shrink2(Vec2::new(1.5, 1.5)),
+                    CornerRadius::same(6),
+                    theme::with_alpha(BG_CARD_ALT, (hover_t * 140.0) as u8),
                 );
             }
         }

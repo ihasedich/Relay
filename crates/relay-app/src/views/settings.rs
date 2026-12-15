@@ -9,7 +9,7 @@ use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Layout, Pos2, Rect,
     Sense, Stroke, StrokeKind, Ui, Vec2,
 };
-use relay_core::{AccentTheme, BackgroundStyle, DnsMode};
+use relay_core::{AccentTheme, BackgroundStyle, DnsMode, SurfaceTheme};
 
 pub fn render_settings(app: &mut RelayApp, ui: &mut Ui) {
     let mut changed = false;
@@ -481,6 +481,52 @@ fn render_appearance_tab(
             }
         }
 
+        // Surface tint presets + Custom picker
+        ui.add_space(10.0);
+        ui.label(
+            egui::RichText::new("Surface")
+                .size(11.5)
+                .color(TEXT_SECONDARY),
+        );
+        ui.add_space(5.0);
+        let custom_surface_rgb = app.persisted.settings.custom_surface_rgb;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+            for s in SurfaceTheme::ALL {
+                let active = app.persisted.settings.surface_theme == s;
+                let swatch = theme::surface_base_color(s, custom_surface_rgb);
+                if surface_swatch_pill(ui, s.label(), swatch, accent, active).clicked() {
+                    app.persisted.settings.surface_theme = s;
+                    changed = true;
+                }
+            }
+        });
+
+        let custom_surface_open = app.persisted.settings.surface_theme == SurfaceTheme::Custom;
+        let prev_sy = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        theme::animated_reveal(
+            ui,
+            ui.id().with("custom_surface_picker"),
+            custom_surface_open,
+            0.18,
+            |ui| {
+                ui.add_space(8.0);
+                if custom_color_editor_row(
+                    ui,
+                    inner_w,
+                    "custom_surface",
+                    &mut app.persisted.settings.custom_surface_rgb,
+                    &mut app.custom_surface_hex,
+                    true,
+                ) {
+                    changed = true;
+                }
+            },
+        );
+        ui.spacing_mut().item_spacing.y = prev_sy;
+
+        // Accent color presets + Custom picker
         ui.add_space(10.0);
         ui.label(
             egui::RichText::new("Accent")
@@ -488,16 +534,42 @@ fn render_appearance_tab(
                 .color(TEXT_SECONDARY),
         );
         ui.add_space(5.0);
+        let custom_accent_rgb = app.persisted.settings.custom_accent_rgb;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
             for t in AccentTheme::ALL {
                 let active = app.persisted.settings.accent_theme == t;
-                if accent_swatch_pill(ui, t, active).clicked() {
+                let col = theme::accent_color_with_custom(t, custom_accent_rgb);
+                if accent_swatch_pill(ui, t.label(), col, active).clicked() {
                     app.persisted.settings.accent_theme = t;
                     changed = true;
                 }
             }
         });
+
+        let custom_accent_open = app.persisted.settings.accent_theme == AccentTheme::Custom;
+        let prev_sy2 = ui.spacing().item_spacing.y;
+        ui.spacing_mut().item_spacing.y = 0.0;
+        theme::animated_reveal(
+            ui,
+            ui.id().with("custom_accent_picker"),
+            custom_accent_open,
+            0.18,
+            |ui| {
+                ui.add_space(8.0);
+                if custom_color_editor_row(
+                    ui,
+                    inner_w,
+                    "custom_accent",
+                    &mut app.persisted.settings.custom_accent_rgb,
+                    &mut app.custom_accent_hex,
+                    false,
+                ) {
+                    changed = true;
+                }
+            },
+        );
+        ui.spacing_mut().item_spacing.y = prev_sy2;
     });
 
     ui.add_space(10.0);
@@ -883,9 +955,7 @@ fn choice_pill(
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn accent_swatch_pill(ui: &mut Ui, theme_choice: AccentTheme, active: bool) -> egui::Response {
-    let col = theme::accent_color(theme_choice);
-    let label = theme_choice.label();
+fn accent_swatch_pill(ui: &mut Ui, label: &str, col: Color32, active: bool) -> egui::Response {
     let font = FontId::new(11.0, FontFamily::Proportional);
     let galley = ui
         .painter()
@@ -930,4 +1000,207 @@ fn accent_swatch_pill(ui: &mut Ui, theme_choice: AccentTheme, active: bool) -> e
         );
     }
     resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+fn surface_swatch_pill(
+    ui: &mut Ui,
+    label: &str,
+    swatch: Color32,
+    accent: Color32,
+    active: bool,
+) -> egui::Response {
+    let font = FontId::new(11.0, FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font.clone(), TEXT_PRIMARY);
+    let w = galley.size().x + 26.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let (h, p) = hover_press(ui, resp.id, resp.hovered(), resp.is_pointer_button_down_on());
+        let a = ease_out_quint(
+            ui.ctx()
+                .animate_bool_with_time(resp.id.with("a"), active, 0.14),
+        );
+        let bg = lerp_color(
+            lerp_color(BG_CARD_ALT, BG_HOVER, h),
+            with_alpha(accent, 30),
+            a,
+        );
+        let border = lerp_color(
+            lerp_color(BORDER_SUBTLE, BORDER_STRONG, h),
+            accent.linear_multiply(0.75),
+            a,
+        );
+        let draw_rect = Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.03 * p));
+        ui.painter().rect(
+            draw_rect,
+            CornerRadius::same(7),
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        let dot_center = Pos2::new(draw_rect.left() + 10.5, draw_rect.center().y);
+        ui.painter().circle_filled(dot_center, 4.2, swatch);
+        ui.painter()
+            .circle_stroke(dot_center, 4.2, Stroke::new(1.0_f32, BORDER_STRONG));
+        ui.painter().text(
+            Pos2::new(draw_rect.left() + 19.0, draw_rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            font,
+            lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, a.max(h * 0.7)),
+        );
+    }
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
+/// Compact custom color bar: native HSV popup swatch + interactive Hue bar + `#RRGGBB` hex input.
+fn custom_color_editor_row(
+    ui: &mut Ui,
+    width: f32,
+    id_salt: &str,
+    rgb: &mut [u8; 3],
+    hex_buf: &mut String,
+    dark_surface_mode: bool,
+) -> bool {
+    let mut changed = false;
+    let row_h = 28.0;
+    let hex_w = 82.0;
+    let picker_w = 34.0;
+    let gap = 8.0;
+    let hue_w = (width - picker_w - hex_w - gap * 2.0).max(60.0);
+
+    theme::aligned_row(ui, width, row_h, |ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+
+        // 1. Clickable swatch opening egui full HSV color picker popup
+        ui.allocate_ui_with_layout(
+            Vec2::new(picker_w, row_h),
+            Layout::centered_and_justified(egui::Direction::LeftToRight),
+            |ui| {
+                if ui.color_edit_button_srgb(rgb).changed() {
+                    *hex_buf = theme::format_hex_rgb(*rgb);
+                    changed = true;
+                }
+            },
+        );
+
+        // 2. Smooth interactive rainbow Hue slider bar
+        let (hue_rect, hue_resp) =
+            ui.allocate_exact_size(Vec2::new(hue_w, row_h), Sense::click_and_drag());
+        let (cur_h, cur_s, cur_v) = theme::rgb_to_hsv(*rgb);
+        let bar_rect = Rect::from_center_size(hue_rect.center(), Vec2::new(hue_w, 10.0));
+
+        if hue_resp.clicked() || hue_resp.dragged() {
+            if let Some(pos) = hue_resp.interact_pointer_pos() {
+                let t = ((pos.x - bar_rect.left()) / bar_rect.width().max(1.0)).clamp(0.0, 1.0);
+                let new_h = t * 360.0;
+                let (s, v) = if dark_surface_mode {
+                    (cur_s.clamp(0.28, 0.72), cur_v.clamp(0.06, 0.16))
+                } else {
+                    (cur_s.max(0.55), cur_v.max(0.75))
+                };
+                *rgb = theme::hsv_to_rgb(new_h, s, v);
+                *hex_buf = theme::format_hex_rgb(*rgb);
+                changed = true;
+            }
+        }
+
+        if ui.is_rect_visible(hue_rect) {
+            const STEPS: usize = 24;
+            let seg_w = bar_rect.width() / STEPS as f32;
+            for i in 0..STEPS {
+                let h_deg = (i as f32 + 0.5) / STEPS as f32 * 360.0;
+                let c_arr = if dark_surface_mode {
+                    theme::hsv_to_rgb(h_deg, 0.55, 0.28)
+                } else {
+                    theme::hsv_to_rgb(h_deg, 0.78, 0.94)
+                };
+                let seg = Rect::from_min_max(
+                    Pos2::new(bar_rect.left() + i as f32 * seg_w, bar_rect.top()),
+                    Pos2::new(
+                        (bar_rect.left() + (i + 1) as f32 * seg_w + 0.5).min(bar_rect.right()),
+                        bar_rect.bottom(),
+                    ),
+                );
+                let cr = if i == 0 {
+                    CornerRadius {
+                        nw: 5,
+                        sw: 5,
+                        ne: 0,
+                        se: 0,
+                    }
+                } else if i + 1 == STEPS {
+                    CornerRadius {
+                        nw: 0,
+                        sw: 0,
+                        ne: 5,
+                        se: 5,
+                    }
+                } else {
+                    CornerRadius::ZERO
+                };
+                ui.painter()
+                    .rect_filled(seg, cr, Color32::from_rgb(c_arr[0], c_arr[1], c_arr[2]));
+            }
+            ui.painter().rect_stroke(
+                bar_rect,
+                CornerRadius::same(5),
+                Stroke::new(1.0_f32, with_alpha(BORDER_STRONG, 150)),
+                StrokeKind::Inside,
+            );
+
+            // Draggable thumb knob
+            let thumb_x = bar_rect.left() + (cur_h / 360.0).clamp(0.0, 1.0) * bar_rect.width();
+            let thumb_center = Pos2::new(thumb_x, bar_rect.center().y);
+            ui.painter().circle_filled(
+                thumb_center,
+                6.5,
+                Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+            );
+            ui.painter().circle_stroke(
+                thumb_center,
+                6.5,
+                Stroke::new(1.8_f32, Color32::WHITE),
+            );
+        }
+        hue_resp.on_hover_cursor(CursorIcon::PointingHand);
+
+        // 3. `#RRGGBB` hex text box
+        let (hex_rect, _) = ui.allocate_exact_size(Vec2::new(hex_w, row_h), Sense::hover());
+        let focus_id = ui.id().with(id_salt).with("hex");
+        let focused = ui.memory(|m| m.has_focus(focus_id));
+        let focus_t = ease_out_quint(
+            ui.ctx()
+                .animate_bool_with_time(focus_id.with("f"), focused, 0.14),
+        );
+        ui.painter().rect(
+            hex_rect,
+            CornerRadius::same(7),
+            BG_INPUT,
+            Stroke::new(1.0_f32, lerp_color(BORDER_SUBTLE, BORDER_STRONG, focus_t)),
+            StrokeKind::Inside,
+        );
+        let (hex_resp, _) = add_centered_singleline(
+            ui,
+            hex_rect,
+            8.0,
+            8.0,
+            focus_id,
+            hex_buf,
+            "#7C6CFF",
+            FontId::monospace(11.5),
+            false,
+        );
+        if hex_resp.changed() {
+            if let Some(parsed) = theme::parse_hex_rgb(hex_buf) {
+                *rgb = parsed;
+                changed = true;
+            }
+        } else if hex_resp.lost_focus() {
+            *hex_buf = theme::format_hex_rgb(*rgb);
+        }
+    });
+
+    changed
 }

@@ -385,35 +385,92 @@ impl BackgroundStyle {
     }
 }
 
+/// Customizable base surface/backdrop tint for the window, header, and panels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum SurfaceTheme {
+    #[default]
+    Obsidian,
+    Pitch,
+    Midnight,
+    Graphite,
+    Nord,
+    Custom,
+}
+
+impl SurfaceTheme {
+    pub const ALL: [SurfaceTheme; 6] = [
+        SurfaceTheme::Obsidian,
+        SurfaceTheme::Pitch,
+        SurfaceTheme::Midnight,
+        SurfaceTheme::Graphite,
+        SurfaceTheme::Nord,
+        SurfaceTheme::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SurfaceTheme::Obsidian => "Obsidian",
+            SurfaceTheme::Pitch => "Pitch",
+            SurfaceTheme::Midnight => "Midnight",
+            SurfaceTheme::Graphite => "Graphite",
+            SurfaceTheme::Nord => "Nord",
+            SurfaceTheme::Custom => "Custom",
+        }
+    }
+}
+
 /// Customizable primary accent theme for connected state, toggles, and active controls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AccentTheme {
     #[default]
     Emerald,
     OceanBlue,
-    MullvadGold,
+    Cyan,
     Violet,
+    Rose,
     Crimson,
+    Amber,
+    MullvadGold,
+    Mono,
+    Custom,
 }
 
 impl AccentTheme {
-    pub const ALL: [AccentTheme; 5] = [
+    pub const ALL: [AccentTheme; 10] = [
         AccentTheme::Emerald,
         AccentTheme::OceanBlue,
-        AccentTheme::MullvadGold,
+        AccentTheme::Cyan,
         AccentTheme::Violet,
+        AccentTheme::Rose,
         AccentTheme::Crimson,
+        AccentTheme::Amber,
+        AccentTheme::MullvadGold,
+        AccentTheme::Mono,
+        AccentTheme::Custom,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             AccentTheme::Emerald => "Emerald",
             AccentTheme::OceanBlue => "Ocean",
-            AccentTheme::MullvadGold => "Gold",
+            AccentTheme::Cyan => "Cyan",
             AccentTheme::Violet => "Violet",
+            AccentTheme::Rose => "Rose",
             AccentTheme::Crimson => "Crimson",
+            AccentTheme::Amber => "Amber",
+            AccentTheme::MullvadGold => "Gold",
+            AccentTheme::Mono => "Mono",
+            AccentTheme::Custom => "Custom",
         }
     }
+}
+
+fn default_custom_accent_rgb() -> [u8; 3] {
+    [124, 108, 255]
+}
+
+fn default_custom_surface_rgb() -> [u8; 3] {
+    [13, 16, 28]
 }
 
 fn default_true() -> bool {
@@ -487,7 +544,13 @@ pub struct AppSettings {
     #[serde(default)]
     pub background_style: BackgroundStyle,
     #[serde(default)]
+    pub surface_theme: SurfaceTheme,
+    #[serde(default = "default_custom_surface_rgb")]
+    pub custom_surface_rgb: [u8; 3],
+    #[serde(default)]
     pub accent_theme: AccentTheme,
+    #[serde(default = "default_custom_accent_rgb")]
+    pub custom_accent_rgb: [u8; 3],
     #[serde(default)]
     pub tunnel_card: TunnelCardConfig,
 
@@ -536,7 +599,10 @@ impl Default for AppSettings {
             mullvad_wg_port: 51820,
             hide_ips: false,
             background_style: BackgroundStyle::WorldMap,
+            surface_theme: SurfaceTheme::Obsidian,
+            custom_surface_rgb: default_custom_surface_rgb(),
             accent_theme: AccentTheme::Emerald,
+            custom_accent_rgb: default_custom_accent_rgb(),
             tunnel_card: TunnelCardConfig::default(),
             split_tunnel_enabled: false,
             excluded_apps: Vec::new(),
