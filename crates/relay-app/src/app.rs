@@ -1,6 +1,6 @@
 use crate::desktop_apps::{scan_installed_apps, spawn_user_app, InstalledApp};
 use crate::theme::{
-    self, apply_obsidian_theme, lerp_color, paint_close_icon, paint_shield_icon, ACCENT_SECURED,
+    self, apply_obsidian_theme, lerp_color, paint_close_icon, ACCENT_SECURED,
     ACCENT_SECURED_BG, ACCENT_UNSECURED, ACCENT_UNSECURED_BG, BG_CARD_ALT,
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
@@ -55,6 +55,7 @@ pub enum ConnectionState {
 }
 
 pub struct RelayApp {
+    logo: egui::TextureHandle,
     pub screen: Screen,
     pub account_provider: Provider,
     pub connection: ConnectionState,
@@ -133,8 +134,18 @@ pub struct RelayApp {
 }
 
 impl RelayApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, store: StateStore, persisted: PersistedState) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        store: StateStore,
+        persisted: PersistedState,
+        icon: &egui::IconData,
+    ) -> Self {
         apply_obsidian_theme(&cc.egui_ctx);
+        let logo = cc.egui_ctx.load_texture(
+            "Relay",
+            egui::ColorImage::from(icon),
+            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+        );
 
         let mv_add_open = persisted.mullvad_accounts.is_empty();
         let pia_add_open = persisted.pia_accounts.is_empty();
@@ -151,6 +162,7 @@ impl RelayApp {
         let installed_apps = scan_installed_apps();
 
         Self {
+            logo,
             screen: Screen::Dashboard,
             account_provider: Provider::Mullvad,
             connection: ConnectionState::Disconnected,
@@ -1038,6 +1050,15 @@ impl RelayApp {
         }
     }
 
+    pub(crate) fn paint_logo(&self, painter: &egui::Painter, center: Pos2, size: f32) {
+        painter.image(
+            self.logo.id(),
+            Rect::from_center_size(center, Vec2::splat(size)),
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    }
+
     fn render_top_header(&mut self, ui: &mut Ui) {
         let accent = self.accent();
         let (header, _) =
@@ -1056,18 +1077,7 @@ impl RelayApp {
             Pos2::new(header.left() + 43.0, header.center().y),
             Vec2::new(68.0, 36.0),
         );
-        let logo_color = match self.connection {
-            ConnectionState::Connected { .. } => ACCENT_SECURED,
-            ConnectionState::Connecting { .. } => theme::ACCENT_CONNECTING,
-            ConnectionState::Disconnected => accent,
-        };
-        paint_shield_icon(
-            painter,
-            brand.left_center() + Vec2::new(14.0, 0.0),
-            20.0,
-            logo_color,
-            0.17,
-        );
+        self.paint_logo(painter, brand.left_center() + Vec2::new(14.0, 0.0), 25.0);
         painter.text(
             brand.left_center() + Vec2::new(30.0, 0.0),
             Align2::LEFT_CENTER,

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Relay
+GenericName=VPN Client
+Comment=Connect to a WireGuard VPN
+Exec=relay
+Icon=relay
+StartupWMClass=relay
+Terminal=false
+Categories=Network;Security;

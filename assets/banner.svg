@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1120 280" width="1120" height="280" role="img" aria-labelledby="title desc">
   <title id="title">Relay</title>
-  <desc id="desc">An emerald shield and the Relay wordmark beside a globe with illuminated routes across the Atlantic.</desc>
+  <desc id="desc">Relay's violet lock and wordmark beside a globe with illuminated routes across the Atlantic.</desc>
   <defs>
     <clipPath id="frame"><rect width="1120" height="280" rx="22"/></clipPath>
     <clipPath id="earth"><circle r="206"/></clipPath>
@@ -24,11 +24,21 @@
       <stop stop-color="#acf4fc"/>
       <stop offset="1" stop-color="#4f98ea"/>
     </linearGradient>
-    <linearGradient id="mint" x2=".35" y2="1">
-      <stop stop-color="#a8ffdf"/>
-      <stop offset=".55" stop-color="#4bf4b4"/>
-      <stop offset="1" stop-color="#15c68b"/>
+    <linearGradient id="rim" x2=".28" y2="1">
+      <stop stop-color="#e4dcff"/>
+      <stop offset=".42" stop-color="#ac93ff"/>
+      <stop offset="1" stop-color="#7252e7"/>
     </linearGradient>
+    <radialGradient id="glass" cx=".5" cy=".45" r=".58">
+      <stop stop-color="#9985ff"/>
+      <stop offset=".42" stop-color="#694dd1"/>
+      <stop offset=".72" stop-color="#392978"/>
+      <stop offset="1" stop-color="#1c153f"/>
+    </radialGradient>
+    <radialGradient id="violet">
+      <stop stop-color="#7750ff" stop-opacity=".7"/>
+      <stop offset="1" stop-color="#7750ff" stop-opacity="0"/>
+    </radialGradient>
     <radialGradient id="halo">
       <stop stop-color="#23efae" stop-opacity=".32"/>
       <stop offset="1" stop-color="#23efae" stop-opacity="0"/>
@@ -89,14 +99,16 @@
       <use xlink:href="#server" x="161" y="-7"/>
     </g>
 
-    <g transform="translate(151 140)">
-      <circle r="183" fill="url(#halo)" opacity=".55"/>
-      <path fill="url(#mint)" d="M-6-78Q0-81 6-78L68-51L62-1Q58 43 0 80Q-58 43-62-1L-68-51Z"/>
-      <path fill="#093831" d="M0-68L56-44L51-2Q47 34 0 66Q-47 34-51-2L-56-44Z"/>
-      <path fill="#12634f" d="M0-68L56-44L51-2Q47 34 0 66Z"/>
-      <path d="M-24 21V-29H6A17 17 0 0 1 6 5H1L21 26" stroke="#9affd9" stroke-width="12" fill="none" stroke-linejoin="round"/>
-      <circle cx="-24" cy="21" r="10" fill="#9affd9"/>
-      <circle cx="21" cy="26" r="10" fill="#9affd9"/>
+    <g transform="translate(137 140) scale(.67)">
+      <circle r="219" fill="url(#violet)"/>
+      <circle r="125" fill="#130e32"/>
+      <circle r="119" fill="none" stroke="url(#rim)" stroke-width="6"/>
+      <circle r="99" fill="url(#glass)" stroke="url(#rim)" stroke-width="5"/>
+      <g fill="none" stroke="white" stroke-width="12">
+        <path d="M-28-12v-15a28 28 0 0 1 56 0v15"/>
+        <rect x="-45" y="-12" width="90" height="68" rx="15"/>
+      </g>
+      <path fill="white" d="M-5 24a10 10 0 1 1 10 0v8a5 5 0 0 1-10 0Z"/>
     </g>
     <g fill="#f2f8f6" fill-rule="evenodd" transform="translate(253 85) scale(1.12)">
       <path d="M0 0H35C55 0 67 11 67 28C67 40 61 49 50 53L71 85H49L31 56H19V85H0ZM19 16V41H34C43 41 48 36 48 28C48 20 43 16 34 16Z"/>

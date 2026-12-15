@@ -44,11 +44,7 @@ pub fn render_setup(app: &mut RelayApp, ui: &mut Ui, surface: Color32) {
             relay_coords: None,
             zoom: 0.0,
         }.paint(painter, art, center, app.persisted.settings.background_style, 1.0);
-        for (radius, alpha) in [(58.0, 44), (44.0, 95)] {
-            painter.circle_stroke(center, radius, Stroke::new(1.0_f32, with_alpha(accent, alpha)));
-        }
-        painter.circle_filled(center, 36.0, lerp_color(BG_CARD_ALT, accent, 0.08));
-        theme::paint_shield_icon(painter, center, 39.0, accent, 0.18);
+        app.paint_logo(painter, center, 96.0);
 
         ui.vertical_centered(|ui| {
             let title = if servers { "Browse servers" } else { "Choose your VPN" };

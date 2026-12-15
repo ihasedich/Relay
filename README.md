@@ -12,7 +12,8 @@
 </p>
 
 <p align="center">
-  <a href="#install"><strong>Install</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/ihasedich/Relay/releases/latest"><strong>Download</strong></a> &nbsp;·&nbsp;
+  <a href="#install">Install</a> &nbsp;·&nbsp;
   <a href="#first-connection">First connection</a> &nbsp;·&nbsp;
   <a href="#platforms">Platforms</a> &nbsp;·&nbsp;
   <a href="#cli">CLI</a>
@@ -27,6 +28,29 @@
 Use your existing VPN accounts in one app. Search by location, compare live ping times across providers or let Relay connect to the fastest server.
 
 ## Install
+
+### Prebuilt downloads
+
+No Rust toolchain required. [GitHub Releases](https://github.com/ihasedich/Relay/releases/latest) includes SHA-256 checksums. The builds are not signed with a publisher certificate or notarized.
+
+| Platform | Download | Setup |
+| --- | --- | --- |
+| Linux · x86-64 | [Tarball](https://github.com/ihasedich/Relay/releases/latest/download/relay-linux-x86_64.tar.gz) | Extract the archive, then follow the commands below. |
+| macOS · Apple Silicon | [Relay.app](https://github.com/ihasedich/Relay/releases/latest/download/relay-macos-arm64.zip) | Install `wireguard-go` with Homebrew, unzip and move **Relay** to Applications. |
+| Windows · x86-64 | [Executable](https://github.com/ihasedich/Relay/releases/latest/download/relay-windows-x86_64.exe) | Install [WireGuard](https://www.wireguard.com/install/), then save the executable in a permanent location and open it. |
+
+**Linux:** Use a system with kernel WireGuard, `systemd`, `nftables`, `iproute2` and `ping`. From the extracted directory:
+
+```bash
+sudo install -Dm755 relay /usr/local/bin/relay
+sudo install -Dm644 relay.desktop /usr/local/share/applications/relay.desktop
+sudo install -Dm644 relay.svg /usr/local/share/icons/hicolor/scalable/apps/relay.svg
+relay
+```
+
+On all platforms, open **Settings → General → Background daemon**, select **Install** and approve the administrator prompt.
+
+### Build from source
 
 **Building from source requires Git and stable Rust with Cargo.** Open your platform below for the prerequisites and build commands. If you already manage Rust with `rustup`, run `rustup update stable` and skip the package manager’s Rust install.
 
@@ -65,6 +89,8 @@ git clone https://github.com/ihasedich/Relay.git
 cd Relay
 cargo build --release --locked --bin relay
 sudo install -Dm755 target/release/relay /usr/local/bin/relay
+sudo install -Dm644 assets/relay.desktop /usr/local/share/applications/relay.desktop
+sudo install -Dm644 assets/relay.svg /usr/local/share/icons/hicolor/scalable/apps/relay.svg
 sudo /usr/local/bin/relay --install-service
 relay
 ```
@@ -119,8 +145,6 @@ cargo build --release --locked --bin relay
 In Relay, open **Settings → General → Background daemon**, select **Install** and approve the administrator prompt.
 
 </details>
-
-Prefer a prebuilt binary? Sign in to GitHub, open a successful **main** run in [GitHub Actions](https://github.com/ihasedich/Relay/actions/workflows/ci.yml) and download the artifact for your platform. Builds expire after 14 days. You still need the tunnel software listed under [Platforms](#platforms) and can install the background service from **Settings → General**.
 
 ## First connection
 

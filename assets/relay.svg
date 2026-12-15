@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="-128 -128 256 256" role="img" aria-label="Relay">
+  <defs>
+    <linearGradient id="rim" x2=".28" y2="1">
+      <stop stop-color="#e4dcff"/>
+      <stop offset=".42" stop-color="#ac93ff"/>
+      <stop offset="1" stop-color="#7252e7"/>
+    </linearGradient>
+    <radialGradient id="glass" cx=".5" cy=".45" r=".58">
+      <stop stop-color="#9985ff"/>
+      <stop offset=".42" stop-color="#694dd1"/>
+      <stop offset=".72" stop-color="#392978"/>
+      <stop offset="1" stop-color="#1c153f"/>
+    </radialGradient>
+    <linearGradient id="edge" x2=".6" y2="1">
+      <stop stop-color="#a994ff"/>
+      <stop offset=".5" stop-color="#d7ceff"/>
+      <stop offset="1" stop-color="#8767ff"/>
+    </linearGradient>
+  </defs>
+  <circle r="125" fill="#130e32"/>
+  <circle r="119" fill="none" stroke="url(#rim)" stroke-width="6"/>
+  <circle r="99" fill="url(#glass)" stroke="url(#edge)" stroke-width="5"/>
+  <g fill="none" stroke="white" stroke-width="12">
+    <path d="M-28-12v-15a28 28 0 0 1 56 0v15"/>
+    <rect x="-45" y="-12" width="90" height="68" rx="15"/>
+  </g>
+  <path fill="white" d="M-5 24a10 10 0 1 1 10 0v8a5 5 0 0 1-10 0Z"/>
+</svg>

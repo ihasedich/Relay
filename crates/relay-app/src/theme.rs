@@ -1192,30 +1192,6 @@ fn paint_radar_dots(
 // Crisp Custom Vector Icons (zero Unicode tofu fallback risk)
 // ============================================================================
 
-pub fn paint_shield_icon(
-    painter: &egui::Painter,
-    center: Pos2,
-    size: f32,
-    stroke_color: Color32,
-    fill_alpha: f32,
-) {
-    let r = size * 0.5;
-    let pts = vec![
-        Pos2::new(center.x, center.y - r),
-        Pos2::new(center.x + r * 0.82, center.y - r * 0.58),
-        Pos2::new(center.x + r * 0.72, center.y + r * 0.25),
-        Pos2::new(center.x, center.y + r),
-        Pos2::new(center.x - r * 0.72, center.y + r * 0.25),
-        Pos2::new(center.x - r * 0.82, center.y - r * 0.58),
-    ];
-    let fill = with_alpha(stroke_color, (fill_alpha * 255.0) as u8);
-    painter.add(egui::Shape::convex_polygon(
-        pts,
-        fill,
-        Stroke::new(1.8_f32, stroke_color),
-    ));
-}
-
 pub fn paint_arrow_right(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
     let stroke = Stroke::new(1.6_f32, color);
     painter.line_segment(

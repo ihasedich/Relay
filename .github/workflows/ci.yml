@@ -20,16 +20,13 @@ jobs:
         include:
           - name: Linux (x86_64)
             os: ubuntu-latest
-            artifact: relay-linux-x86_64
-            bin: target/release/relay
+            artifact: relay-linux-x86_64.tar.gz
           - name: macOS (Apple Silicon)
             os: macos-latest
-            artifact: relay-macos-arm64
-            bin: target/release/relay
+            artifact: relay-macos-arm64.zip
           - name: Windows (x86_64)
             os: windows-latest
             artifact: relay-windows-x86_64.exe
-            bin: target/release/relay.exe
 
     steps:
       - name: Checkout
@@ -51,14 +48,47 @@ jobs:
             libgl1-mesa-dev pkg-config
 
       - name: Run unit tests
-        run: cargo test --workspace --lib
+        run: cargo test --locked --workspace --lib --bins
 
       - name: Build release binary
-        run: cargo build --release --bin relay
+        run: cargo build --locked --release --bin relay
+
+      - name: Package Linux binary and desktop launcher
+        if: runner.os == 'Linux'
+        run: |
+          tar -czf "${{ matrix.artifact }}" -C target/release relay \
+            -C ../../assets relay.desktop relay.svg
+
+      - name: Package macOS app
+        if: runner.os == 'macOS'
+        run: |
+          contents=Relay.app/Contents
+          mkdir -p "$contents/MacOS" "$contents/Resources" relay.iconset
+          cp target/release/relay "$contents/MacOS/"
+          cp assets/Info.plist "$contents/"
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="relay-app").version')
+          plutil -insert CFBundleVersion -string "$version" "$contents/Info.plist"
+          plutil -insert CFBundleShortVersionString -string "$version" "$contents/Info.plist"
+          for size in 16 32 128 256 512; do
+            sips -z "$size" "$size" assets/relay.png --out "relay.iconset/icon_${size}x${size}.png"
+          done
+          for size in 16 32 128 256; do
+            pixels=$((size*2))
+            sips -z "$pixels" "$pixels" assets/relay.png --out "relay.iconset/icon_${size}x${size}@2x.png"
+          done
+          iconutil -c icns relay.iconset -o "$contents/Resources/relay.icns"
+          codesign --force --sign - Relay.app
+          codesign --verify --strict Relay.app
+          ditto -c -k --keepParent Relay.app "${{ matrix.artifact }}"
+
+      - name: Package Windows executable
+        if: runner.os == 'Windows'
+        run: Copy-Item target/release/relay.exe "${{ matrix.artifact }}"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: ${{ matrix.bin }}
+          path: ${{ matrix.artifact }}
+          if-no-files-found: error
           retention-days: 14

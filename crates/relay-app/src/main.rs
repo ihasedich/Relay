@@ -91,10 +91,16 @@ fn main() -> Result<()> {
     });
     let persisted = store.load().unwrap_or_default();
 
+    let icon = std::sync::Arc::new(eframe::icon_data::from_png_bytes(include_bytes!(
+        "../../../assets/relay.png"
+    ))?);
+
     // Compact portrait default (360 x 630), freely resizable & centered at any width
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Relay")
+            .with_app_id("relay")
+            .with_icon(icon.clone())
             .with_decorations(!persisted.settings.hide_title_bar)
             .with_inner_size([360.0, 630.0])
             .with_min_inner_size([320.0, 520.0])
@@ -105,7 +111,7 @@ fn main() -> Result<()> {
     eframe::run_native(
         "Relay",
         native_options,
-        Box::new(move |cc| Ok(Box::new(RelayApp::new(cc, store, persisted)))),
+        Box::new(move |cc| Ok(Box::new(RelayApp::new(cc, store, persisted, &icon)))),
     )
     .map_err(|e| anyhow::anyhow!("GUI error: {e}"))?;
 
