@@ -1,14 +1,17 @@
 use chrono::Utc;
 use relay_core::{
-    fetch_public_exit_ip, AppSettings, MullvadAccountState, MullvadClient, MullvadDevice,
+    fetch_public_exit_ip, probe_relays_batch, probe_relays_min_rtt, select_backup_targets,
+    select_representative_targets, AppSettings, MullvadAccountState, MullvadClient, MullvadDevice,
     MullvadLoginOutcome, MullvadPendingDeviceLimit, PiaAccountState, PiaClient, ProtonAccountState,
-    ProtonClient, ProtonLoginOutcome, ProtonPending2Fa, Provider, Relay, ServerCatalog,
-    TunnelConfig,
+    ProtonClient, ProtonLoginOutcome, ProtonPending2Fa, Provider, ProviderFilter, Relay,
+    ServerCatalog, TunnelConfig,
 };
 use relay_tunnel::{
     install_service_elevated, is_daemon_available, is_service_installed, service_display_name,
     uninstall_service_elevated, TunnelController,
 };
+use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -18,6 +21,20 @@ use tokio::sync::{mpsc, Mutex};
 pub enum WorkerCmd {
     RefreshRelays {
         proton_account: Option<ProtonAccountState>,
+    },
+    PingCatalog {
+        relays: Vec<Relay>,
+        allow_mv: bool,
+        allow_pia: bool,
+        allow_proton: bool,
+    },
+    PingTargets {
+        targets: Vec<(String, Ipv4Addr)>,
+    },
+    FindFastest {
+        candidates: Vec<Relay>,
+        cached_pings: HashMap<String, u32>,
+        city_pings: HashMap<(Provider, String, String), u32>,
     },
     CheckServiceStatus,
     InstallService,
@@ -91,6 +108,16 @@ pub enum WorkerEvent {
         catalog: ServerCatalog,
         warnings: Vec<String>,
     },
+    PingsUpdated {
+        results: Vec<(String, u32)>,
+        done: bool,
+        is_full_scan: bool,
+    },
+    FastestFound {
+        relay: Relay,
+        ping_ms: u32,
+    },
+    FastestFailed(String),
     ServiceStatus {
         installed: bool,
         active: bool,
@@ -247,12 +274,16 @@ async fn worker_loop(
     let controller = Arc::new(Mutex::new(TunnelController::new()));
     let is_connected = Arc::new(AtomicBool::new(false));
     let connect_gen = Arc::new(AtomicU64::new(0));
+    let ping_gen = Arc::new(AtomicU64::new(0));
+    let fastest_gen = Arc::new(AtomicU64::new(0));
     let stats_tracker = Arc::new(Mutex::new(StatsTracker {
         prev_rx: 0,
         prev_tx: 0,
         prev_sample: Instant::now(),
     }));
     let mut active_connect_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut active_ping_task: Option<tokio::task::JoinHandle<()>> = None;
+    let mut active_fastest_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut stats_interval = tokio::time::interval(Duration::from_secs(1));
 
     loop {
@@ -392,6 +423,387 @@ async fn worker_loop(
                         };
                         let catalog = ServerCatalog::merge(mv_relays, pia_relays, proton_relays);
                         emit(&evt_tx, &ctx, WorkerEvent::RelaysLoaded { catalog, warnings });
+                    }
+
+                    WorkerCmd::PingCatalog {
+                        relays,
+                        allow_mv,
+                        allow_pia,
+                        allow_proton,
+                    } => {
+                        if let Some(prev) = active_ping_task.take() {
+                            prev.abort();
+                        }
+                        let my_gen = ping_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                        let ping_gen = Arc::clone(&ping_gen);
+                        let evt_tx = evt_tx.clone();
+                        let ctx = ctx.clone();
+
+                        active_ping_task = Some(tokio::spawn(async move {
+                            let targets = select_representative_targets(
+                                &relays,
+                                allow_mv,
+                                allow_pia,
+                                allow_proton,
+                                ProviderFilter::All,
+                            );
+                            if targets.is_empty() {
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    WorkerEvent::PingsUpdated {
+                                        results: Vec::new(),
+                                        done: true,
+                                        is_full_scan: true,
+                                    },
+                                );
+                                return;
+                            }
+                            let first_wave_ids: HashSet<String> =
+                                targets.iter().map(|(id, _)| id.clone()).collect();
+
+                            let tx1 = evt_tx.clone();
+                            let ctx1 = ctx.clone();
+                            let gen1 = Arc::clone(&ping_gen);
+                            let wave1 = probe_relays_batch(
+                                targets,
+                                Duration::from_millis(1150),
+                                move |batch| {
+                                    if gen1.load(Ordering::SeqCst) == my_gen {
+                                        emit(
+                                            &tx1,
+                                            &ctx1,
+                                            WorkerEvent::PingsUpdated {
+                                                results: batch,
+                                                done: false,
+                                                is_full_scan: true,
+                                            },
+                                        );
+                                    }
+                                },
+                            )
+                            .await;
+
+                            if ping_gen.load(Ordering::SeqCst) != my_gen {
+                                return;
+                            }
+
+                            // Quick backup wave for any city whose first representative drops ICMP
+                            let answered_ids: HashSet<String> = wave1.keys().cloned().collect();
+                            let backups = select_backup_targets(
+                                &relays,
+                                allow_mv,
+                                allow_pia,
+                                allow_proton,
+                                ProviderFilter::All,
+                                &answered_ids,
+                                &first_wave_ids,
+                            );
+                            if !backups.is_empty() {
+                                let tx2 = evt_tx.clone();
+                                let ctx2 = ctx.clone();
+                                let gen2 = Arc::clone(&ping_gen);
+                                let _ = probe_relays_batch(
+                                    backups,
+                                    Duration::from_millis(900),
+                                    move |batch| {
+                                        if gen2.load(Ordering::SeqCst) == my_gen {
+                                            emit(
+                                                &tx2,
+                                                &ctx2,
+                                                WorkerEvent::PingsUpdated {
+                                                    results: batch,
+                                                    done: false,
+                                                    is_full_scan: true,
+                                                },
+                                            );
+                                        }
+                                    },
+                                )
+                                .await;
+                            }
+
+                            if ping_gen.load(Ordering::SeqCst) == my_gen {
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    WorkerEvent::PingsUpdated {
+                                        results: Vec::new(),
+                                        done: true,
+                                        is_full_scan: true,
+                                    },
+                                );
+                            }
+                        }));
+                    }
+
+                    WorkerCmd::PingTargets { targets } => {
+                        if targets.is_empty() {
+                            continue;
+                        }
+                        let evt_tx = evt_tx.clone();
+                        let ctx = ctx.clone();
+                        tokio::spawn(async move {
+                            let tx1 = evt_tx.clone();
+                            let ctx1 = ctx.clone();
+                            let _ = probe_relays_batch(
+                                targets,
+                                Duration::from_millis(950),
+                                move |batch| {
+                                    emit(
+                                        &tx1,
+                                        &ctx1,
+                                        WorkerEvent::PingsUpdated {
+                                            results: batch,
+                                            done: false,
+                                            is_full_scan: false,
+                                        },
+                                    );
+                                },
+                            )
+                            .await;
+                            emit(
+                                &evt_tx,
+                                &ctx,
+                                WorkerEvent::PingsUpdated {
+                                    results: Vec::new(),
+                                    done: true,
+                                    is_full_scan: false,
+                                },
+                            );
+                        });
+                    }
+
+                    WorkerCmd::FindFastest {
+                        candidates,
+                        cached_pings,
+                        mut city_pings,
+                    } => {
+                        // Pause any background catalog scan so both probers never compete for
+                        // router/VPN ICMP rate limits.
+                        ping_gen.fetch_add(1, Ordering::SeqCst);
+                        if let Some(prev_ping) = active_ping_task.take() {
+                            prev_ping.abort();
+                        }
+                        if let Some(prev) = active_fastest_task.take() {
+                            prev.abort();
+                        }
+                        let my_gen = fastest_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                        let fastest_gen = Arc::clone(&fastest_gen);
+                        let evt_tx = evt_tx.clone();
+                        let ctx = ctx.clone();
+
+                        active_fastest_task = Some(tokio::spawn(async move {
+                            if candidates.is_empty() {
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    WorkerEvent::FastestFailed(
+                                        "No servers available for signed-in accounts".into(),
+                                    ),
+                                );
+                                return;
+                            }
+
+                            emit_log(
+                                &evt_tx,
+                                &ctx,
+                                format!("Measuring ping across {} servers...", candidates.len()),
+                            );
+
+                            let mut known = cached_pings;
+
+                            // Count how many candidate cities already have a measured latency
+                            let mut measured_cities: HashSet<(Provider, String, String)> =
+                                HashSet::new();
+                            let mut total_cities: HashSet<(Provider, String, String)> =
+                                HashSet::new();
+                            for r in &candidates {
+                                let k = (r.provider, r.country_code.clone(), r.city.clone());
+                                total_cities.insert(k.clone());
+                                if known.contains_key(&r.id) || city_pings.contains_key(&k) {
+                                    measured_cities.insert(k);
+                                }
+                            }
+
+                            // Probe any unmeasured cities so we never miss a closer region
+                            let unmeasured_candidates: Vec<Relay> = candidates
+                                .iter()
+                                .filter(|r| {
+                                    let k = (r.provider, r.country_code.clone(), r.city.clone());
+                                    !measured_cities.contains(&k)
+                                })
+                                .cloned()
+                                .collect();
+                            if !unmeasured_candidates.is_empty() {
+                                let reps = select_representative_targets(
+                                    &unmeasured_candidates,
+                                    true,
+                                    true,
+                                    true,
+                                    ProviderFilter::All,
+                                );
+                                let tx1 = evt_tx.clone();
+                                let ctx1 = ctx.clone();
+                                let gen1 = Arc::clone(&fastest_gen);
+                                let wave = probe_relays_batch(
+                                    reps,
+                                    Duration::from_millis(1050),
+                                    move |batch| {
+                                        if gen1.load(Ordering::SeqCst) == my_gen {
+                                            emit(
+                                                &tx1,
+                                                &ctx1,
+                                                WorkerEvent::PingsUpdated {
+                                                    results: batch,
+                                                    done: false,
+                                                    is_full_scan: true,
+                                                },
+                                            );
+                                        }
+                                    },
+                                )
+                                .await;
+                                if fastest_gen.load(Ordering::SeqCst) != my_gen {
+                                    return;
+                                }
+                                for (id, ms) in wave {
+                                    known.insert(id, ms);
+                                }
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    WorkerEvent::PingsUpdated {
+                                        results: Vec::new(),
+                                        done: true,
+                                        is_full_scan: true,
+                                    },
+                                );
+                            }
+
+                            // Update city-level best RTT from any exact relay pings
+                            for r in &candidates {
+                                if let Some(&ms) = known.get(&r.id) {
+                                    let k = (r.provider, r.country_code.clone(), r.city.clone());
+                                    city_pings
+                                        .entry(k)
+                                        .and_modify(|cur| *cur = (*cur).min(ms))
+                                        .or_insert(ms);
+                                }
+                            }
+
+                            // Pick top 10 lowest-ping cities (up to 2 relays per city, max 18 relays)
+                            // for a precise 2-round minimum-RTT verification pass
+                            let mut ranked_cities: Vec<((Provider, String, String), u32)> =
+                                city_pings
+                                    .iter()
+                                    .filter(|(k, _)| total_cities.contains(*k))
+                                    .map(|(k, &ms)| (k.clone(), ms))
+                                    .collect();
+                            ranked_cities.sort_by_key(|(_, ms)| *ms);
+                            ranked_cities.truncate(10);
+
+                            let mut refine_targets: Vec<(String, Ipv4Addr)> = Vec::new();
+                            for (city_key, _) in &ranked_cities {
+                                let mut picked_in_city = 0usize;
+                                for r in &candidates {
+                                    if r.provider == city_key.0
+                                        && r.country_code == city_key.1
+                                        && r.city == city_key.2
+                                    {
+                                        refine_targets.push((r.id.clone(), r.ipv4_addr));
+                                        picked_in_city += 1;
+                                        if picked_in_city >= 2 || refine_targets.len() >= 18 {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if refine_targets.len() >= 18 {
+                                    break;
+                                }
+                            }
+
+                            if !refine_targets.is_empty() {
+                                let refined = probe_relays_min_rtt(
+                                    refine_targets,
+                                    2,
+                                    Duration::from_millis(800),
+                                )
+                                .await;
+                                if fastest_gen.load(Ordering::SeqCst) != my_gen {
+                                    return;
+                                }
+                                if !refined.is_empty() {
+                                    let batch: Vec<(String, u32)> =
+                                        refined.iter().map(|(k, &v)| (k.clone(), v)).collect();
+                                    emit(
+                                        &evt_tx,
+                                        &ctx,
+                                        WorkerEvent::PingsUpdated {
+                                            results: batch,
+                                            done: true,
+                                            is_full_scan: false,
+                                        },
+                                    );
+                                    for (id, ms) in refined {
+                                        known.insert(id, ms);
+                                    }
+                                }
+                            }
+
+                            // Choose the candidate relay with the lowest exact RTT (or city RTT fallback)
+                            let best = candidates
+                                .iter()
+                                .filter_map(|r| {
+                                    let exact = known.get(&r.id).copied();
+                                    let ms = exact.or_else(|| {
+                                        city_pings
+                                            .get(&(
+                                                r.provider,
+                                                r.country_code.clone(),
+                                                r.city.clone(),
+                                            ))
+                                            .copied()
+                                    })?;
+                                    Some((ms, exact.is_none(), r))
+                                })
+                                .min_by_key(|(ms, is_est, _)| (*ms, *is_est));
+
+                            if fastest_gen.load(Ordering::SeqCst) != my_gen {
+                                return;
+                            }
+
+                            if let Some((ping_ms, _, relay)) = best {
+                                emit_log(
+                                    &evt_tx,
+                                    &ctx,
+                                    format!(
+                                        "Fastest server: {} ({} / {}) — {} ms",
+                                        relay.location_title(),
+                                        relay.provider.display_name(),
+                                        relay.display_label,
+                                        ping_ms
+                                    ),
+                                );
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    WorkerEvent::FastestFound {
+                                        relay: relay.clone(),
+                                        ping_ms,
+                                    },
+                                );
+                            } else {
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    WorkerEvent::FastestFailed(
+                                        "Could not measure ping to any server — check your connection"
+                                            .into(),
+                                    ),
+                                );
+                            }
+                        }));
                     }
 
                     WorkerCmd::LoginMullvad { account_number } => {
@@ -573,6 +985,14 @@ async fn worker_loop(
                         proton_account,
                         settings,
                     } => {
+                        ping_gen.fetch_add(1, Ordering::SeqCst);
+                        if let Some(prev_ping) = active_ping_task.take() {
+                            prev_ping.abort();
+                        }
+                        fastest_gen.fetch_add(1, Ordering::SeqCst);
+                        if let Some(prev) = active_fastest_task.take() {
+                            prev.abort();
+                        }
                         if let Some(prev) = active_connect_task.take() {
                             prev.abort();
                         }
@@ -762,8 +1182,12 @@ async fn worker_loop(
                     }
 
                     WorkerCmd::Disconnect => {
-                        // Invalidate any in-flight Connect immediately so Cancel is 100% instant!
+                        // Invalidate any in-flight Connect or FindFastest immediately so Cancel is 100% instant!
                         connect_gen.fetch_add(1, Ordering::SeqCst);
+                        fastest_gen.fetch_add(1, Ordering::SeqCst);
+                        if let Some(h) = active_fastest_task.take() {
+                            h.abort();
+                        }
                         let had_connect_task = if let Some(h) = active_connect_task.take() {
                             let unfinished = !h.is_finished();
                             h.abort();

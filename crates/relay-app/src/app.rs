@@ -12,9 +12,9 @@ use egui::{
     StrokeKind, Ui, Vec2,
 };
 use relay_core::{
-    ExcludedApp, MullvadAccountState, MullvadDevice, MullvadPendingDeviceLimit, PersistedState,
-    ProtonAccountState, ProtonPending2Fa, Provider, ProviderFilter, Relay, ServerCatalog,
-    StateStore, TunnelConfig,
+    CountryGroup, ExcludedApp, MullvadAccountState, MullvadDevice, MullvadPendingDeviceLimit,
+    PersistedState, ProtonAccountState, ProtonPending2Fa, Provider, ProviderFilter, Relay,
+    ServerCatalog, StateStore, TunnelConfig,
 };
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -74,11 +74,20 @@ pub struct RelayApp {
     pub search_query: String,
     pub last_search_query: String,
     pub provider_filter: ProviderFilter,
+    pub sort_by_ping: bool,
     pub expanded_countries: HashSet<String>,
     pub expanded_cities: HashSet<String>,
     /// Tracks nodes explicitly collapsed BY THE USER while searching, so search results can be minimized!
     pub search_collapsed_countries: HashSet<String>,
     pub search_collapsed_cities: HashSet<String>,
+
+    // Live server latency & fastest-server selection
+    pub relay_pings: HashMap<String, u32>,
+    pub city_pings: HashMap<(Provider, String, String), u32>,
+    pub pinged_city_keys: HashSet<String>,
+    pub pings_loading: bool,
+    pub finding_fastest: bool,
+    auto_connect_triggered: bool,
 
     // Split Tunneling screen state
     pub installed_apps: Vec<InstalledApp>,
@@ -157,10 +166,17 @@ impl RelayApp {
             search_query: String::new(),
             last_search_query: String::new(),
             provider_filter: ProviderFilter::All,
+            sort_by_ping: false,
             expanded_countries: HashSet::new(),
             expanded_cities: HashSet::new(),
             search_collapsed_countries: HashSet::new(),
             search_collapsed_cities: HashSet::new(),
+            relay_pings: HashMap::new(),
+            city_pings: HashMap::new(),
+            pinged_city_keys: HashSet::new(),
+            pings_loading: false,
+            finding_fastest: false,
+            auto_connect_triggered: false,
             installed_apps,
             split_search_query: String::new(),
             split_only_running: false,
@@ -384,8 +400,126 @@ impl RelayApp {
 
     pub fn refresh_relays(&mut self) {
         self.relays_loading = true;
+        self.relay_pings.clear();
+        self.city_pings.clear();
+        self.pinged_city_keys.clear();
         self.bridge.send(WorkerCmd::RefreshRelays {
             proton_account: self.persisted.active_proton().cloned(),
+        });
+    }
+
+    pub fn relay_ping_ms(&self, relay: &Relay) -> Option<u32> {
+        if let Some(&ms) = self.relay_pings.get(&relay.id) {
+            return Some(ms);
+        }
+        self.city_pings
+            .get(&(relay.provider, relay.country_code.clone(), relay.city.clone()))
+            .copied()
+    }
+
+    pub fn city_best_ping_ms(&self, relays: &[Relay]) -> Option<u32> {
+        relays.iter().filter_map(|r| self.relay_ping_ms(r)).min()
+    }
+
+    pub fn country_best_ping_ms(&self, country: &CountryGroup) -> Option<u32> {
+        country
+            .cities
+            .iter()
+            .filter_map(|c| self.city_best_ping_ms(&c.relays))
+            .min()
+    }
+
+    pub fn current_fastest_relay(&self, filter: ProviderFilter) -> Option<(&Relay, u32)> {
+        let allow_mv = self.persisted.is_logged_in(Provider::Mullvad);
+        let allow_pia = self.persisted.is_logged_in(Provider::Pia);
+        let allow_proton = self.persisted.is_logged_in(Provider::Proton);
+        self.catalog
+            .relays
+            .iter()
+            .filter(|r| {
+                let allowed = match r.provider {
+                    Provider::Mullvad => allow_mv,
+                    Provider::Pia => allow_pia,
+                    Provider::Proton => allow_proton,
+                };
+                allowed && filter.matches(r.provider)
+            })
+            .filter_map(|r| {
+                let exact = self.relay_pings.get(&r.id).copied();
+                let ms = exact.or_else(|| {
+                    self.city_pings
+                        .get(&(r.provider, r.country_code.clone(), r.city.clone()))
+                        .copied()
+                })?;
+                Some((ms, exact.is_none(), r))
+            })
+            .min_by_key(|(ms, is_est, _)| (*ms, *is_est))
+            .map(|(ms, _, r)| (r, ms))
+    }
+
+    pub fn start_ping_scan(&mut self) {
+        let allow_mv = self.persisted.is_logged_in(Provider::Mullvad);
+        let allow_pia = self.persisted.is_logged_in(Provider::Pia);
+        let allow_proton = self.persisted.is_logged_in(Provider::Proton);
+        if (!allow_mv && !allow_pia && !allow_proton) || self.catalog.is_empty() {
+            self.pings_loading = false;
+            return;
+        }
+        self.pings_loading = true;
+        self.bridge.send(WorkerCmd::PingCatalog {
+            relays: self.catalog.relays.clone(),
+            allow_mv,
+            allow_pia,
+            allow_proton,
+        });
+    }
+
+    pub fn ping_city_relays(&mut self, city_key: &str, relays: &[Relay]) {
+        if !self.pinged_city_keys.insert(city_key.to_string()) {
+            return;
+        }
+        let targets: Vec<(String, std::net::Ipv4Addr)> = relays
+            .iter()
+            .filter(|r| !self.relay_pings.contains_key(&r.id))
+            .map(|r| (r.id.clone(), r.ipv4_addr))
+            .collect();
+        if !targets.is_empty() {
+            self.bridge.send(WorkerCmd::PingTargets { targets });
+        }
+    }
+
+    pub fn connect_fastest(&mut self, filter: ProviderFilter) {
+        let allow_mv = self.persisted.is_logged_in(Provider::Mullvad);
+        let allow_pia = self.persisted.is_logged_in(Provider::Pia);
+        let allow_proton = self.persisted.is_logged_in(Provider::Proton);
+        if !allow_mv && !allow_pia && !allow_proton {
+            self.set_error("Sign in to a VPN account first");
+            self.navigate(Screen::Accounts);
+            return;
+        }
+        let candidates: Vec<Relay> = self
+            .catalog
+            .relays
+            .iter()
+            .filter(|r| {
+                let allowed = match r.provider {
+                    Provider::Mullvad => allow_mv,
+                    Provider::Pia => allow_pia,
+                    Provider::Proton => allow_proton,
+                };
+                allowed && filter.matches(r.provider)
+            })
+            .cloned()
+            .collect();
+        if candidates.is_empty() {
+            self.set_error("Server list is still loading");
+            return;
+        }
+        self.finding_fastest = true;
+        self.bridge.send(WorkerCmd::FindFastest {
+            candidates,
+            cached_pings: self.relay_pings.clone(),
+            city_pings: self.city_pings.clone(),
         });
     }
 
@@ -531,6 +665,8 @@ impl RelayApp {
     }
 
     pub fn connect_to_relay(&mut self, relay: Relay) {
+        self.finding_fastest = false;
+        self.pings_loading = false;
         self.persisted.selected_relay_id = Some(relay.id.clone());
         self.persisted.record_recent(&relay.id);
         self.save_state();
@@ -552,6 +688,7 @@ impl RelayApp {
     }
 
     pub fn disconnect(&mut self) {
+        self.finding_fastest = false;
         // Immediate optimistic feedback when cancelling an in-flight connection attempt
         if matches!(self.connection, ConnectionState::Connecting { .. }) {
             self.connection = ConnectionState::Disconnected;
@@ -589,6 +726,65 @@ impl RelayApp {
                     if !warnings.is_empty() {
                         self.set_error(warnings.join(" | "));
                     }
+                    if self.persisted.has_any_account() {
+                        if self.persisted.settings.auto_connect_fastest
+                            && !self.auto_connect_triggered
+                            && matches!(self.connection, ConnectionState::Disconnected)
+                        {
+                            self.auto_connect_triggered = true;
+                            self.pings_loading = true;
+                            self.connect_fastest(ProviderFilter::All);
+                        } else {
+                            self.start_ping_scan();
+                        }
+                    }
+                }
+
+                WorkerEvent::PingsUpdated {
+                    results,
+                    done,
+                    is_full_scan,
+                } => {
+                    for (relay_id, ms) in results {
+                        self.relay_pings.insert(relay_id.clone(), ms);
+                        if let Some(relay) = self.catalog.find_by_id(&relay_id) {
+                            let key = (
+                                relay.provider,
+                                relay.country_code.clone(),
+                                relay.city.clone(),
+                            );
+                            self.city_pings
+                                .entry(key)
+                                .and_modify(|cur| *cur = (*cur).min(ms))
+                                .or_insert(ms);
+                        }
+                    }
+                    if is_full_scan && done {
+                        self.pings_loading = false;
+                    }
+                }
+
+                WorkerEvent::FastestFound { relay, ping_ms } => {
+                    self.finding_fastest = false;
+                    self.relay_pings.insert(relay.id.clone(), ping_ms);
+                    let key = (
+                        relay.provider,
+                        relay.country_code.clone(),
+                        relay.city.clone(),
+                    );
+                    self.city_pings
+                        .entry(key)
+                        .and_modify(|cur| *cur = (*cur).min(ping_ms))
+                        .or_insert(ping_ms);
+                    let loc = relay.location_title();
+                    self.navigate(Screen::Dashboard);
+                    self.connect_to_relay(relay);
+                    self.set_notice(format!("Fastest · {loc} ({ping_ms} ms)"));
+                }
+
+                WorkerEvent::FastestFailed(msg) => {
+                    self.finding_fastest = false;
+                    self.set_error(msg);
                 }
 
                 WorkerEvent::ServiceStatus {
@@ -618,6 +814,7 @@ impl RelayApp {
                     }
                     self.ensure_valid_selection();
                     self.save_state();
+                    self.start_ping_scan();
                     self.set_notice(format!("Mullvad signed in · Device '{dev_name}'"));
                 }
 
@@ -678,6 +875,7 @@ impl RelayApp {
                     }
                     self.ensure_valid_selection();
                     self.save_state();
+                    self.start_ping_scan();
                     self.set_notice(format!("PIA signed in as {user}"));
                 }
 

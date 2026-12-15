@@ -154,6 +154,13 @@ fn render_general_tab(
         changed |= clean_toggle_row(
             ui,
             inner_w,
+            "Auto-connect fastest",
+            &mut app.persisted.settings.auto_connect_fastest,
+            accent,
+        );
+        changed |= clean_toggle_row(
+            ui,
+            inner_w,
             "Kill switch",
             &mut app.persisted.settings.kill_switch,
             accent,

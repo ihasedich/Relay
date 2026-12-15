@@ -4,6 +4,7 @@ pub mod ip_check;
 pub mod models;
 pub mod mullvad;
 pub mod pia;
+pub mod ping;
 pub mod proton;
 pub mod store;
 
@@ -13,5 +14,8 @@ pub use ip_check::fetch_public_exit_ip;
 pub use models::*;
 pub use mullvad::MullvadClient;
 pub use pia::PiaClient;
+pub use ping::{
+    probe_relays_batch, probe_relays_min_rtt, select_backup_targets, select_representative_targets,
+};
 pub use proton::{ProtonAuthInfo, ProtonClient};
 pub use store::StateStore;

@@ -1,10 +1,11 @@
 use crate::app::{RelayApp, Screen};
 use crate::theme::{
     self, add_centered_singleline, centered_column, ease_in_out_cubic, ease_out_quint, lerp_color,
-    paint_chevron, paint_close_icon, paint_provider_badge_at, paint_refresh_icon,
-    paint_search_icon, paint_star_icon, primary_action_button, section_heading,
-    truncate_with_ellipsis, with_alpha, BG_CARD, BG_CARD_ALT, BG_HOVER, BG_INPUT, BORDER_STRONG,
-    BORDER_SUBTLE, MULLVAD_FG, PIA_FG, PROTON_FG, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY,
+    paint_bolt_icon, paint_chevron, paint_close_icon, paint_ping_badge, paint_provider_badge_at,
+    paint_refresh_icon, paint_search_icon, paint_star_icon, primary_action_button, section_heading,
+    truncate_with_ellipsis, with_alpha, ACCENT_CONNECTING, BG_CARD, BG_CARD_ALT, BG_HOVER,
+    BG_INPUT, BORDER_STRONG, BORDER_SUBTLE, MULLVAD_FG, PIA_FG, PROTON_FG, TEXT_DIM, TEXT_PRIMARY,
+    TEXT_SECONDARY,
 };
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Pos2, Rect, Sense, Stroke,
@@ -15,6 +16,8 @@ use relay_core::{Provider, ProviderFilter, Relay, ServerCatalog};
 pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
     let mut clicked_relay: Option<Relay> = None;
     let mut toggle_fav_id: Option<String> = None;
+    let mut connect_fastest_clicked = false;
+    let mut city_to_ping: Option<(String, Vec<Relay>)> = None;
 
     let avail_w = ui.available_width();
     let content_w = (avail_w - 28.0).clamp(260.0, 560.0);
@@ -54,14 +57,20 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
             return;
         }
 
-        // Compact search bar + inline refresh button
+        // Compact search bar + Sort (Ping / A-Z) pill + inline refresh button
         theme::aligned_row(ui, content_w, 34.0, |ui| {
             let gap = 8.0;
             ui.spacing_mut().item_spacing.x = gap;
+            let sort_w = 58.0;
             let refresh_w = 34.0;
-            let search_w = (content_w - refresh_w - gap).max(160.0);
+            let search_w = (content_w - sort_w - refresh_w - gap * 2.0).max(120.0);
             render_search_bar(ui, &mut app.search_query, search_w);
 
+            if sort_ping_button(ui, sort_w, app.sort_by_ping, accent).clicked() {
+                app.sort_by_ping = !app.sort_by_ping;
+            }
+
+            let busy = app.relays_loading || app.pings_loading;
             let (r_rect, r_resp) =
                 ui.allocate_exact_size(Vec2::new(refresh_w, 34.0), Sense::click());
             let r_resp = r_resp.on_hover_cursor(CursorIcon::PointingHand);
@@ -71,7 +80,7 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                     r_resp.hovered(),
                     0.14,
                 ));
-                let down = r_resp.is_pointer_button_down_on() && !app.relays_loading;
+                let down = r_resp.is_pointer_button_down_on() && !busy;
                 let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
                     r_resp.id.with("p"),
                     down,
@@ -94,7 +103,7 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                     Stroke::new(1.0_f32, border),
                     StrokeKind::Inside,
                 );
-                let angle = if app.relays_loading {
+                let angle = if busy {
                     ui.ctx().request_repaint();
                     (ui.input(|i| i.time) * 5.5) as f32
                 } else {
@@ -108,7 +117,11 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                     lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t),
                 );
             }
-            if r_resp.on_hover_text("Refresh servers").clicked() && !app.relays_loading {
+            if r_resp
+                .on_hover_text("Refresh servers & re-ping")
+                .clicked()
+                && !app.relays_loading
+            {
                 app.refresh_relays();
             }
         });
@@ -234,14 +247,38 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
     };
 
     let searching = !app.search_query.trim().is_empty();
-    let groups = app.catalog.grouped_allowed(
+    let mut groups = app.catalog.grouped_allowed(
         eff_filter,
         &app.search_query,
         allow_mv,
         allow_pia,
         allow_proton,
     );
+    if app.sort_by_ping {
+        for country in &mut groups {
+            for city in &mut country.cities {
+                city.relays.sort_by(|a, b| {
+                    let pa = app.relay_ping_ms(a).unwrap_or(u32::MAX);
+                    let pb = app.relay_ping_ms(b).unwrap_or(u32::MAX);
+                    pa.cmp(&pb).then_with(|| a.display_label.cmp(&b.display_label))
+                });
+            }
+            country.cities.sort_by(|a, b| {
+                let pa = app.city_best_ping_ms(&a.relays).unwrap_or(u32::MAX);
+                let pb = app.city_best_ping_ms(&b.relays).unwrap_or(u32::MAX);
+                pa.cmp(&pb).then_with(|| a.city.cmp(&b.city))
+            });
+        }
+        groups.sort_by(|a, b| {
+            let pa = app.country_best_ping_ms(a).unwrap_or(u32::MAX);
+            let pb = app.country_best_ping_ms(b).unwrap_or(u32::MAX);
+            pa.cmp(&pb).then_with(|| a.country_name.cmp(&b.country_name))
+        });
+    }
     let active_id = app.active_or_selected_relay_id();
+    let fastest_preview: Option<(String, u32)> = app
+        .current_fastest_relay(eff_filter)
+        .map(|(r, ms)| (r.location_title(), ms));
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -249,6 +286,23 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
             centered_column(ui, content_w, 2.0, 14.0, |ui| {
                 let list_w = content_w;
                 ui.spacing_mut().item_spacing.y = 5.0;
+
+                // Quick-connect Fastest server card (respects active provider filter)
+                if !searching && !groups.is_empty() {
+                    if fastest_server_card(
+                        ui,
+                        list_w,
+                        fastest_preview.as_ref().map(|(loc, ms)| (loc.as_str(), *ms)),
+                        app.finding_fastest,
+                        app.pings_loading,
+                        accent,
+                    )
+                    .clicked()
+                    {
+                        connect_fastest_clicked = true;
+                    }
+                    ui.add_space(4.0);
+                }
 
                 let mut shown_fav_ids: Vec<String> = Vec::new();
                 if !searching && !app.persisted.favorites.is_empty() {
@@ -268,8 +322,10 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                             for relay in &fav_relays {
                                 shown_fav_ids.push(relay.id.clone());
                                 let is_sel = active_id.as_deref() == Some(relay.id.as_str());
-                                let (clicked, fav_clicked) =
-                                    relay_row(ui, relay, list_w, 0.0, true, is_sel, true, accent);
+                                let ping_ms = app.relay_ping_ms(relay);
+                                let (clicked, fav_clicked) = relay_row(
+                                    ui, relay, list_w, 0.0, true, is_sel, true, ping_ms, accent,
+                                );
                                 if clicked {
                                     clicked_relay = Some(relay.clone());
                                 }
@@ -301,8 +357,10 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                             for relay in &recent_relays {
                                 let is_sel = active_id.as_deref() == Some(relay.id.as_str());
                                 let is_fav = app.persisted.is_favorite(&relay.id);
-                                let (clicked, fav_clicked) =
-                                    relay_row(ui, relay, list_w, 0.0, is_fav, is_sel, true, accent);
+                                let ping_ms = app.relay_ping_ms(relay);
+                                let (clicked, fav_clicked) = relay_row(
+                                    ui, relay, list_w, 0.0, is_fav, is_sel, true, ping_ms, accent,
+                                );
                                 if clicked {
                                     clicked_relay = Some(relay.clone());
                                 }
@@ -342,6 +400,7 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                             app.expanded_countries.contains(&country.country_code)
                         };
 
+                        let country_ping = app.country_best_ping_ms(country);
                         let (row_clicked, expand_clicked) = country_row(
                             ui,
                             list_w,
@@ -351,6 +410,7 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                             country.has_pia,
                             country.has_proton,
                             country.total_relays,
+                            country_ping,
                             country_open,
                         );
 
@@ -408,8 +468,10 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                                         let is_sel =
                                             active_id.as_deref() == Some(relay.id.as_str());
                                         let is_fav = app.persisted.is_favorite(&relay.id);
+                                        let ping_ms = app.relay_ping_ms(relay);
                                         let (clicked, fav_clicked) = relay_row(
-                                            ui, relay, list_w, 12.0, is_fav, is_sel, false, accent,
+                                            ui, relay, list_w, 12.0, is_fav, is_sel, false,
+                                            ping_ms, accent,
                                         );
                                         if clicked {
                                             clicked_relay = Some(relay.clone());
@@ -418,6 +480,7 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                                             toggle_fav_id = Some(relay.id.clone());
                                         }
                                     } else {
+                                        let city_ping = app.city_best_ping_ms(&city.relays);
                                         let (city_clicked, city_exp_clicked) = city_row(
                                             ui,
                                             list_w,
@@ -427,6 +490,7 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                                             city.has_pia,
                                             city.has_proton,
                                             city.relays.len(),
+                                            city_ping,
                                             city_open,
                                         );
                                         if city_exp_clicked {
@@ -443,6 +507,12 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                                                 app.expanded_cities.insert(city_key.clone());
                                             }
                                             city_open = !city_open;
+                                            if city_open {
+                                                city_to_ping = Some((
+                                                    city_key.clone(),
+                                                    city.relays.clone(),
+                                                ));
+                                            }
                                         } else if city_clicked {
                                             if let Some(pick) = ServerCatalog::pick_relay(
                                                 &city.relays,
@@ -465,9 +535,10 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
                                                         == Some(relay.id.as_str());
                                                     let is_fav =
                                                         app.persisted.is_favorite(&relay.id);
+                                                    let ping_ms = app.relay_ping_ms(relay);
                                                     let (clicked, fav_clicked) = relay_row(
                                                         ui, relay, list_w, 22.0, is_fav, is_sel,
-                                                        false, accent,
+                                                        false, ping_ms, accent,
                                                     );
                                                     if clicked {
                                                         clicked_relay = Some(relay.clone());
@@ -489,14 +560,197 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
             });
         });
 
+    if let Some((city_key, relays)) = city_to_ping {
+        app.ping_city_relays(&city_key, &relays);
+    }
+
     if let Some(fav_id) = toggle_fav_id {
         app.persisted.toggle_favorite(&fav_id);
         app.save_state();
     }
 
-    if let Some(relay) = clicked_relay {
+    if connect_fastest_clicked {
+        if app.finding_fastest {
+            app.disconnect();
+        } else {
+            app.connect_fastest(eff_filter);
+        }
+    } else if let Some(relay) = clicked_relay {
         app.select_and_maybe_connect(relay);
     }
+}
+
+fn sort_ping_button(ui: &mut Ui, width: f32, sort_by_ping: bool, accent: Color32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 34.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("h"),
+            resp.hovered(),
+            0.14,
+        ));
+        let down = resp.is_pointer_button_down_on();
+        let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            down,
+            if down { 0.06 } else { 0.14 },
+        ));
+        let active_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("a"),
+            sort_by_ping,
+            0.16,
+        ));
+        let draw_rect =
+            Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.035 * press_t));
+        let bg = lerp_color(
+            lerp_color(BG_CARD_ALT, BG_HOVER, hover_t),
+            lerp_color(with_alpha(accent, 30), with_alpha(accent, 44), hover_t),
+            active_t,
+        );
+        let border = lerp_color(
+            lerp_color(BORDER_SUBTLE, BORDER_STRONG, hover_t),
+            accent.linear_multiply(0.75),
+            active_t,
+        );
+        let fg = lerp_color(
+            lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t),
+            accent,
+            active_t,
+        );
+        ui.painter().rect(
+            draw_rect,
+            CornerRadius::same(9),
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+        ui.painter().text(
+            draw_rect.center(),
+            Align2::CENTER_CENTER,
+            if sort_by_ping { "Ping" } else { "A–Z" },
+            FontId::new(11.5, FontFamily::Proportional),
+            fg,
+        );
+    }
+    resp.on_hover_text(if sort_by_ping {
+        "Sorted by lowest ping (click for A–Z)"
+    } else {
+        "Sort servers by lowest ping"
+    })
+}
+
+fn fastest_server_card(
+    ui: &mut Ui,
+    width: f32,
+    preview: Option<(&str, u32)>,
+    finding: bool,
+    pings_loading: bool,
+    accent: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 44.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    if ui.is_rect_visible(rect) {
+        let hover_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("h"),
+            resp.hovered(),
+            0.14,
+        ));
+        let down = resp.is_pointer_button_down_on();
+        let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            down,
+            if down { 0.06 } else { 0.14 },
+        ));
+        let draw_rect = Rect::from_center_size(
+            rect.center(),
+            Vec2::new(
+                rect.width() * (1.0 - 0.008 * press_t),
+                rect.height() * (1.0 - 0.03 * press_t),
+            ),
+        );
+
+        let tone = if finding { ACCENT_CONNECTING } else { accent };
+        let bg = lerp_color(
+            lerp_color(with_alpha(tone, 18), with_alpha(tone, 34), hover_t),
+            with_alpha(tone, 48),
+            press_t,
+        );
+        let border = tone.linear_multiply(if finding { 0.78 } else { 0.45 + 0.30 * hover_t });
+        ui.painter().rect(
+            draw_rect,
+            CornerRadius::same(9),
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+
+        // Left lightning badge
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(draw_rect.left() + 23.0, draw_rect.center().y),
+            Vec2::splat(26.0),
+        );
+        ui.painter().rect(
+            icon_rect,
+            CornerRadius::same(7),
+            with_alpha(tone, 36),
+            Stroke::new(1.0_f32, tone.linear_multiply(0.55)),
+            StrokeKind::Inside,
+        );
+        let bolt_col = if finding {
+            ui.ctx().request_repaint();
+            let pulse = 0.5 + 0.5 * ((ui.input(|i| i.time) * 5.0).sin() as f32 * 0.5 + 0.5);
+            with_alpha(ACCENT_CONNECTING, (pulse * 255.0) as u8)
+        } else {
+            accent
+        };
+        paint_bolt_icon(ui.painter(), icon_rect.center(), 6.0, bolt_col);
+
+        // Right chevron + live fastest ping
+        paint_chevron(
+            ui.painter(),
+            Pos2::new(draw_rect.right() - 14.0 + hover_t * 1.8, draw_rect.center().y),
+            4.5,
+            0.0,
+            lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t),
+        );
+        let mut right_limit = draw_rect.right() - 25.0;
+        if let Some((_, ms)) = preview.filter(|_| !finding) {
+            right_limit = paint_ping_badge(ui.painter(), right_limit, draw_rect.center().y, ms) - 8.0;
+        }
+
+        let text_x = icon_rect.right() + 10.0;
+        let max_w = (right_limit - text_x).max(40.0);
+        ui.painter().text(
+            Pos2::new(text_x, draw_rect.center().y - 6.5),
+            Align2::LEFT_CENTER,
+            if finding {
+                "Finding fastest server..."
+            } else {
+                "Fastest server"
+            },
+            FontId::new(12.5, FontFamily::Proportional),
+            TEXT_PRIMARY,
+        );
+        let sub = if finding {
+            "Testing lowest-ping relays".to_string()
+        } else if let Some((loc, _)) = preview {
+            loc.to_string()
+        } else if pings_loading {
+            "Measuring latency...".to_string()
+        } else {
+            "Auto-connect to lowest ping".to_string()
+        };
+        let sub_font = FontId::new(10.5, FontFamily::Proportional);
+        let trunc_sub = truncate_with_ellipsis(ui.painter(), &sub, &sub_font, max_w);
+        ui.painter().text(
+            Pos2::new(text_x, draw_rect.center().y + 7.5),
+            Align2::LEFT_CENTER,
+            trunc_sub,
+            sub_font,
+            TEXT_SECONDARY,
+        );
+    }
+    resp
 }
 
 /// Strictly width-constrained, EXACT vertically centered search bar with vector icons.
@@ -591,6 +845,7 @@ fn country_row(
     has_pia: bool,
     has_proton: bool,
     count: usize,
+    ping_ms: Option<u32>,
     expanded: bool,
 ) -> (bool, bool) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 38.0), Sense::hover());
@@ -669,6 +924,9 @@ fn country_row(
         );
 
         let mut badge_right = count_right - count_galley.size().x - 8.0;
+        if let Some(ms) = ping_ms {
+            badge_right = paint_ping_badge(ui.painter(), badge_right, draw_rect.center().y, ms) - 8.0;
+        }
         let mut paint_mini_badge = |prov: Provider| {
             let tag = prov.short_tag();
             let bw = if tag.len() <= 2 { 22.0 } else { 26.0 };
@@ -748,6 +1006,7 @@ fn city_row(
     has_pia: bool,
     has_proton: bool,
     count: usize,
+    ping_ms: Option<u32>,
     expanded: bool,
 ) -> (bool, bool) {
     let indent = 12.0;
@@ -821,7 +1080,11 @@ fn city_row(
             TEXT_DIM,
         );
 
-        let mut dot_x = count_right - count_galley.size().x - 9.0;
+        let mut right_edge = count_right - count_galley.size().x - 8.0;
+        if let Some(ms) = ping_ms {
+            right_edge = paint_ping_badge(ui.painter(), right_edge, draw_rect.center().y, ms) - 8.0;
+        }
+        let mut dot_x = right_edge - 2.0;
         if has_proton {
             ui.painter()
                 .circle_filled(Pos2::new(dot_x, draw_rect.center().y), 2.8, PROTON_FG);
@@ -881,6 +1144,7 @@ fn relay_row(
     is_fav: bool,
     is_selected: bool,
     show_location: bool,
+    ping_ms: Option<u32>,
     accent: Color32,
 ) -> (bool, bool) {
     let (outer, _) = ui.allocate_exact_size(Vec2::new(full_width, 32.0), Sense::hover());
@@ -967,6 +1231,10 @@ fn relay_row(
         paint_provider_badge_at(ui.painter(), badge_rect, relay.provider, p_fg, p_bg);
 
         let mut right_cursor = star_rect.left() - 4.0;
+        if let Some(ms) = ping_ms {
+            right_cursor =
+                paint_ping_badge(ui.painter(), right_cursor, draw_rect.center().y, ms) - 7.0;
+        }
         let paint_tag = |right_x: &mut f32, tag: &str, color: Color32| {
             let tw = (tag.len() as f32 * 6.0 + 10.0).max(24.0);
             let tr = Rect::from_center_size(

@@ -1,17 +1,17 @@
 use crate::app::{ConnectionState, RelayApp, Screen};
 use crate::theme::{
-    self, centered_column, ease_out_quint, format_bytes, format_rate, format_uptime, ip_or_dots,
-    lerp_color, paint_chevron, paint_dashboard_background, paint_eye_icon,
-    paint_provider_badge_at, paint_refresh_icon, paint_shield_emblem_animated,
-    primary_action_button, subtle_arrow_button, with_alpha, ACCENT_CONNECTING, ACCENT_UNSECURED,
-    BG_CARD, BG_CARD_ALT, BG_HOVER, BORDER_STRONG, BORDER_SUBTLE, TEXT_DIM, TEXT_PRIMARY,
-    TEXT_SECONDARY,
+    self, aligned_row, centered_column, ease_out_quint, format_bytes, format_rate, format_uptime,
+    ip_or_dots, lerp_color, paint_bolt_icon, paint_chevron, paint_dashboard_background,
+    paint_eye_icon, paint_ping_badge, paint_provider_badge_at, paint_refresh_icon,
+    paint_shield_emblem_animated, ping_color, primary_action_button, subtle_arrow_button,
+    truncate_with_ellipsis, with_alpha, ACCENT_CONNECTING, ACCENT_UNSECURED, BG_CARD, BG_CARD_ALT,
+    BG_HOVER, BORDER_STRONG, BORDER_SUBTLE, TEXT_DIM, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Layout, Pos2, Rect, Sense, Stroke,
     StrokeKind, Ui, Vec2,
 };
-use relay_core::{Provider, Relay};
+use relay_core::{Provider, ProviderFilter, Relay};
 
 #[derive(Clone)]
 struct TelemetrySnapshot {
@@ -35,6 +35,9 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
     let (status_label, target_status_color, is_connected, is_connecting) = match &app.connection {
         ConnectionState::Connected { .. } => ("Secured", accent, true, false),
         ConnectionState::Connecting { .. } => ("Connecting", ACCENT_CONNECTING, false, true),
+        ConnectionState::Disconnected if app.finding_fastest => {
+            ("Finding fastest", ACCENT_CONNECTING, false, true)
+        }
         ConnectionState::Disconnected => ("Unsecured", ACCENT_UNSECURED, false, false),
     };
     let status_color = theme::smooth_color(
@@ -67,6 +70,9 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
     }
     let display_stage: String = match &app.connection {
         ConnectionState::Connecting { stage, .. } if !stage.is_empty() => stage.clone(),
+        ConnectionState::Disconnected if app.finding_fastest => {
+            "Measuring lowest-ping server...".to_string()
+        }
         _ => ui
             .ctx()
             .data(|d| d.get_temp::<String>(stage_cache_id))
@@ -132,6 +138,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
             }
         }
         ConnectionState::Connecting { .. } => 252.0,
+        ConnectionState::Disconnected if app.finding_fastest => 252.0,
         ConnectionState::Disconnected => {
             if active_relay.is_some() {
                 200.0
@@ -244,8 +251,14 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
                 } else {
                     None
                 };
-                if paint_centered_location_subtitle(ui, relay.provider, city, &relay.display_label)
-                {
+                let relay_ping = app.relay_ping_ms(relay);
+                if paint_centered_location_subtitle(
+                    ui,
+                    relay.provider,
+                    city,
+                    &relay.display_label,
+                    relay_ping,
+                ) {
                     open_locations = true;
                 }
             } else if !app.persisted.has_any_account() {
@@ -561,6 +574,9 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui) {
             ConnectionState::Connected { .. } | ConnectionState::Connecting { .. } => {
                 app.disconnect();
             }
+            ConnectionState::Disconnected if app.finding_fastest => {
+                app.disconnect();
+            }
             ConnectionState::Disconnected => {
                 if !app.persisted.has_any_account() {
                     app.navigate(Screen::Accounts);
@@ -641,15 +657,50 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
             return;
         }
 
-        // Location Selector Card
+        // Location Selector Card + 1-click Fastest Auto-Connect button
         let selected = app.selected_relay().cloned();
-        if switch_location_button(ui, selected.as_ref()).clicked() {
+        let selected_ping = selected.as_ref().and_then(|r| app.relay_ping_ms(r));
+        let fastest_preview_ms = app
+            .current_fastest_relay(ProviderFilter::All)
+            .map(|(_, ms)| ms);
+        let mut open_locations = false;
+        let mut trigger_fastest = false;
+
+        aligned_row(ui, max_dock_w, 50.0, |ui| {
+            let gap = 8.0;
+            let fastest_w = 96.0;
+            ui.spacing_mut().item_spacing.x = gap;
+            let loc_w = (max_dock_w - fastest_w - gap).max(130.0);
+            if switch_location_button(ui, selected.as_ref(), selected_ping, loc_w).clicked() {
+                open_locations = true;
+            }
+            if fastest_connect_button(
+                ui,
+                fastest_w,
+                fastest_preview_ms,
+                app.finding_fastest,
+                accent,
+            )
+            .clicked()
+            {
+                trigger_fastest = true;
+            }
+        });
+
+        if open_locations {
             app.navigate(Screen::Locations);
+        } else if trigger_fastest {
+            if app.finding_fastest {
+                app.disconnect();
+            } else {
+                app.connect_fastest(ProviderFilter::All);
+            }
         }
 
         // Primary Action Row (smoothly cross-fades colors & slides Reconnect button in/out)
         let is_connected = matches!(&app.connection, ConnectionState::Connected { .. });
-        let is_connecting = matches!(&app.connection, ConnectionState::Connecting { .. });
+        let is_connecting =
+            matches!(&app.connection, ConnectionState::Connecting { .. }) || app.finding_fastest;
         let can_connect = selected
             .as_ref()
             .map(|r| app.persisted.is_logged_in(r.provider))
@@ -905,6 +956,7 @@ fn paint_centered_location_subtitle(
     provider: Provider,
     city: Option<&str>,
     host: &str,
+    ping_ms: Option<u32>,
 ) -> bool {
     let subtitle = match city {
         Some(c) => format!("{c} · {host}"),
@@ -914,6 +966,14 @@ fn paint_centered_location_subtitle(
     let galley = ui
         .painter()
         .layout_no_wrap(subtitle, font, TEXT_SECONDARY);
+    let ping_galley = ping_ms.map(|ms| {
+        let col = ping_color(ms);
+        (
+            ui.painter()
+                .layout_no_wrap(format!("· {ms} ms"), FontId::monospace(11.0), col),
+            col,
+        )
+    });
     let badge_w = if provider.short_tag().len() <= 2 {
         24.0
     } else {
@@ -922,7 +982,11 @@ fn paint_centered_location_subtitle(
     let badge_h: f32 = 16.0;
     let pad_x = 8.0;
     let gap = 7.0;
-    let total_w = pad_x + badge_w + gap + galley.size().x + pad_x;
+    let ping_extra = ping_galley
+        .as_ref()
+        .map(|(g, _)| 6.0 + g.size().x)
+        .unwrap_or(0.0);
+    let total_w = pad_x + badge_w + gap + galley.size().x + ping_extra + pad_x;
     let row_h = 24.0;
 
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(total_w, row_h), Sense::click());
@@ -955,19 +1019,31 @@ fn paint_centered_location_subtitle(
         paint_provider_badge_at(ui.painter(), badge_rect, provider, fg, pbg);
 
         let text_col = lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t * 0.75);
-        let text_pos = Pos2::new(
-            badge_rect.right() + gap,
-            draw_rect.center().y - galley.size().y * 0.5,
-        );
+        let text_x = badge_rect.right() + gap;
+        let text_w = galley.size().x;
+        let text_pos = Pos2::new(text_x, draw_rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(text_pos, galley, text_col);
+
+        if let Some((pg, pcol)) = ping_galley {
+            ui.painter().galley(
+                Pos2::new(text_x + text_w + 6.0, draw_rect.center().y - pg.size().y * 0.5),
+                pg,
+                pcol,
+            );
+        }
     }
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
         .clicked()
 }
 
-fn switch_location_button(ui: &mut Ui, selected: Option<&Relay>) -> egui::Response {
-    let desired = Vec2::new(ui.available_width(), 50.0);
+fn switch_location_button(
+    ui: &mut Ui,
+    selected: Option<&Relay>,
+    ping_ms: Option<u32>,
+    width: f32,
+) -> egui::Response {
+    let desired = Vec2::new(width, 50.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
 
     if ui.is_rect_visible(rect) {
@@ -998,7 +1074,21 @@ fn switch_location_button(ui: &mut Ui, selected: Option<&Relay>) -> egui::Respon
             StrokeKind::Inside,
         );
 
-        let left_x = draw_rect.left() + 14.0;
+        let chevron_x = draw_rect.right() - 15.0 + hover_t * 2.0;
+        paint_chevron(
+            ui.painter(),
+            Pos2::new(chevron_x, draw_rect.center().y),
+            4.8,
+            0.0,
+            lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t),
+        );
+
+        let mut right_limit = draw_rect.right() - 26.0;
+        if let Some(ms) = ping_ms {
+            right_limit = paint_ping_badge(ui.painter(), right_limit, draw_rect.center().y, ms) - 8.0;
+        }
+
+        let left_x = draw_rect.left() + 12.0;
         if let Some(relay) = selected {
             let (p_fg, p_bg) = theme::provider_colors(relay.provider);
             let badge_w = if relay.provider.short_tag().len() <= 2 {
@@ -1012,18 +1102,28 @@ fn switch_location_button(ui: &mut Ui, selected: Option<&Relay>) -> egui::Respon
             );
             paint_provider_badge_at(ui.painter(), pill, relay.provider, p_fg, p_bg);
 
+            let text_x = pill.right() + 9.0;
+            let max_text_w = (right_limit - text_x).max(36.0);
+            let loc_font = FontId::new(12.8, FontFamily::Proportional);
+            let loc_title = truncate_with_ellipsis(
+                ui.painter(),
+                &relay.location_title(),
+                &loc_font,
+                max_text_w,
+            );
+
             ui.painter().text(
-                Pos2::new(pill.right() + 10.0, draw_rect.center().y - 7.5),
+                Pos2::new(text_x, draw_rect.center().y - 7.5),
                 Align2::LEFT_CENTER,
                 "Location",
-                FontId::new(10.5, FontFamily::Proportional),
+                FontId::new(10.0, FontFamily::Proportional),
                 TEXT_DIM,
             );
             ui.painter().text(
-                Pos2::new(pill.right() + 10.0, draw_rect.center().y + 7.5),
+                Pos2::new(text_x, draw_rect.center().y + 7.5),
                 Align2::LEFT_CENTER,
-                relay.location_title(),
-                FontId::new(13.0, FontFamily::Proportional),
+                loc_title,
+                loc_font,
                 TEXT_PRIMARY,
             );
         } else {
@@ -1031,19 +1131,124 @@ fn switch_location_button(ui: &mut Ui, selected: Option<&Relay>) -> egui::Respon
                 Pos2::new(left_x, draw_rect.center().y),
                 Align2::LEFT_CENTER,
                 "Location",
-                FontId::new(13.5, FontFamily::Proportional),
+                FontId::new(13.0, FontFamily::Proportional),
                 TEXT_PRIMARY,
             );
         }
-
-        paint_chevron(
-            ui.painter(),
-            Pos2::new(draw_rect.right() - 16.0 + hover_t * 2.0, draw_rect.center().y),
-            5.0,
-            0.0,
-            lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hover_t),
-        );
     }
 
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn fastest_connect_button(
+    ui: &mut Ui,
+    width: f32,
+    best_ping_ms: Option<u32>,
+    finding: bool,
+    accent: Color32,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 50.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hover_t = ease_out_quint(
+            ui.ctx()
+                .animate_bool_with_time(resp.id.with("h"), resp.hovered(), 0.14),
+        );
+        let down = resp.is_pointer_button_down_on();
+        let press_t = ease_out_quint(ui.ctx().animate_bool_with_time(
+            resp.id.with("p"),
+            down,
+            if down { 0.06 } else { 0.14 },
+        ));
+        let draw_rect =
+            Rect::from_center_size(rect.center(), rect.size() * (1.0 - 0.025 * press_t));
+
+        let active_col = if finding { ACCENT_CONNECTING } else { accent };
+        let base_bg = if finding {
+            with_alpha(ACCENT_CONNECTING, 28)
+        } else {
+            BG_CARD
+        };
+        let bg = lerp_color(
+            lerp_color(base_bg, with_alpha(active_col, 32), hover_t),
+            with_alpha(active_col, 48),
+            press_t,
+        );
+        let border = if finding {
+            ACCENT_CONNECTING.linear_multiply(0.75)
+        } else {
+            lerp_color(BORDER_SUBTLE, active_col.linear_multiply(0.75), hover_t.max(press_t))
+        };
+
+        ui.painter().rect(
+            draw_rect,
+            CornerRadius::same(10),
+            bg,
+            Stroke::new(1.0_f32, border),
+            StrokeKind::Inside,
+        );
+
+        let pulse = if finding {
+            ui.ctx().request_repaint();
+            let t = ui.input(|i| i.time);
+            0.55 + 0.45 * ((t * 5.0).sin() as f32 * 0.5 + 0.5)
+        } else {
+            1.0
+        };
+
+        let bolt_col = if finding {
+            with_alpha(ACCENT_CONNECTING, (pulse * 255.0) as u8)
+        } else {
+            lerp_color(accent, TEXT_PRIMARY, hover_t * 0.35)
+        };
+
+        let title = if finding { "Finding..." } else { "Fastest" };
+        let title_font = FontId::new(12.0, FontFamily::Proportional);
+        let title_g = ui
+            .painter()
+            .layout_no_wrap(title.to_string(), title_font.clone(), TEXT_PRIMARY);
+
+        if let Some(ms) = best_ping_ms.filter(|_| !finding) {
+            let row_w = 12.0 + 4.0 + title_g.size().x;
+            let start_x = draw_rect.center().x - row_w * 0.5;
+            let top_y = draw_rect.center().y - 7.0;
+            paint_bolt_icon(ui.painter(), Pos2::new(start_x + 5.0, top_y), 5.5, bolt_col);
+            ui.painter().text(
+                Pos2::new(start_x + 14.0, top_y),
+                Align2::LEFT_CENTER,
+                title,
+                title_font,
+                TEXT_PRIMARY,
+            );
+            ui.painter().text(
+                Pos2::new(draw_rect.center().x, draw_rect.center().y + 8.5),
+                Align2::CENTER_CENTER,
+                format!("{ms} ms"),
+                FontId::monospace(10.0),
+                ping_color(ms),
+            );
+        } else {
+            let row_w = 12.0 + 4.0 + title_g.size().x;
+            let start_x = draw_rect.center().x - row_w * 0.5;
+            paint_bolt_icon(
+                ui.painter(),
+                Pos2::new(start_x + 5.0, draw_rect.center().y),
+                5.8,
+                bolt_col,
+            );
+            ui.painter().text(
+                Pos2::new(start_x + 14.0, draw_rect.center().y),
+                Align2::LEFT_CENTER,
+                title,
+                title_font,
+                if finding { ACCENT_CONNECTING } else { TEXT_PRIMARY },
+            );
+        }
+    }
+
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if finding {
+            "Cancel fastest server search"
+        } else {
+            "Auto-connect to lowest-ping server"
+        })
 }

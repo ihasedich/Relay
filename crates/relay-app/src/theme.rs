@@ -1699,6 +1699,78 @@ pub fn paint_check_icon(painter: &egui::Painter, center: Pos2, r: f32, color: Co
     painter.line_segment([p2, p3], stroke);
 }
 
+/// Maps server RTT (milliseconds) to a crisp semantic latency color.
+pub fn ping_color(ms: u32) -> Color32 {
+    if ms <= 45 {
+        ACCENT_SECURED
+    } else if ms <= 115 {
+        ACCENT_CONNECTING
+    } else {
+        ACCENT_UNSECURED
+    }
+}
+
+/// Paints a crisp filled vector lightning bolt icon centered at `center`.
+pub fn paint_bolt_icon(painter: &egui::Painter, center: Pos2, r: f32, color: Color32) {
+    // Upper half triangle + lower half triangle for a sharp convex-safe bolt
+    let top_tri = vec![
+        Pos2::new(center.x + r * 0.18, center.y - r * 1.0),
+        Pos2::new(center.x - r * 0.68, center.y + r * 0.10),
+        Pos2::new(center.x + r * 0.10, center.y + r * 0.10),
+    ];
+    let bot_tri = vec![
+        Pos2::new(center.x - r * 0.10, center.y - r * 0.10),
+        Pos2::new(center.x + r * 0.68, center.y - r * 0.10),
+        Pos2::new(center.x - r * 0.18, center.y + r * 1.0),
+    ];
+    painter.add(egui::Shape::convex_polygon(top_tri, color, Stroke::NONE));
+    painter.add(egui::Shape::convex_polygon(bot_tri, color, Stroke::NONE));
+}
+
+/// Paints a compact 3-bar signal strength icon representing latency quality.
+pub fn paint_signal_bars(painter: &egui::Painter, left_x: f32, center_y: f32, ms: u32) {
+    let lit_bars = if ms <= 45 {
+        3
+    } else if ms <= 115 {
+        2
+    } else {
+        1
+    };
+    let col = ping_color(ms);
+    let dim = with_alpha(TEXT_DIM, 85);
+    let bar_w = 2.0;
+    let gap = 1.6;
+    let heights = [4.0_f32, 6.8, 9.6];
+    let bottom_y = center_y + 4.8;
+    for (i, h) in heights.iter().enumerate() {
+        let x = left_x + i as f32 * (bar_w + gap);
+        let rect = Rect::from_min_max(Pos2::new(x, bottom_y - h), Pos2::new(x + bar_w, bottom_y));
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(1),
+            if i < lit_bars { col } else { dim },
+        );
+    }
+}
+
+/// Paints right-aligned `[3-bar icon] 18 ms` ending at `right_x` and returns the left edge `x`.
+pub fn paint_ping_badge(painter: &egui::Painter, right_x: f32, center_y: f32, ms: u32) -> f32 {
+    let label = format!("{ms} ms");
+    let font = FontId::monospace(10.0);
+    let col = ping_color(ms);
+    let galley = painter.layout_no_wrap(label, font, col);
+    let text_x = right_x - galley.size().x;
+    painter.galley(
+        Pos2::new(text_x, center_y - galley.size().y * 0.5),
+        galley,
+        col,
+    );
+    let bars_w = 9.2;
+    let bars_x = text_x - bars_w - 4.0;
+    paint_signal_bars(painter, bars_x, center_y, ms);
+    bars_x
+}
+
 /// GPU-interpolated vertical gradient circle (gives anodized obsidian surface depth).
 fn paint_vertical_gradient_disc(
     painter: &egui::Painter,

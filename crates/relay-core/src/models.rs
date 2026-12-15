@@ -471,6 +471,8 @@ pub struct ExcludedApp {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default)]
+    pub auto_connect_fastest: bool,
     pub kill_switch: bool,
     pub allow_lan: bool,
     pub enable_ipv6: bool,
@@ -525,6 +527,7 @@ impl AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            auto_connect_fastest: false,
             kill_switch: true,
             allow_lan: true,
             enable_ipv6: false,

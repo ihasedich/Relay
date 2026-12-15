@@ -100,3 +100,47 @@ async fn live_proton_auth_info_and_pgp_srp_modulus_verification() {
     assert!(!proofs.client_proof.is_empty());
     assert!(!proofs.expected_server_proof.is_empty());
 }
+
+
+#[tokio::test]
+async fn live_batch_icmp_ping_measures_real_rtts() {
+    use relay_core::{probe_relays_batch, select_representative_targets};
+    use std::time::{Duration, Instant};
+
+    let mv = MullvadClient::new().expect("mullvad client");
+    let pia = PiaClient::new().expect("pia client");
+    let (mv_relays, pia_relays) = tokio::try_join!(mv.fetch_relays(), pia.fetch_relays())
+        .expect("fetch live relays");
+    let catalog = ServerCatalog::merge(mv_relays, pia_relays, vec![]);
+
+    let targets = select_representative_targets(&catalog.relays, true, true, false, ProviderFilter::All);
+    let total = targets.len();
+    assert!(total >= 50, "Expected >=50 representative cities, got {total}");
+
+    let t0 = Instant::now();
+    let results = probe_relays_batch(targets, Duration::from_millis(1200), |_| {}).await;
+    let elapsed = t0.elapsed();
+
+    println!(
+        "Probed {total} city endpoints in {:.0}ms -> {} replied",
+        elapsed.as_secs_f64() * 1000.0,
+        results.len()
+    );
+    let mut ranked: Vec<(u32, String)> = results
+        .iter()
+        .filter_map(|(id, &ms)| {
+            let r = catalog.find_by_id(id)?;
+            Some((ms, format!("{} ({} · {})", r.location_title(), r.provider, r.display_label)))
+        })
+        .collect();
+    ranked.sort_by_key(|(ms, _)| *ms);
+    for (ms, label) in ranked.iter().take(5) {
+        println!("  {ms:>4} ms  {label}");
+    }
+
+    assert!(
+        results.len() >= total / 2,
+        "Expected at least half of {total} cities to respond to ICMP ping, got {}",
+        results.len()
+    );
+}
