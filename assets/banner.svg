@@ -1,66 +1,104 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1080 226" width="1080" height="226" role="img" aria-labelledby="title">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1120 280" width="1120" height="280" role="img" aria-labelledby="title desc">
   <title id="title">Relay</title>
+  <desc id="desc">An emerald shield and the Relay wordmark beside a globe with illuminated routes across the Atlantic.</desc>
   <defs>
-    <clipPath id="frame"><rect width="1080" height="226" rx="22"/></clipPath>
-    <radialGradient id="aurora" cx="33%" cy="50%" r="58%">
-      <stop stop-color="#103d31"/>
-      <stop offset=".42" stop-color="#0c1a20"/>
-      <stop offset="1" stop-color="#0a0e17"/>
-    </radialGradient>
-    <linearGradient id="emerald" x2=".36" y2="1">
-      <stop stop-color="#95ffce"/>
-      <stop offset=".48" stop-color="#40e89a"/>
-      <stop offset="1" stop-color="#15ae75"/>
+    <clipPath id="frame"><rect width="1120" height="280" rx="22"/></clipPath>
+    <clipPath id="earth"><circle r="206"/></clipPath>
+    <linearGradient id="space" x2="1" y2=".3">
+      <stop stop-color="#081319"/>
+      <stop offset=".48" stop-color="#0b101e"/>
+      <stop offset="1" stop-color="#101934"/>
     </linearGradient>
-    <pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse">
-      <circle cx="11" cy="11" r="1" fill="#9ac8d0" opacity=".13"/>
+    <radialGradient id="atmosphere">
+      <stop offset=".5" stop-color="#2279e8"/>
+      <stop offset=".7" stop-color="#3787ff" stop-opacity=".5"/>
+      <stop offset="1" stop-color="#2561c8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="sea" cx=".62" cy=".7" r=".72">
+      <stop stop-color="#050f22"/>
+      <stop offset=".75" stop-color="#102950"/>
+      <stop offset=".95" stop-color="#205d95"/>
+      <stop offset="1" stop-color="#44a5c2"/>
+    </radialGradient>
+    <linearGradient id="land" x2=".2" y2="1">
+      <stop stop-color="#acf4fc"/>
+      <stop offset="1" stop-color="#4f98ea"/>
+    </linearGradient>
+    <linearGradient id="mint" x2=".35" y2="1">
+      <stop stop-color="#a8ffdf"/>
+      <stop offset=".55" stop-color="#4bf4b4"/>
+      <stop offset="1" stop-color="#15c68b"/>
+    </linearGradient>
+    <radialGradient id="halo">
+      <stop stop-color="#23efae" stop-opacity=".32"/>
+      <stop offset="1" stop-color="#23efae" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="stars" width="213" height="137" patternUnits="userSpaceOnUse" fill="#c1dfff">
+      <circle cx="18" cy="72" r="1" opacity=".38"/>
+      <circle cx="124" cy="30" r="1.3" opacity=".52"/>
+      <circle cx="76" cy="52" r=".8" opacity=".4"/>
+      <circle cx="191" cy="110" r=".9" opacity=".55"/>
+      <circle cx="52" cy="119" r="1" opacity=".28"/>
     </pattern>
-    <path id="contour" d="M-30 14C96 27 47 120 156 112S234 233 352 251"/>
-    <g id="terrain" fill="none" stroke="currentColor" stroke-width="1.25">
-      <use xlink:href="#contour" x="-192"/>
-      <use xlink:href="#contour" x="-168"/>
-      <use xlink:href="#contour" x="-144"/>
-      <use xlink:href="#contour" x="-120"/>
-      <use xlink:href="#contour" x="-96"/>
-      <use xlink:href="#contour" x="-72"/>
-      <use xlink:href="#contour" x="-48"/>
-      <use xlink:href="#contour" x="-24"/>
-      <use xlink:href="#contour"/>
-      <use xlink:href="#contour" x="24" opacity=".8"/>
-      <use xlink:href="#contour" x="48" opacity=".6"/>
-      <use xlink:href="#contour" x="72" opacity=".4"/>
-      <use xlink:href="#contour" x="96" opacity=".2"/>
+    <pattern id="dots" width="5" height="5" patternUnits="userSpaceOnUse">
+      <circle cx="2.5" cy="2.5" r="1.7" fill="white"/>
+    </pattern>
+    <mask id="pixels"><circle r="206" fill="url(#dots)"/></mask>
+    <g id="server">
+      <circle r="24" fill="url(#halo)"/>
+      <circle r="12" fill="#35efa9" fill-opacity=".26" stroke="#77ffcb"/>
+      <circle r="5" fill="#defff5"/>
     </g>
-    <g id="node" fill="currentColor">
-      <circle r="15" opacity=".12"/>
-      <circle r="9" opacity=".24"/>
-      <circle r="4.5"/>
-    </g>
+    <path id="routes" d="M-131-38Q-61-225 59-85Q166-162 161-7"/>
   </defs>
 
   <g clip-path="url(#frame)">
-    <rect width="1080" height="226" fill="url(#aurora)"/>
-    <rect width="1080" height="226" fill="url(#grid)"/>
-    <use xlink:href="#terrain" color="#45e69a" opacity=".23"/>
-    <use xlink:href="#terrain" color="#7da6ff" opacity=".25" transform="translate(1080 226) rotate(180)"/>
-    <g fill="none" stroke-width="2">
-      <path d="M-20 177C65 177 88 60 196 60S239 7 284 -25" stroke="#58efae" opacity=".7"/>
-      <path d="M806 246C845 173 890 161 937 161S1010 42 1100 42" stroke="#8eb0ff" opacity=".7"/>
+    <rect width="1120" height="280" fill="url(#space)"/>
+    <rect width="1120" height="280" fill="url(#stars)"/>
+    <g transform="translate(861 247)">
+      <circle r="314" fill="url(#atmosphere)"/>
+      <g fill="none" stroke="#81bbff">
+        <circle r="240" opacity=".24"/>
+        <circle r="275" opacity=".18" stroke-dasharray="2 7"/>
+        <circle r="320" opacity=".1"/>
+      </g>
+      <circle r="206" fill="url(#sea)" stroke="#97e2ff" stroke-width="2"/>
+      <g clip-path="url(#earth)">
+        <g fill="none" stroke="#91cbff" stroke-opacity=".22" transform="rotate(-12)">
+          <ellipse rx="176" ry="206"/>
+          <ellipse rx="102" ry="206"/>
+          <path d="M0-206V206M-206 0H206M-188-103Q0-47 188-103M-138-164Q0-100 138-164"/>
+        </g>
+        <!-- Atlantic coastlines -->
+        <g fill="url(#land)" mask="url(#pixels)">
+          <path d="M-210-136L-125-160L-98-147L-112-131L-94-121L-115-111L-129-120L-152-97L-134-76L-116-79L-122-100L-96-92L-88-72L-69-62L-83-54L-113-56L-131-38L-142-17L-136 2L-149-8L-173-5L-163 17L-143 22L-155 43L-202 10Z"/>
+          <path d="M-88-162L-34-185L11-174L-2-152L-26-146L-49-113L-64-116L-70-139Z M-18-118L4-120L-2-110L-16-111Z"/>
+          <path d="M42-93L52-108L60-104L57-98L67-87L47-81Z M32-91L41-97L41-84L30-84Z"/>
+          <path d="M74-164L123-171L225-121L211-12L166-22L153-41L134-46L129-35L119-52L135-63L114-68L100-56L112-43L99-47L88-61L70-59L59-40L38-42L38-57L57-58L61-70L49-74L74-84L95-92L110-116L100-126L91-101L84-97L74-112L63-104L57-117L68-131L88-148Z"/>
+          <path d="M42-33L81-41L103-31L120-24L153-25L164-8L193 16L152 57L134 117L84 76L69 25L19 21L11 3L24-15Z"/>
+          <path d="M-129 25L-112 18L-89 25L-64 44L-34 51L-68 126L-134 73Z"/>
+        </g>
+      </g>
+      <g fill="none">
+        <path d="M-276 56Q-268-115-131-38M59-85Q151-232 312-103" stroke="#a9daff" stroke-width="1.8" stroke-dasharray="5 6" opacity=".7"/>
+        <use xlink:href="#routes" stroke="#35ffb1" stroke-width="9" opacity=".15"/>
+        <use xlink:href="#routes" stroke="#74ffd0" stroke-width="2.8"/>
+      </g>
+      <use xlink:href="#server" x="-131" y="-38"/>
+      <use xlink:href="#server" x="59" y="-85"/>
+      <use xlink:href="#server" x="161" y="-7"/>
     </g>
-    <use xlink:href="#node" x="196" y="60" color="#70fabe"/>
-    <use xlink:href="#node" x="937" y="161" color="#9cb8ff"/>
 
-    <!-- Shield and relay path -->
-    <g transform="translate(371 113)">
-      <path fill="url(#emerald)" d="M-5-67Q0-69 5-67L53-46Q59-43 58-36L53 3Q49 36 6 66Q0 70-6 66Q-49 36-53 3L-58-36Q-59-43-53-46Z"/>
-      <path fill="#093b30" opacity=".18" d="M0 68L0 19L57-42L53 3Q49 36 6 66Q3 68 0 68Z"/>
-      <path d="M-19 20V-24H7A15 15 0 0 1 7 6H2L19 24" stroke="#08251f" stroke-width="11" fill="none" stroke-linejoin="round"/>
-      <circle cx="-19" cy="20" r="9" fill="#08251f"/>
-      <circle cx="19" cy="24" r="9" fill="#08251f"/>
+    <g transform="translate(151 140)">
+      <circle r="183" fill="url(#halo)" opacity=".55"/>
+      <path fill="url(#mint)" d="M-6-78Q0-81 6-78L68-51L62-1Q58 43 0 80Q-58 43-62-1L-68-51Z"/>
+      <path fill="#093831" d="M0-68L56-44L51-2Q47 34 0 66Q-47 34-51-2L-56-44Z"/>
+      <path fill="#12634f" d="M0-68L56-44L51-2Q47 34 0 66Z"/>
+      <path d="M-24 21V-29H6A17 17 0 0 1 6 5H1L21 26" stroke="#9affd9" stroke-width="12" fill="none" stroke-linejoin="round"/>
+      <circle cx="-24" cy="21" r="10" fill="#9affd9"/>
+      <circle cx="21" cy="26" r="10" fill="#9affd9"/>
     </g>
-
-    <!-- Outlined lettering keeps the wordmark independent of installed fonts. -->
-    <g fill="#f2f8f6" fill-rule="evenodd" transform="translate(459 68)">
+    <g fill="#f2f8f6" fill-rule="evenodd" transform="translate(253 85) scale(1.12)">
       <path d="M0 0H35C55 0 67 11 67 28C67 40 61 49 50 53L71 85H49L31 56H19V85H0ZM19 16V41H34C43 41 48 36 48 28C48 20 43 16 34 16Z"/>
       <path d="M135 58H91C92 68 98 73 107 73Q117 73 124 66L134 76Q124 87 106 87C85 87 73 74 73 54C73 34 86 20 105 20C125 20 136 34 135 58ZM91 47H118Q117 34 105 34Q94 34 91 47Z"/>
       <path d="M145-3H163V85H145Z"/>

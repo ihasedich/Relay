@@ -7,6 +7,11 @@
 </p>
 
 <p align="center">
+  <a href="https://rustup.rs/"><img src="https://img.shields.io/badge/Rust-stable-b85022?style=flat-square&amp;logo=rust&amp;logoColor=white" alt="Built with stable Rust"></a>
+  <a href="https://github.com/ihasedich/Relay/actions/workflows/ci.yml"><img src="https://github.com/ihasedich/Relay/actions/workflows/ci.yml/badge.svg" alt="CI build and tests"></a>
+</p>
+
+<p align="center">
   <a href="#install"><strong>Install</strong></a> &nbsp;·&nbsp;
   <a href="#first-connection">First connection</a> &nbsp;·&nbsp;
   <a href="#platforms">Platforms</a> &nbsp;·&nbsp;
@@ -23,18 +28,18 @@ Use your existing VPN accounts in one app. Search by location, compare live ping
 
 ## Install
 
-Choose your operating system below to build from source. You’ll need Git and a current stable [Rust toolchain](https://rustup.rs/) with Cargo.
+**Building from source requires Git and stable Rust with Cargo.** Open your platform below for the prerequisites and build commands. If you already manage Rust with `rustup`, run `rustup update stable` and skip the package manager’s Rust install.
 
 <details>
 <summary><strong>Linux</strong> · Ubuntu, Debian, Arch, CachyOS and Fedora</summary>
 
-Install the dependencies for **one** distribution. These instructions use systemd for the background service.
+Install the dependencies for **one** distribution. On Ubuntu, Debian and Fedora, install [stable Rust with rustup](https://rustup.rs/) before building. Arch and CachyOS include Rust in the command below. These instructions use systemd for the background service.
 
 **Ubuntu / Debian**
 
 ```bash
 sudo apt update
-sudo apt install build-essential pkg-config nftables iproute2 iputils-ping \
+sudo apt install git build-essential pkg-config nftables iproute2 iputils-ping \
   libxkbcommon-dev libwayland-dev libgtk-3-dev libxcb-render0-dev \
   libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
 ```
@@ -42,13 +47,14 @@ sudo apt install build-essential pkg-config nftables iproute2 iputils-ping \
 **Arch / CachyOS**
 
 ```bash
-sudo pacman -S --needed base-devel pkgconf nftables iproute2 iputils libxkbcommon wayland gtk3
+sudo pacman -S --needed base-devel rust git pkgconf nftables iproute2 iputils \
+  libxkbcommon wayland gtk3
 ```
 
 **Fedora**
 
 ```bash
-sudo dnf install gcc pkgconf-pkg-config nftables iproute iputils \
+sudo dnf install git gcc pkgconf-pkg-config nftables iproute iputils \
   libxkbcommon-devel wayland-devel gtk3-devel mesa-libGL-devel
 ```
 
@@ -68,10 +74,17 @@ relay
 <details>
 <summary><strong>macOS</strong> · Homebrew</summary>
 
-Install `wireguard-go` with Homebrew. Relay needs the background service to connect from a regular user account.
+**1. Install the build tools.** You need the Xcode Command Line Tools (including Git), [Homebrew](https://brew.sh/), Rust with Cargo and `wireguard-go`. If the Command Line Tools are missing, run `xcode-select --install` and finish the installer before continuing.
 
 ```bash
-brew install wireguard-go
+brew install wireguard-go rust
+rustc --version
+cargo --version
+```
+
+**2. Build and launch Relay.** The commands create `/usr/local/bin` if needed and install the background service required to connect as a regular user.
+
+```zsh
 git clone https://github.com/ihasedich/Relay.git
 cd Relay
 cargo build --release --locked --bin relay
@@ -86,10 +99,17 @@ relay
 <details>
 <summary><strong>Windows</strong> · PowerShell</summary>
 
-Install the **Desktop development with C++** workload in Visual Studio Build Tools. Then run these commands in PowerShell:
+Install the **Desktop development with C++** workload in Visual Studio Build Tools. Then install Git, Rust with Cargo and WireGuard in PowerShell:
 
 ```powershell
+winget install --id Git.Git -e
+winget install --id Rustlang.Rustup -e
 winget install --id WireGuard.WireGuard -e
+```
+
+Reopen PowerShell so `git` and `cargo` are on your path, then build and launch Relay:
+
+```powershell
 git clone https://github.com/ihasedich/Relay.git
 cd Relay
 cargo build --release --locked --bin relay
