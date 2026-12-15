@@ -316,18 +316,20 @@ async fn run_elevated_flag(flag: &str) -> Result<()> {
         let out = if is_root {
             Command::new(&exe).arg(flag).output().await?
         } else {
-            let cmd_str = format!("'{}' {flag}", exe.display());
-            let script = format!("do shell script \"{cmd_str}\" with administrator privileges");
+            let sh_escaped = exe.display().to_string().replace('\'', "'\\''");
+            let cmd_str = format!("'{sh_escaped}' {flag}");
+            let as_escaped = cmd_str.replace('\\', "\\\\").replace('"', "\\\"");
+            let script = format!("do shell script \"{as_escaped}\" with administrator privileges");
             Command::new("osascript")
                 .args(["-e", &script])
                 .output()
                 .await?
         };
         if !out.status.success() {
-            return Err(anyhow!(
-                "Service command failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(anyhow!("Service command failed: {detail}"));
         }
         Ok(())
     }

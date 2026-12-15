@@ -19,6 +19,7 @@ pub const DEFAULT_IFACE: &str = "utun";
 const STATE_DIR: &str = "/var/run/relay";
 const IFACE_FILE: &str = "/var/run/relay/active_iface";
 const GW_FILE: &str = "/var/run/relay/orig_gateway";
+const ENDPOINT_FILE: &str = "/var/run/relay/active_endpoint";
 const DNS_BACKUP_FILE: &str = "/var/run/relay/orig_dns.json";
 const PF_ANCHOR: &str = "dev.relayvpn";
 
@@ -117,15 +118,25 @@ fn uapi_request(ifname: &str, payload: &str) -> Result<String> {
     Ok(resp)
 }
 
+fn iface_exists(name: &str) -> bool {
+    Command::new("ifconfig")
+        .arg(name)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 fn pick_free_utun() -> String {
-    for idx in 8..32 {
+    for idx in 10..64 {
         let name = format!("utun{idx}");
         let sock = format!("/var/run/wireguard/{name}.sock");
-        if !Path::new(&sock).exists() {
+        if !Path::new(&sock).exists() && !iface_exists(&name) {
             return name;
         }
     }
-    "utun9".to_string()
+    "utun31".to_string()
 }
 
 pub fn teardown_tunnel(_ifname: &str) {
@@ -149,9 +160,16 @@ pub fn teardown_tunnel(_ifname: &str) {
         let _ = fs::remove_file(DNS_BACKUP_FILE);
     }
 
-    // 3. Remove split routes & stop wireguard-go socket
+    // 3. Remove split routes, endpoint host route, & stop wireguard-go socket
     run_cmd_ignore_err("route", &["-n", "delete", "-net", "0.0.0.0/1"]);
     run_cmd_ignore_err("route", &["-n", "delete", "-net", "128.0.0.0/1"]);
+    if let Ok(ep) = fs::read_to_string(ENDPOINT_FILE) {
+        let ep = ep.trim();
+        if !ep.is_empty() {
+            run_cmd_ignore_err("route", &["-n", "delete", "-host", ep]);
+        }
+        let _ = fs::remove_file(ENDPOINT_FILE);
+    }
 
     if let Ok(iface) = fs::read_to_string(IFACE_FILE) {
         let iface = iface.trim();
@@ -181,19 +199,25 @@ pub fn bring_up_tunnel(cfg: &TunnelConfig, _pinned_pids: &HashSet<u32>) -> Resul
     let _ = fs::write(IFACE_FILE, &utun);
 
     // 1. Spawn wireguard-go daemon for utun
-    let status = Command::new(&wg_go)
+    let wg_out = Command::new(&wg_go)
         .arg(&utun)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .output()
         .context("Failed to start wireguard-go")?;
-    if !status.success() {
-        return Err(anyhow!("wireguard-go failed to create {utun}"));
+    if !wg_out.status.success() {
+        let stderr = String::from_utf8_lossy(&wg_out.stderr).trim().to_string();
+        return Err(anyhow!(
+            "wireguard-go failed to create {utun}{}",
+            if stderr.is_empty() {
+                String::new()
+            } else {
+                format!(": {stderr}")
+            }
+        ));
     }
 
     // Wait briefly for UAPI socket to appear
     let sock_path = format!("/var/run/wireguard/{utun}.sock");
-    for _ in 0..30 {
+    for _ in 0..40 {
         if Path::new(&sock_path).exists() {
             break;
         }
@@ -241,7 +265,10 @@ pub fn bring_up_tunnel(cfg: &TunnelConfig, _pinned_pids: &HashSet<u32>) -> Resul
 
     // 4. Pin WireGuard endpoint host route via original gateway, then route 0/1 + 128/1 via utun
     let ep_str = cfg.endpoint_ip.to_string();
-    let _ = run_cmd("route", &["-n", "add", "-host", &ep_str, &orig_gw]);
+    let _ = fs::write(ENDPOINT_FILE, &ep_str);
+    if run_cmd("route", &["-n", "add", "-host", &ep_str, &orig_gw]).is_err() {
+        let _ = run_cmd("route", &["-n", "change", "-host", &ep_str, &orig_gw]);
+    }
     run_cmd("route", &["-n", "add", "-net", "0.0.0.0/1", "-interface", &utun])?;
     run_cmd("route", &["-n", "add", "-net", "128.0.0.0/1", "-interface", &utun])?;
 

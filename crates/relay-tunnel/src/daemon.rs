@@ -25,6 +25,10 @@ pub const DAEMON_SOCKET_DIR: &str = "/var/run/relay";
 pub const DAEMON_SOCKET_PATH: &str = "/var/run/relay/daemon.sock";
 #[cfg(target_os = "macos")]
 pub const LAUNCHD_PLIST_PATH: &str = "/Library/LaunchDaemons/dev.relayvpn.daemon.plist";
+#[cfg(target_os = "macos")]
+pub const LAUNCHD_LOG_PATH: &str = "/var/log/relay-daemon.log";
+#[cfg(target_os = "macos")]
+const MACOS_INSTALL_BIN_PATH: &str = "/usr/local/bin/relay";
 
 #[cfg(target_os = "windows")]
 pub const WINDOWS_DAEMON_ADDR: &str = "127.0.0.1:49218";
@@ -109,9 +113,18 @@ fn resolve_socket_gid() -> Option<u32> {
             return Some(gid);
         }
     }
-    lookup_group_gid("wheel")
-        .or_else(|| lookup_group_gid("sudo"))
-        .or_else(|| lookup_group_gid("staff"))
+    #[cfg(target_os = "macos")]
+    {
+        // On macOS, `wheel` (GID 0) only contains root; interactive users belong to `staff` (20)
+        // and administrators belong to `admin` (80). Using `staff` lets the desktop GUI connect.
+        lookup_group_gid("staff").or_else(|| lookup_group_gid("admin"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        lookup_group_gid("wheel")
+            .or_else(|| lookup_group_gid("sudo"))
+            .or_else(|| lookup_group_gid("staff"))
+    }
 }
 
 #[cfg(unix)]
@@ -119,11 +132,11 @@ fn configure_socket_permissions(path: &str) {
     use std::os::unix::fs::PermissionsExt;
     if let Some(gid) = resolve_socket_gid() {
         if let Ok(c_path) = std::ffi::CString::new(path) {
-            unsafe {
-                libc::chown(c_path.as_ptr(), 0, gid);
+            let rc = unsafe { libc::chown(c_path.as_ptr(), 0, gid) };
+            if rc == 0 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660));
+                return;
             }
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660));
-            return;
         }
     }
     let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
@@ -398,20 +411,118 @@ pub fn uninstall_background_service() -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Atomically installs the running `relay` binary to `/usr/local/bin/relay` so `launchd`
+/// never fails on macOS TCC-protected folders (`~/Downloads`, `~/Desktop`, `~/Documents`)
+/// or Apple Silicon code-signature cache invalidation when replacing an existing binary.
+#[cfg(target_os = "macos")]
+fn install_macos_daemon_binary(current_exe: &Path) -> Result<String> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let target = Path::new(MACOS_INSTALL_BIN_PATH);
+    let src_canon = std::fs::canonicalize(current_exe).unwrap_or_else(|_| current_exe.to_path_buf());
+    let dst_canon = std::fs::canonicalize(target).ok();
+
+    if dst_canon.as_deref() != Some(src_canon.as_path()) {
+        std::fs::create_dir_all("/usr/local/bin")
+            .context("Failed to create /usr/local/bin")?;
+        let _ = std::fs::set_permissions("/usr/local/bin", std::fs::Permissions::from_mode(0o755));
+
+        let tmp_path = format!("/usr/local/bin/.relay.tmp.{}", std::process::id());
+        std::fs::copy(&src_canon, &tmp_path).with_context(|| {
+            format!(
+                "Failed to copy {} to {tmp_path}",
+                src_canon.display()
+            )
+        })?;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))
+            .with_context(|| format!("Failed to chmod {tmp_path}"))?;
+        if let Ok(c_tmp) = std::ffi::CString::new(tmp_path.as_str()) {
+            unsafe {
+                libc::chown(c_tmp.as_ptr(), 0, 0);
+            }
+        }
+        // Best-effort ad-hoc codesign so Apple Silicon never rejects the copied binary
+        let _ = Command::new("codesign")
+            .args(["--force", "--sign", "-", &tmp_path])
+            .output();
+        std::fs::rename(&tmp_path, target).with_context(|| {
+            let _ = std::fs::remove_file(&tmp_path);
+            format!("Failed to install daemon binary to {MACOS_INSTALL_BIN_PATH}")
+        })?;
+    }
+
+    Ok(MACOS_INSTALL_BIN_PATH.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn launchd_service_loaded() -> bool {
+    std::process::Command::new("launchctl")
+        .args(["print", "system/dev.relayvpn.daemon"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_bootout_and_wait() {
+    use std::process::{Command, Stdio};
+
+    let _ = Command::new("launchctl")
+        .args(["bootout", "system/dev.relayvpn.daemon"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    if Path::new(LAUNCHD_PLIST_PATH).exists() {
+        let _ = Command::new("launchctl")
+            .args(["bootout", "system", LAUNCHD_PLIST_PATH])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+
+    // `launchctl bootout` completes asynchronously; wait until launchd finishes unloading
+    // so the subsequent `bootstrap` does not fail with EIO (error 5) or EINPROGRESS (37).
+    for _ in 0..25 {
+        if !launchd_service_loaded() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Installs and loads the macOS `launchd` LaunchDaemon (`dev.relayvpn.daemon`).
 #[cfg(target_os = "macos")]
 pub fn install_background_service() -> Result<()> {
-    use std::process::Command;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
 
     let euid = unsafe { libc::geteuid() };
     if euid != 0 {
         return Err(anyhow!("relay --install-service must run as root"));
     }
 
-    let exe = std::env::current_exe().context("Failed to determine relay executable path")?;
-    let exe_str = exe
-        .to_str()
-        .ok_or_else(|| anyhow!("Executable path is not valid UTF-8"))?;
+    let current_exe = std::env::current_exe().context("Failed to determine relay executable path")?;
+    let exe_str = install_macos_daemon_binary(&current_exe)?;
+    let exe_xml = xml_escape(&exe_str);
+
+    let socket_gid_xml = match resolve_socket_gid() {
+        Some(gid) => format!(
+            "    <key>RELAY_SOCKET_GID</key>\n    <string>{gid}</string>\n"
+        ),
+        None => String::new(),
+    };
 
     let plist = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -422,54 +533,112 @@ pub fn install_background_service() -> Result<()> {
   <string>dev.relayvpn.daemon</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{exe_str}</string>
+    <string>{exe_xml}</string>
     <string>--daemon</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>StandardOutPath</key>
+  <string>{LAUNCHD_LOG_PATH}</string>
+  <key>StandardErrorPath</key>
+  <string>{LAUNCHD_LOG_PATH}</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PATH</key>
     <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
-  </dict>
+{socket_gid_xml}  </dict>
 </dict>
 </plist>
 "#
     );
 
-    let _ = Command::new("launchctl")
-        .args(["bootout", "system/dev.relayvpn.daemon"])
-        .status();
+    // Unload any previously running instance and clear stale socket before bootstrapping.
+    macos_bootout_and_wait();
+    let _ = std::fs::remove_file(DAEMON_SOCKET_PATH);
+    let _ = std::fs::write(LAUNCHD_LOG_PATH, "");
+
     std::fs::write(LAUNCHD_PLIST_PATH, plist)
         .with_context(|| format!("Failed to write {LAUNCHD_PLIST_PATH}"))?;
-    let out = Command::new("launchctl")
-        .args(["bootstrap", "system", LAUNCHD_PLIST_PATH])
-        .output()
-        .context("Failed to run launchctl bootstrap")?;
-    if !out.status.success() {
-        return Err(anyhow!(
-            "launchctl bootstrap failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+
+    // launchd strictly requires LaunchDaemon plists to be owned by root:wheel (0:0) with mode 0644.
+    std::fs::set_permissions(LAUNCHD_PLIST_PATH, std::fs::Permissions::from_mode(0o644))
+        .with_context(|| format!("Failed to set permissions on {LAUNCHD_PLIST_PATH}"))?;
+    if let Ok(c_plist) = std::ffi::CString::new(LAUNCHD_PLIST_PATH) {
+        unsafe {
+            libc::chown(c_plist.as_ptr(), 0, 0);
+        }
     }
-    Ok(())
+
+    // Re-enable in case the service label was previously disabled in launchd overrides.
+    let _ = Command::new("launchctl")
+        .args(["enable", "system/dev.relayvpn.daemon"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let mut last_err = String::new();
+    let mut bootstrapped = false;
+    for attempt in 0..4 {
+        let out = Command::new("launchctl")
+            .args(["bootstrap", "system", LAUNCHD_PLIST_PATH])
+            .output()
+            .context("Failed to run launchctl bootstrap")?;
+        if out.status.success() || launchd_service_loaded() {
+            bootstrapped = true;
+            break;
+        }
+        last_err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if last_err.is_empty() {
+            last_err = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        }
+        if attempt + 1 < 4 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+    if !bootstrapped {
+        return Err(anyhow!("launchctl bootstrap failed: {last_err}"));
+    }
+
+    // Force an immediate start in case the job was already loaded and idle.
+    let _ = Command::new("launchctl")
+        .args(["kickstart", "-k", "system/dev.relayvpn.daemon"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    // Wait up to 3s for the daemon to bind its socket so we can surface real startup failures.
+    for _ in 0..30 {
+        if is_daemon_available() {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let log_tail = std::fs::read_to_string(LAUNCHD_LOG_PATH)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match log_tail {
+        Some(log) => Err(anyhow!(
+            "Background daemon did not start cleanly: {log}"
+        )),
+        None => Err(anyhow!(
+            "Background daemon loaded but did not bind {DAEMON_SOCKET_PATH} (check {LAUNCHD_LOG_PATH})"
+        )),
+    }
 }
 
 /// Unloads and removes the macOS LaunchDaemon.
 #[cfg(target_os = "macos")]
 pub fn uninstall_background_service() -> Result<()> {
-    use std::process::Command;
-
     let euid = unsafe { libc::geteuid() };
     if euid != 0 {
         return Err(anyhow!("relay --uninstall-service must run as root"));
     }
 
-    let _ = Command::new("launchctl")
-        .args(["bootout", "system/dev.relayvpn.daemon"])
-        .status();
+    macos_bootout_and_wait();
     if Path::new(LAUNCHD_PLIST_PATH).exists() {
         std::fs::remove_file(LAUNCHD_PLIST_PATH)?;
     }

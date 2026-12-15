@@ -305,7 +305,7 @@ async fn worker_loop(
                         emit_log(&evt_tx, &ctx, format!("Installing {svc_name} background daemon..."));
                         match install_service_elevated().await {
                             Ok(()) => {
-                                for _ in 0..18 {
+                                for _ in 0..25 {
                                     if is_daemon_available() {
                                         break;
                                     }
@@ -314,12 +314,25 @@ async fn worker_loop(
                                 controller.lock().await.reset_transport().await;
                                 let installed = is_service_installed();
                                 let active = is_daemon_available();
-                                emit_log(&evt_tx, &ctx, format!("{svc_name} installed & running — no more password prompts!"));
-                                emit(&evt_tx, &ctx, WorkerEvent::ServiceStatus {
-                                    installed,
-                                    active,
-                                    notice: Some("Background service installed! No more password prompts on launch.".into()),
-                                });
+                                if active {
+                                    emit_log(&evt_tx, &ctx, format!("{svc_name} installed & running — no more password prompts!"));
+                                    emit(&evt_tx, &ctx, WorkerEvent::ServiceStatus {
+                                        installed,
+                                        active,
+                                        notice: Some("Background service installed! No more password prompts on launch.".into()),
+                                    });
+                                } else {
+                                    emit_log(&evt_tx, &ctx, format!("{svc_name} installed, but daemon socket is not reachable"));
+                                    emit(&evt_tx, &ctx, WorkerEvent::ServiceStatus {
+                                        installed,
+                                        active,
+                                        notice: None,
+                                    });
+                                    emit(&evt_tx, &ctx, WorkerEvent::Error {
+                                        context: "Background Service".into(),
+                                        message: format!("{svc_name} failed to start or its socket is unreachable."),
+                                    });
+                                }
                             }
                             Err(e) => {
                                 emit_log(&evt_tx, &ctx, format!("Service install failed: {e:#}"));
