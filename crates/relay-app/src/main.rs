@@ -91,9 +91,7 @@ fn main() -> Result<()> {
     });
     let persisted = store.load().unwrap_or_default();
 
-    let icon = std::sync::Arc::new(eframe::icon_data::from_png_bytes(include_bytes!(
-        "../../../assets/relay.png"
-    ))?);
+    let icon = theme::logo_icon(&persisted.settings);
 
     // Compact portrait default (360 x 630), freely resizable & centered at any width
     let native_options = eframe::NativeOptions {

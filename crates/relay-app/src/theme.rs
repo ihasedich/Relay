@@ -53,6 +53,33 @@ pub fn accent_color_with_custom(theme: AccentTheme, custom_rgb: [u8; 3]) -> Colo
     }
 }
 
+pub fn logo_icon(settings: &relay_core::AppSettings) -> std::sync::Arc<egui::IconData> {
+    static SOURCE: std::sync::LazyLock<egui::IconData> = std::sync::LazyLock::new(|| {
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/relay.png"))
+            .expect("invalid embedded Relay icon")
+    });
+
+    // Map the violet artwork's shadows, glass and highlights onto the accent.
+    // The white lock and transparent antialiased edges must survive recoloring.
+    let accent = accent_color_with_custom(settings.accent_theme, settings.custom_accent_rgb);
+    let glass = lerp_color(BG_BASE, accent, 0.78);
+    let palette: [Color32; 256] = std::array::from_fn(|level| {
+        let t = level as f32;
+        if t < 180.0 {
+            lerp_color(BG_BASE, glass, (t / 180.0).powf(1.6))
+        } else {
+            lerp_color(glass, Color32::WHITE, (t - 180.0) / 75.0)
+        }
+    });
+    let mut icon = SOURCE.clone();
+    for pixel in icon.rgba.chunks_exact_mut(4) {
+        // Green and blue are the darkest and lightest channels in the source.
+        let level = (pixel[1] as usize + pixel[2] as usize) / 2;
+        pixel[..3].copy_from_slice(&palette[level].to_array()[..3]);
+    }
+    std::sync::Arc::new(icon)
+}
+
 pub fn surface_base_color(theme: SurfaceTheme, custom_rgb: [u8; 3]) -> Color32 {
     match theme {
         SurfaceTheme::Obsidian => BG_BASE,

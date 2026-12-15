@@ -3,7 +3,8 @@
 </p>
 
 <p align="center">
-  A native WireGuard client for <strong>Mullvad</strong>, <strong>Private Internet Access</strong> and <strong>Proton VPN</strong>.
+  One native WireGuard client for <strong>Mullvad</strong>, <strong>Private Internet Access</strong> and <strong>Proton VPN</strong>.<br>
+  Bring your own accounts, compare server latency and choose which traffic uses the VPN.
 </p>
 
 <p align="center">
@@ -15,17 +16,15 @@
   <a href="https://github.com/ihasedich/Relay/releases/latest"><strong>Download</strong></a> &nbsp;·&nbsp;
   <a href="#install">Install</a> &nbsp;·&nbsp;
   <a href="#first-connection">First connection</a> &nbsp;·&nbsp;
-  <a href="#platforms">Platforms</a> &nbsp;·&nbsp;
+  <a href="#build-from-source">Build from source</a> &nbsp;·&nbsp;
   <a href="#cli">CLI</a>
 </p>
 
 <p align="center">
-  <img src="assets/providers.png" width="36%" alt="Choose your VPN: Mullvad, Private Internet Access or Proton VPN">
+  <a href="assets/providers.png"><img src="assets/providers.png" width="40%" alt="Provider selection in Violet: Mullvad, Private Internet Access and Proton VPN"></a>
   &nbsp;&nbsp;
-  <img src="assets/servers.png" width="36%" alt="Server browser showing live latency and individual servers in Albania">
+  <a href="assets/servers.png"><img src="assets/servers.png" width="40%" alt="Server browser in Emerald with measured latency and individual server choices"></a>
 </p>
-
-Use your existing VPN accounts in one app. Search by location, compare live ping times across providers or let Relay connect to the fastest server.
 
 ## Install
 
@@ -48,9 +47,34 @@ sudo install -Dm644 relay.svg /usr/local/share/icons/hicolor/scalable/apps/relay
 relay
 ```
 
-On all platforms, open **Settings → General → Background daemon**, select **Install** and approve the administrator prompt.
+## First connection
 
-### Build from source
+1. **Install the background service.** Open **Settings → General → Background daemon**, choose **Install** and approve the administrator prompt. Run the app itself as your normal user.
+2. **Choose your VPN** and sign in. Add another provider under **Settings → Accounts**.
+3. **Pick a location** in **Servers** and press **Connect**, or choose **Fastest** on the VPN screen.
+4. **Look for the closed lock** in the center of the VPN screen. The button below changes to **Disconnect**. If the telemetry card is enabled, **Exit IP** is the public address sites see through the VPN and **Tunnel IP** is the private address assigned to your device.
+
+| To change… | Go to |
+| --- | --- |
+| Kill switch or auto-connect | **Settings → General** |
+| Apps or IP ranges that bypass the VPN | **Split** |
+| Background, accent color, title bar or motion | **Settings → Appearance** |
+| IP addresses, transfer rates or split status shown on the dashboard | **Settings → Appearance → Telemetry card** |
+| Account details | **Settings → Accounts** |
+
+The lock logo in the header and provider picker follows your accent color. It’s the **center button** on the VPN screen that shows connection state.
+
+## Platforms
+
+| System | Tunnel | Background service | Kill switch |
+| --- | --- | --- | --- |
+| Linux | Kernel WireGuard | `systemd` | `nftables` |
+| macOS | `wireguard-go` | `launchd` | `pfctl` |
+| Windows | WireGuard for Windows | Task Scheduler | Windows Firewall |
+
+All three platforms support split tunneling by IP address or CIDR range. Linux also supports per-app exclusions through cgroups.
+
+## Build from source
 
 **Building from source requires Git and stable Rust with Cargo.** Open your platform below for the prerequisites and build commands. If you already manage Rust with `rustup`, run `rustup update stable` and skip the package manager’s Rust install.
 
@@ -145,29 +169,6 @@ cargo build --release --locked --bin relay
 In Relay, open **Settings → General → Background daemon**, select **Install** and approve the administrator prompt.
 
 </details>
-
-## First connection
-
-1. **Sign in** with your VPN provider. Add other accounts later in **Settings → Accounts**.
-2. **Choose a server.** Select **Fastest** on the VPN screen, or open **Servers** and use the arrows to browse cities and individual servers.
-3. **Check the connection.** When the status reads **Secured**, **Exit IP** is the address websites see for traffic routed through the VPN. **Tunnel IP** is your private WireGuard address, not your ISP address.
-
-| Task | Where to find it |
-| --- | --- |
-| Enable the kill switch or auto-connect | **Settings → General** |
-| Choose what bypasses the VPN | **Split** |
-| Hide IPs, reduce motion or change the theme | **Settings → Appearance** |
-| Diagnose a failed connection | **Settings → General → Logs** |
-
-## Platforms
-
-| System | Tunnel | Background service | Kill switch |
-| --- | --- | --- | --- |
-| Linux | Kernel WireGuard | `systemd` | `nftables` |
-| macOS | `wireguard-go` | `launchd` | `pfctl` |
-| Windows | WireGuard for Windows | Task Scheduler | Windows Firewall |
-
-All three platforms support split tunneling by IP address or CIDR range. Linux also supports per-app exclusions through cgroups.
 
 ## CLI
 

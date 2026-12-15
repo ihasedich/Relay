@@ -600,6 +600,10 @@ fn render_appearance_tab(
 
     ui.add_space(10.0);
 
+    if app.accent() != accent {
+        app.refresh_logo(ui.ctx());
+    }
+
     // 2. Dashboard telemetry card — master toggle + smoothly revealed wrapping chips
     card_frame().show(ui, |ui| {
         ui.set_width(inner_w);

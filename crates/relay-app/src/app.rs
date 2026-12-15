@@ -54,6 +54,13 @@ pub enum ConnectionState {
     },
 }
 
+const LOGO_OPTIONS: egui::TextureOptions =
+    egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+
+fn logo_image(icon: &egui::IconData) -> egui::ColorImage {
+    egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba)
+}
+
 pub struct RelayApp {
     logo: egui::TextureHandle,
     pub screen: Screen,
@@ -141,11 +148,7 @@ impl RelayApp {
         icon: &egui::IconData,
     ) -> Self {
         apply_obsidian_theme(&cc.egui_ctx);
-        let logo = cc.egui_ctx.load_texture(
-            "Relay",
-            egui::ColorImage::from(icon),
-            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
-        );
+        let logo = cc.egui_ctx.load_texture("Relay", logo_image(icon), LOGO_OPTIONS);
 
         let mv_add_open = persisted.mullvad_accounts.is_empty();
         let pia_add_open = persisted.pia_accounts.is_empty();
@@ -1048,6 +1051,12 @@ impl RelayApp {
                 self.navigate(Screen::Dashboard);
             }
         }
+    }
+
+    pub(crate) fn refresh_logo(&mut self, ctx: &egui::Context) {
+        let icon = theme::logo_icon(&self.persisted.settings);
+        self.logo.set(logo_image(&icon), LOGO_OPTIONS);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(icon)));
     }
 
     pub(crate) fn paint_logo(&self, painter: &egui::Painter, center: Pos2, size: f32) {
