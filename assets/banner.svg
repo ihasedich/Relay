@@ -1,104 +1,71 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="Relay — Native WireGuard Client for Mullvad, PIA, and Proton VPN">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 1080 226" width="1080" height="226" role="img" aria-labelledby="title">
+  <title id="title">Relay</title>
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#090A0D"/>
-      <stop offset="55%" stop-color="#0D1017"/>
-      <stop offset="100%" stop-color="#090B0F"/>
-    </linearGradient>
-
-    <radialGradient id="emeraldGlow" cx="26%" cy="50%" r="42%">
-      <stop offset="0%" stop-color="#2CC873" stop-opacity="0.22"/>
-      <stop offset="45%" stop-color="#2CC873" stop-opacity="0.06"/>
-      <stop offset="100%" stop-color="#2CC873" stop-opacity="0"/>
+    <clipPath id="frame"><rect width="1080" height="226" rx="22"/></clipPath>
+    <radialGradient id="aurora" cx="33%" cy="50%" r="58%">
+      <stop stop-color="#103d31"/>
+      <stop offset=".42" stop-color="#0c1a20"/>
+      <stop offset="1" stop-color="#0a0e17"/>
     </radialGradient>
-
-    <radialGradient id="violetGlow" cx="78%" cy="48%" r="44%">
-      <stop offset="0%" stop-color="#8A6EFF" stop-opacity="0.16"/>
-      <stop offset="50%" stop-color="#449CF8" stop-opacity="0.05"/>
-      <stop offset="100%" stop-color="#090A0D" stop-opacity="0"/>
-    </radialGradient>
-
-    <linearGradient id="shieldStroke" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#42D282"/>
-      <stop offset="100%" stop-color="#249E5B"/>
+    <linearGradient id="emerald" x2=".36" y2="1">
+      <stop stop-color="#95ffce"/>
+      <stop offset=".48" stop-color="#40e89a"/>
+      <stop offset="1" stop-color="#15ae75"/>
     </linearGradient>
-
-    <linearGradient id="shieldFill" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#2CC873" stop-opacity="0.28"/>
-      <stop offset="100%" stop-color="#2CC873" stop-opacity="0.06"/>
-    </linearGradient>
-
-    <pattern id="dots" x="0" y="0" width="28" height="28" patternUnits="userSpaceOnUse">
-      <circle cx="14" cy="14" r="1.05" fill="#5C6888" fill-opacity="0.22"/>
+    <pattern id="grid" width="22" height="22" patternUnits="userSpaceOnUse">
+      <circle cx="11" cy="11" r="1" fill="#9ac8d0" opacity=".13"/>
     </pattern>
-
-    <radialGradient id="dotMaskGrad" cx="30%" cy="50%" r="60%">
-      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.9"/>
-      <stop offset="65%" stop-color="#ffffff" stop-opacity="0.45"/>
-      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
-    </radialGradient>
-    <mask id="dotMask">
-      <rect width="1200" height="340" fill="url(#dotMaskGrad)"/>
-    </mask>
-
-    <clipPath id="frameClip">
-      <rect x="0.5" y="0.5" width="1199" height="339" rx="18"/>
-    </clipPath>
+    <path id="contour" d="M-30 14C96 27 47 120 156 112S234 233 352 251"/>
+    <g id="terrain" fill="none" stroke="currentColor" stroke-width="1.25">
+      <use xlink:href="#contour" x="-192"/>
+      <use xlink:href="#contour" x="-168"/>
+      <use xlink:href="#contour" x="-144"/>
+      <use xlink:href="#contour" x="-120"/>
+      <use xlink:href="#contour" x="-96"/>
+      <use xlink:href="#contour" x="-72"/>
+      <use xlink:href="#contour" x="-48"/>
+      <use xlink:href="#contour" x="-24"/>
+      <use xlink:href="#contour"/>
+      <use xlink:href="#contour" x="24" opacity=".8"/>
+      <use xlink:href="#contour" x="48" opacity=".6"/>
+      <use xlink:href="#contour" x="72" opacity=".4"/>
+      <use xlink:href="#contour" x="96" opacity=".2"/>
+    </g>
+    <g id="node" fill="currentColor">
+      <circle r="15" opacity=".12"/>
+      <circle r="9" opacity=".24"/>
+      <circle r="4.5"/>
+    </g>
   </defs>
 
-  <g clip-path="url(#frameClip)">
-    <rect width="1200" height="340" fill="url(#bg)"/>
-    <rect width="1200" height="340" fill="url(#dots)" mask="url(#dotMask)"/>
-    <rect width="1200" height="340" fill="url(#emeraldGlow)"/>
-    <rect width="1200" height="340" fill="url(#violetGlow)"/>
+  <g clip-path="url(#frame)">
+    <rect width="1080" height="226" fill="url(#aurora)"/>
+    <rect width="1080" height="226" fill="url(#grid)"/>
+    <use xlink:href="#terrain" color="#45e69a" opacity=".23"/>
+    <use xlink:href="#terrain" color="#7da6ff" opacity=".25" transform="translate(1080 226) rotate(180)"/>
+    <g fill="none" stroke-width="2">
+      <path d="M-20 177C65 177 88 60 196 60S239 7 284 -25" stroke="#58efae" opacity=".7"/>
+      <path d="M806 246C845 173 890 161 937 161S1010 42 1100 42" stroke="#8eb0ff" opacity=".7"/>
+    </g>
+    <use xlink:href="#node" x="196" y="60" color="#70fabe"/>
+    <use xlink:href="#node" x="937" y="161" color="#9cb8ff"/>
 
-    <!-- Centered hairline radar rings around the Relay emblem (290, 170) -->
-    <g transform="translate(290, 170)" fill="none">
-      <circle r="76" stroke="#2CC873" stroke-opacity="0.24" stroke-width="1"/>
-      <circle r="134" stroke="#2CC873" stroke-opacity="0.15" stroke-width="1"/>
-      <circle r="204" stroke="#2CC873" stroke-opacity="0.09" stroke-width="1"/>
-      <circle r="286" stroke="#5C6888" stroke-opacity="0.08" stroke-width="1"/>
-
-      <line x1="129" y1="0" x2="139" y2="0" stroke="#2CC873" stroke-opacity="0.48" stroke-width="1.2"/>
-      <line x1="-139" y1="0" x2="-129" y2="0" stroke="#2CC873" stroke-opacity="0.48" stroke-width="1.2"/>
-      <line x1="0" y1="129" x2="0" y2="139" stroke="#2CC873" stroke-opacity="0.48" stroke-width="1.2"/>
-      <line x1="0" y1="-139" x2="0" y2="-129" stroke="#2CC873" stroke-opacity="0.48" stroke-width="1.2"/>
-
-      <circle r="52" stroke="#2CC873" stroke-opacity="0.55" stroke-width="1.5"/>
-      <circle r="37" fill="#141822" stroke="#2CC873" stroke-opacity="0.45" stroke-width="1.2"/>
-      <polygon
-        points="0,-20 16,-11.5 14,5 0,20 -14,5 -16,-11.5"
-        fill="url(#shieldFill)"
-        stroke="url(#shieldStroke)"
-        stroke-width="2.2"
-        stroke-linejoin="round"/>
+    <!-- Shield and relay path -->
+    <g transform="translate(371 113)">
+      <path fill="url(#emerald)" d="M-5-67Q0-69 5-67L53-46Q59-43 58-36L53 3Q49 36 6 66Q0 70-6 66Q-49 36-53 3L-58-36Q-59-43-53-46Z"/>
+      <path fill="#093b30" opacity=".18" d="M0 68L0 19L57-42L53 3Q49 36 6 66Q3 68 0 68Z"/>
+      <path d="M-19 20V-24H7A15 15 0 0 1 7 6H2L19 24" stroke="#08251f" stroke-width="11" fill="none" stroke-linejoin="round"/>
+      <circle cx="-19" cy="20" r="9" fill="#08251f"/>
+      <circle cx="19" cy="24" r="9" fill="#08251f"/>
     </g>
 
-    <!-- Right-side typography block -->
-    <g transform="translate(410, 118)">
-      <!-- Provider status pills -->
-      <g>
-        <rect x="0" y="-28" width="90" height="22" rx="6" fill="#282113" stroke="#E6B654" stroke-opacity="0.45" stroke-width="1"/>
-        <circle cx="14" cy="-17" r="3.2" fill="#E6B654"/>
-        <text x="24" y="-13" fill="#E6B654" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="11" font-weight="600">Mullvad</text>
-
-        <rect x="98" y="-28" width="60" height="22" rx="6" fill="#11281D" stroke="#42D282" stroke-opacity="0.45" stroke-width="1"/>
-        <circle cx="112" cy="-17" r="3.2" fill="#42D282"/>
-        <text x="122" y="-13" fill="#42D282" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="11" font-weight="600">PIA</text>
-
-        <rect x="166" y="-28" width="84" height="22" rx="6" fill="#1E1636" stroke="#8A6EFF" stroke-opacity="0.5" stroke-width="1"/>
-        <circle cx="180" cy="-17" r="3.2" fill="#8A6EFF"/>
-        <text x="190" y="-13" fill="#8A6EFF" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="11" font-weight="600">Proton</text>
-
-        <rect x="258" y="-28" width="166" height="22" rx="6" fill="#151822" stroke="#343B50" stroke-width="1"/>
-        <text x="341" y="-13" text-anchor="middle" fill="#949CB2" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="11" font-weight="500">Linux · macOS · Windows</text>
-      </g>
-
-      <text x="0" y="54" fill="#F2F4F8" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="68" font-weight="700" letter-spacing="-2.2">Relay</text>
-      <text x="2" y="92" fill="#949CB2" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', sans-serif" font-size="19" font-weight="400">Native WireGuard client for Mullvad, PIA, and Proton VPN.</text>
-      <text x="2" y="124" fill="#5C6378" font-family="'JetBrains Mono', 'Fira Code', ui-monospace, monospace" font-size="12.5">rust · netlink / wireguard-go / wireguardnt · split tunneling · zero-prompt daemon</text>
+    <!-- Outlined lettering keeps the wordmark independent of installed fonts. -->
+    <g fill="#f2f8f6" fill-rule="evenodd" transform="translate(459 68)">
+      <path d="M0 0H35C55 0 67 11 67 28C67 40 61 49 50 53L71 85H49L31 56H19V85H0ZM19 16V41H34C43 41 48 36 48 28C48 20 43 16 34 16Z"/>
+      <path d="M135 58H91C92 68 98 73 107 73Q117 73 124 66L134 76Q124 87 106 87C85 87 73 74 73 54C73 34 86 20 105 20C125 20 136 34 135 58ZM91 47H118Q117 34 105 34Q94 34 91 47Z"/>
+      <path d="M145-3H163V85H145Z"/>
+      <path d="M176 28Q187 20 204 20C222 20 232 29 232 46V85H215V78Q208 87 195 87C182 87 173 79 173 67C173 53 184 46 201 46H214V45Q214 35 201 35Q191 35 181 41ZM214 58H203Q191 58 191 66Q191 73 201 73Q214 73 214 61Z"/>
+      <path d="M237 22H257L272 64L286 22H305L279 89C273 105 266 111 252 111Q245 111 239 108L243 94Q247 96 251 96Q259 96 262 86Z"/>
     </g>
   </g>
-
-  <rect x="0.75" y="0.75" width="1198.5" height="338.5" rx="18" fill="none" stroke="#1F2330" stroke-width="1.5"/>
 </svg>
