@@ -112,40 +112,6 @@ fn paint_tile(
     p.add(Shape::mesh(outline));
 }
 
-// Blend into the actual panel color, including during a surface-theme transition.
-// Anchor the quiet area to the labels, not the screen center: opening the tunnel
-// card moves the power button and text up together.
-pub(super) fn paint_map_fade(p: &Painter, rect: Rect, label_y: f32, surface: Color32, scale: f32) {
-    let mut mesh = Mesh::default();
-    let edge = (rect.height() * 0.24).min(180.0 * scale);
-    let half_width = (rect.width() * 0.48).min(270.0 * scale);
-    let smooth = |t: f32| {
-        let t = t.clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
-    const N: u32 = 24;
-    mesh.vertices.reserve(((N + 1) * (N + 1)) as usize);
-    mesh.indices.reserve((N * N * 6) as usize);
-    for row in 0..=N {
-        let y = egui::lerp(rect.y_range(), row as f32 / N as f32);
-        let rim = smooth((y - rect.top()).min(rect.bottom() - y) / edge);
-        let dy = (y - label_y) / (118.0 * scale);
-        for col in 0..=N {
-            let x = egui::lerp(rect.x_range(), col as f32 / N as f32);
-            let dx = (x - rect.center().x) / half_width;
-            let labels = smooth(1.0 - dx * dx - dy * dy);
-            let opacity = 1.0 - rim * (1.0 - 0.58 * labels);
-            let i = mesh.vertices.len() as u32;
-            mesh.colored_vertex(Pos2::new(x, y), surface.gamma_multiply(opacity));
-            if row > 0 && col > 0 {
-                mesh.add_triangle(i - N - 2, i - N - 1, i);
-                mesh.add_triangle(i - N - 2, i, i - 1);
-            }
-        }
-    }
-    p.add(Shape::mesh(mesh));
-}
-
 pub(super) fn paint(
     p: &Painter,
     rect: Rect,

@@ -22,7 +22,7 @@ struct PendingLimitSnapshot {
 
 const PROVIDERS: [Provider; 3] = [Provider::Mullvad, Provider::Pia, Provider::Proton];
 
-pub fn render_setup(app: &mut RelayApp, ui: &mut Ui) {
+pub fn render_setup(app: &mut RelayApp, ui: &mut Ui, surface: Color32) {
     let servers = app.screen == Screen::Locations;
     let accent = app.accent();
     let width = (ui.available_width() - 40.0).min(390.0);
@@ -39,11 +39,11 @@ pub fn render_setup(app: &mut RelayApp, ui: &mut Ui) {
         theme::Background {
             effects: app.persisted.settings.background_effects,
             accent,
-            surface: app.surface_base(),
+            surface,
             connected: false,
             relay_coords: None,
             zoom: 0.0,
-        }.paint(painter, art, center, app.persisted.settings.background_style, 1.0, center.y);
+        }.paint(painter, art, center, app.persisted.settings.background_style, 1.0);
         for (radius, alpha) in [(58.0, 44), (44.0, 95)] {
             painter.circle_stroke(center, radius, Stroke::new(1.0_f32, with_alpha(accent, alpha)));
         }

@@ -6,7 +6,7 @@ mod worker;
 
 use anyhow::Result;
 use app::RelayApp;
-use relay_core::{MullvadClient, PiaClient, ServerCatalog};
+use relay_core::{MullvadClient, PiaClient, ServerCatalog, StateStore};
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
@@ -86,10 +86,16 @@ fn main() -> Result<()> {
         });
     }
 
+    let store = StateStore::default_location().unwrap_or_else(|_| {
+        StateStore::at_path(std::env::temp_dir().join("relay-state.json"))
+    });
+    let persisted = store.load().unwrap_or_default();
+
     // Compact portrait default (360 x 630), freely resizable & centered at any width
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Relay")
+            .with_decorations(!persisted.settings.hide_title_bar)
             .with_inner_size([360.0, 630.0])
             .with_min_inner_size([320.0, 520.0])
             .with_resizable(true),
@@ -99,7 +105,7 @@ fn main() -> Result<()> {
     eframe::run_native(
         "Relay",
         native_options,
-        Box::new(|cc| Ok(Box::new(RelayApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(RelayApp::new(cc, store, persisted)))),
     )
     .map_err(|e| anyhow::anyhow!("GUI error: {e}"))?;
 

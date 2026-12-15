@@ -64,12 +64,12 @@ pub fn surface_base_color(theme: SurfaceTheme, custom_rgb: [u8; 3]) -> Color32 {
     }
 }
 
-pub fn surface_header_color(base: Color32) -> Color32 {
-    Color32::from_rgb(
-        base.r().saturating_add(4),
-        base.g().saturating_add(5),
-        base.b().saturating_add(7),
-    )
+pub fn flat_surface(base: Color32, accent: Color32, fill: FlatFill) -> Color32 {
+    match fill {
+        FlatFill::Surface => base,
+        FlatFill::Black => Color32::BLACK,
+        FlatFill::Tinted => lerp_color(base, accent, 0.12),
+    }
 }
 
 /// Picks crisp dark or light foreground text automatically for any preset or custom accent color.
@@ -1007,28 +1007,49 @@ impl Background {
         center: Pos2,
         style: BackgroundStyle,
         scale: f32,
-        label_y: f32,
     ) {
         let p = &painter.with_clip_rect(rect);
         match style {
-            BackgroundStyle::PureObsidian => {
-                let fill = match self.effects.flat_fill {
-                    FlatFill::Surface => return,
-                    FlatFill::Black => Color32::BLACK,
-                    FlatFill::Tinted => lerp_color(self.surface, self.accent, 0.12),
-                };
-                p.rect_filled(rect, if scale < 1.0 { 3 } else { 0 }, fill);
-            }
+            BackgroundStyle::PureObsidian => return,
             BackgroundStyle::AmbientMesh => paint_ambient_mesh(p, rect, center, self),
             BackgroundStyle::TopoGrid => paint_topo_grid(p, rect, center, self, scale),
             BackgroundStyle::WorldMap => {
                 map::paint(p, rect, center, self.relay_coords, self.zoom, self.accent);
-                if self.relay_coords.is_some() {
-                    map::paint_map_fade(p, rect, label_y, self.surface, scale);
+                if self.relay_coords.is_none() {
+                    return;
                 }
             }
         }
+        let edge = if style == BackgroundStyle::WorldMap {
+            (rect.height() * 0.24).min(180.0 * scale)
+        } else {
+            (rect.height() * 0.125).min(72.0 * scale)
+        };
+        paint_background_fade(p, rect, edge, self.surface);
     }
+}
+
+// Fade the artwork into the same surface used under the navigation and controls.
+fn paint_background_fade(painter: &egui::Painter, rect: Rect, edge: f32, surface: Color32) {
+    const STEPS: u32 = 8;
+    let mut mesh = egui::Mesh::default();
+    mesh.vertices.reserve((4 * (STEPS + 1)) as usize);
+    mesh.indices.reserve((12 * STEPS) as usize);
+    for (start, delta) in [(rect.top(), edge), (rect.bottom(), -edge)] {
+        for step in 0..=STEPS {
+            let t = step as f32 / STEPS as f32;
+            let y = start + delta * t;
+            let color = surface.gamma_multiply(1.0 - t * t * (3.0 - 2.0 * t));
+            let i = mesh.vertices.len() as u32;
+            mesh.colored_vertex(Pos2::new(rect.left(), y), color);
+            mesh.colored_vertex(Pos2::new(rect.right(), y), color);
+            if step > 0 {
+                mesh.add_triangle(i - 2, i - 1, i);
+                mesh.add_triangle(i, i - 1, i + 1);
+            }
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
 }
 
 fn paint_ambient_mesh(painter: &egui::Painter, rect: Rect, shield_center: Pos2, bg: Background) {
@@ -1524,7 +1545,7 @@ fn paint_vertical_gradient_disc(
 /// Focal button scaled to the current dashboard layout:
 /// 1. Smooth GPU radial aura
 /// 2. Crisp dark obsidian disc (`r = 36px`) + clean outer state ring (`r = 43px`)
-/// 3. Single bold centered glyph (power icon / 3-dot pulse / illuminated checkmark)
+/// 3. Single bold centered glyph (power icon / 3-dot pulse / closed lock)
 #[allow(clippy::too_many_arguments)]
 pub fn paint_shield_emblem_animated(
     painter: &egui::Painter,
@@ -1664,19 +1685,23 @@ pub fn paint_shield_emblem_animated(
 
     // Layer 3: ONE bold, razor-crisp centered icon (zero icon-inside-icon)
     if connected {
-        let s = scale;
-        let p0 = Pos2::new(center.x - 9.2 * s, center.y + 0.5 * s);
-        let p1 = Pos2::new(center.x - 2.4 * s, center.y + 7.2 * s);
-        let p2 = Pos2::new(center.x + 10.0 * s, center.y - 6.6 * s);
-        let sw = 2.7 * s;
-        let chk = Stroke::new(sw, Color32::WHITE);
-        painter.line_segment([p0, p1], chk);
-        painter.line_segment([p1, p2], chk);
-        // Rounded stroke ends & clean miter cap at the vertex
-        let cap_r = sw * 0.48;
-        painter.circle_filled(p0, cap_r, Color32::WHITE);
-        painter.circle_filled(p1, cap_r, Color32::WHITE);
-        painter.circle_filled(p2, cap_r, Color32::WHITE);
+        let stroke = Stroke::new(2.2 * scale, Color32::WHITE);
+        let body = Rect::from_center_size(
+            center + Vec2::new(0.0, 4.0) * scale,
+            Vec2::new(20.0, 15.0) * scale,
+        );
+        let mut shackle = Vec::with_capacity(19);
+        shackle.push(body.center_top() - Vec2::new(6.2 * scale, 0.0));
+        for i in 0..=16 {
+            let angle = PI + PI * i as f32 / 16.0;
+            shackle.push(center + Vec2::new(6.2 * angle.cos(), -6.0 + 6.2 * angle.sin()) * scale);
+        }
+        shackle.push(body.center_top() + Vec2::new(6.2 * scale, 0.0));
+        painter.add(egui::Shape::line(shackle, stroke));
+        painter.rect_stroke(body, (3.0 * scale).round() as u8, stroke, StrokeKind::Middle);
+        let key = body.center() - Vec2::new(0.0, scale);
+        painter.circle_filled(key, 1.8 * scale, Color32::WHITE);
+        painter.line_segment([key, key + Vec2::new(0.0, 3.5 * scale)], stroke);
     } else if connecting {
         for idx in 0..3 {
             let phase = ((time * 4.2 - idx as f64 * 0.72).sin() as f32) * 0.5 + 0.5;

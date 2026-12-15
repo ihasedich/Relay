@@ -534,6 +534,8 @@ pub struct TunnelCardConfig {
     pub show_uptime: bool,
     #[serde(default = "default_true")]
     pub show_handshake: bool,
+    #[serde(default = "default_true")]
+    pub show_split_status: bool,
 }
 
 impl Default for TunnelCardConfig {
@@ -547,6 +549,7 @@ impl Default for TunnelCardConfig {
             show_totals: true,
             show_uptime: true,
             show_handshake: true,
+            show_split_status: true,
         }
     }
 }
@@ -581,6 +584,8 @@ pub struct AppSettings {
     pub hide_ips: bool,
     #[serde(default)]
     pub reduce_motion: bool,
+    #[serde(default)]
+    pub hide_title_bar: bool,
     #[serde(default)]
     pub background_style: BackgroundStyle,
     #[serde(default)]
@@ -641,6 +646,7 @@ impl Default for AppSettings {
             mullvad_wg_port: 51820,
             hide_ips: false,
             reduce_motion: false,
+            hide_title_bar: false,
             background_style: BackgroundStyle::WorldMap,
             background_effects: BackgroundEffects::default(),
             surface_theme: SurfaceTheme::Obsidian,

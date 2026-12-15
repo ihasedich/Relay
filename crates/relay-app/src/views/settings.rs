@@ -420,6 +420,11 @@ fn render_appearance_tab(
             &mut app.persisted.settings.reduce_motion,
             accent,
         );
+        let hidden = &mut app.persisted.settings.hide_title_bar;
+        if clean_toggle_row(ui, inner_w, "Hide title bar", hidden, accent) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Decorations(!*hidden));
+            changed = true;
+        }
 
         ui.add_space(10.0);
         ui.label(
@@ -465,8 +470,13 @@ fn render_appearance_tab(
                     let center = scene.center_top() + Vec2::new(
                         0.0, (layout.top_pad + layout.diameter * 0.5) * scale,
                     );
-                    p.rect_filled(preview, 3, background.surface);
-                    background.paint(p, scene, center, style, scale, scene.top() + layout.label_y * scale);
+                    let fill = if style == BackgroundStyle::PureObsidian {
+                        theme::flat_surface(background.surface, accent, background.effects.flat_fill)
+                    } else {
+                        background.surface
+                    };
+                    p.rect_filled(preview, 3, fill);
+                    background.paint(p, scene, center, style, scale);
                 });
                 if response.clicked() {
                     app.persisted.settings.background_style = style;
@@ -624,6 +634,8 @@ fn render_appearance_tab(
                     changed |=
                         theme::toggle_chip(ui, "Handshake", &mut tc.show_handshake, accent)
                             .changed();
+                    changed |= theme::toggle_chip(ui, "Split status", &mut tc.show_split_status, accent)
+                        .changed();
                 });
             },
         );

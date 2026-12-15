@@ -1,7 +1,7 @@
 use crate::desktop_apps::{scan_installed_apps, spawn_user_app, InstalledApp};
 use crate::theme::{
     self, apply_obsidian_theme, lerp_color, paint_close_icon, paint_shield_icon, ACCENT_SECURED,
-    ACCENT_SECURED_BG, ACCENT_UNSECURED, ACCENT_UNSECURED_BG, BG_CARD_ALT, BORDER_SUBTLE,
+    ACCENT_SECURED_BG, ACCENT_UNSECURED, ACCENT_UNSECURED_BG, BG_CARD_ALT,
     TEXT_PRIMARY, TEXT_SECONDARY,
 };
 use crate::views::{accounts, dashboard, locations, settings, split_tunnel};
@@ -133,13 +133,9 @@ pub struct RelayApp {
 }
 
 impl RelayApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, store: StateStore, persisted: PersistedState) -> Self {
         apply_obsidian_theme(&cc.egui_ctx);
 
-        let store = StateStore::default_location().unwrap_or_else(|_| {
-            StateStore::at_path(std::env::temp_dir().join("relay-state.json"))
-        });
-        let persisted = store.load().unwrap_or_default();
         let mv_add_open = persisted.mullvad_accounts.is_empty();
         let pia_add_open = persisted.pia_accounts.is_empty();
         let proton_add_open = persisted.proton_accounts.is_empty();
@@ -1046,12 +1042,16 @@ impl RelayApp {
         let accent = self.accent();
         let (header, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), 56.0), Sense::hover());
+        if self.persisted.settings.hide_title_bar {
+            let drag = ui.interact(header.shrink(5.0), ui.id().with("window_drag"), Sense::click_and_drag());
+            if drag.double_clicked() {
+                let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            } else if drag.drag_started_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.primary_down()) {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        }
         let painter = ui.painter();
-        painter.line_segment(
-            [header.left_bottom(), header.right_bottom()],
-            Stroke::new(1.0_f32, BORDER_SUBTLE),
-        );
-
         let brand = Rect::from_center_size(
             Pos2::new(header.left() + 43.0, header.center().y),
             Vec2::new(68.0, 36.0),
@@ -1076,7 +1076,7 @@ impl RelayApp {
             TEXT_PRIMARY,
         );
 
-        let nav_width = (header.width() - 94.0).min(344.0);
+        let nav_width = (header.right() - brand.right() - 17.0).min(344.0);
         let nav = Rect::from_center_size(
             header.right_center() - Vec2::new(10.0 + nav_width * 0.5, 0.0),
             Vec2::new(nav_width, 36.0),
@@ -1250,13 +1250,22 @@ impl eframe::App for RelayApp {
             ctx.style_mut(|style| style.animation_time = duration);
         }
 
-        let target_base = self.surface_base();
+        let settings = &self.persisted.settings;
+        let mut target_base = self.surface_base();
+        if self.screen == Screen::Dashboard
+            && settings.background_style == relay_core::BackgroundStyle::PureObsidian
+        {
+            target_base = theme::flat_surface(
+                target_base,
+                self.accent(),
+                settings.background_effects.flat_fill,
+            );
+        }
         let bg_base = theme::smooth_color(ctx, egui::Id::new("app_surface_base"), target_base, 0.22);
-        let bg_header = theme::surface_header_color(bg_base);
+        let surface = egui::Frame::new().fill(bg_base);
 
-        // Top Header Panel
         egui::TopBottomPanel::top("top_header")
-            .frame(egui::Frame::new().fill(bg_header))
+            .frame(surface)
             .show_separator_line(false)
             .show(ctx, |ui| {
                 self.render_top_header(ui);
@@ -1268,7 +1277,7 @@ impl eframe::App for RelayApp {
         let screen = self.screen;
         if screen == Screen::Dashboard && !setup {
             egui::TopBottomPanel::bottom("dashboard_dock")
-                .frame(egui::Frame::new().fill(bg_base))
+                .frame(surface)
                 .show_separator_line(false)
                 .show(ctx, |ui| {
                     dashboard::render_dashboard_dock(self, ui);
@@ -1276,14 +1285,14 @@ impl eframe::App for RelayApp {
         }
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(bg_base))
+            .frame(surface)
             .show(ctx, |ui| {
                 let bounds = ui.max_rect();
                 ui.push_id(screen as u8, |ui| match screen {
-                    Screen::Dashboard if setup => accounts::render_setup(self, ui),
+                    Screen::Dashboard if setup => accounts::render_setup(self, ui, bg_base),
                     Screen::Dashboard => dashboard::render_dashboard_hero(self, ui, bg_base),
                     Screen::Locations if !self.persisted.has_any_account() => {
-                        accounts::render_setup(self, ui)
+                        accounts::render_setup(self, ui, bg_base)
                     }
                     Screen::Locations => locations::render_locations(self, ui),
                     Screen::Accounts => accounts::render_accounts(self, ui),
@@ -1292,12 +1301,51 @@ impl eframe::App for RelayApp {
                 });
                 self.render_banner(ui, bounds);
             });
+
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        if self.persisted.settings.hide_title_bar {
+            resize_borderless_window(ctx);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_state();
         self.bridge.send(WorkerCmd::Shutdown);
         std::thread::sleep(Duration::from_millis(220));
+    }
+}
+
+// macOS keeps native resize edges on resizable borderless windows.
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn resize_borderless_window(ctx: &egui::Context) {
+    use egui::{viewport::ResizeDirection as D, CursorIcon as C};
+
+    let Some((pos, screen, pressed)) = ctx.input(|i| {
+        let view = i.viewport();
+        if view.maximized == Some(true) || view.fullscreen == Some(true) {
+            return None;
+        }
+        Some((i.pointer.hover_pos()?, i.screen_rect(), i.pointer.primary_pressed()))
+    }) else {
+        return;
+    };
+    let edge = |v: f32, min: f32, max: f32| {
+        if v < min + 5.0 { -1 } else if v > max - 5.0 { 1 } else { 0 }
+    };
+    let (direction, cursor) = match (edge(pos.x, screen.left(), screen.right()), edge(pos.y, screen.top(), screen.bottom())) {
+        (-1, -1) => (D::NorthWest, C::ResizeNwSe),
+        (1, -1) => (D::NorthEast, C::ResizeNeSw),
+        (-1, 1) => (D::SouthWest, C::ResizeNeSw),
+        (1, 1) => (D::SouthEast, C::ResizeNwSe),
+        (-1, 0) => (D::West, C::ResizeHorizontal),
+        (1, 0) => (D::East, C::ResizeHorizontal),
+        (0, -1) => (D::North, C::ResizeVertical),
+        (0, 1) => (D::South, C::ResizeVertical),
+        _ => return,
+    };
+    ctx.set_cursor_icon(cursor);
+    if pressed {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
     }
 }
 
