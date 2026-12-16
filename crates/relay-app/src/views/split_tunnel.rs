@@ -416,6 +416,9 @@ pub fn render_split_tunnel(app: &mut RelayApp, ui: &mut Ui) {
                             app.installed_apps[i]
                                 .binary_name
                                 .eq_ignore_ascii_case(&raw_query)
+                                || app.installed_apps[i]
+                                    .name
+                                    .eq_ignore_ascii_case(&raw_query)
                         });
                         let already_excluded = app
                             .persisted
