@@ -74,7 +74,7 @@ pub fn logo_icon(settings: &relay_core::AppSettings) -> std::sync::Arc<egui::Ico
     let mut icon = SOURCE.clone();
     for pixel in icon.rgba.as_chunks_mut::<4>().0 {
         // Green and blue are the darkest and lightest channels in the source.
-        let level = (pixel[1] as usize + pixel[2] as usize) / 2;
+        let level = usize::midpoint(pixel[1] as usize, pixel[2] as usize);
         pixel[..3].copy_from_slice(&palette[level].to_array()[..3]);
     }
     std::sync::Arc::new(icon)
@@ -656,7 +656,7 @@ pub fn primary_action_button(
 
 /// Compact dark secondary button with ease-out hover & tactile press feedback.
 pub fn subtle_button(ui: &mut Ui, label: &str, width: Option<f32>) -> Response {
-    let w = width.unwrap_or(ui.available_width());
+    let w = width.unwrap_or_else(|| ui.available_width());
     let desired = Vec2::new(w, 34.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
@@ -1735,11 +1735,11 @@ pub fn paint_shield_emblem_animated(
                 arc_center.y + a.sin() * pr,
             ));
         }
-        let start_pt = pts[0];
-        let end_pt = *pts.last().unwrap();
-        painter.add(egui::Shape::line(pts, Stroke::new(sw, p_col)));
-        painter.circle_filled(start_pt, cap_r, p_col);
-        painter.circle_filled(end_pt, cap_r, p_col);
+        if let (Some(&start_pt), Some(&end_pt)) = (pts.first(), pts.last()) {
+            painter.add(egui::Shape::line(pts, Stroke::new(sw, p_col)));
+            painter.circle_filled(start_pt, cap_r, p_col);
+            painter.circle_filled(end_pt, cap_r, p_col);
+        }
 
         let stem_top = Pos2::new(center.x, arc_center.y - pr - 2.2 * scale);
         let stem_bot = Pos2::new(center.x, arc_center.y - 1.6 * scale);

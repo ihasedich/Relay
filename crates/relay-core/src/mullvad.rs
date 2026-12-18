@@ -116,7 +116,7 @@ enum RegisterDeviceResult {
 impl MullvadClient {
     pub fn new() -> Result<Self> {
         let http = reqwest::Client::builder()
-            .user_agent("Relay/0.1")
+            .user_agent(crate::APP_USER_AGENT)
             .timeout(StdDuration::from_secs(20))
             .build()
             .context("Failed to initialize Mullvad HTTP client")?;
@@ -176,8 +176,7 @@ impl MullvadClient {
     pub async fn ensure_token(&self, account: &mut MullvadAccountState) -> Result<String> {
         let expired = account
             .token_expiry
-            .map(|exp| exp <= Utc::now() + Duration::minutes(5))
-            .unwrap_or(false);
+            .is_some_and(|exp| exp <= Utc::now() + Duration::minutes(5));
         if expired || account.access_token.is_empty() {
             let (token, expiry) = self.authenticate(&account.account_number).await?;
             account.access_token = token;
@@ -300,8 +299,8 @@ impl MullvadClient {
             .context("Failed to decode Mullvad rotated device")?;
         account.wg_private_key = kp.private_key;
         account.wg_public_key = kp.public_key;
-        account.ipv4_address = dev.ipv4_address.clone();
-        account.ipv6_address = dev.ipv6_address.clone();
+        account.ipv4_address.clone_from(&dev.ipv4_address);
+        account.ipv6_address.clone_from(&dev.ipv6_address);
         Ok(dev)
     }
 
@@ -449,9 +448,9 @@ impl MullvadClient {
                 .next()
                 .unwrap_or("XX")
                 .to_ascii_uppercase();
-            let raw_country = loc.map(|l| l.country.as_str()).unwrap_or(&cc);
+            let raw_country = loc.map_or(cc.as_str(), |l| l.country.as_str());
             let country_name = canonical_country_name(&cc, raw_country);
-            let city = loc.map(|l| l.city.clone()).unwrap_or_else(|| r.location.clone());
+            let city = loc.map_or_else(|| r.location.clone(), |l| l.city.clone());
 
             relays.push(Relay {
                 id: format!("mullvad:{}", r.hostname),
@@ -516,7 +515,7 @@ impl MullvadClient {
             address_v4: account.ipv4_address.clone(),
             address_v6: address_v6.clone(),
             dns_servers,
-            mtu: settings.effective_mtu(1360),
+            mtu: settings.effective_mtu(Provider::Mullvad.default_mtu()),
             persistent_keepalive: 15,
             kill_switch: settings.kill_switch,
             allow_lan: settings.allow_lan,

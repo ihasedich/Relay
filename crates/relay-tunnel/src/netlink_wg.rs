@@ -487,22 +487,28 @@ pub fn get_device_stats(ifname: &str) -> Result<WgPeerStats> {
                         for (_, peer_payload) in NlaIter::new(payload) {
                             for (p_attr, p_val) in NlaIter::new(peer_payload) {
                                 match p_attr {
-                                    WGPEER_A_RX_BYTES if p_val.len() >= 8 => {
-                                        stats.rx_bytes = stats.rx_bytes.saturating_add(
-                                            u64::from_ne_bytes(p_val[..8].try_into().unwrap()),
-                                        );
+                                    WGPEER_A_RX_BYTES => {
+                                        if let Some(&bytes) = p_val.first_chunk::<8>() {
+                                            stats.rx_bytes = stats
+                                                .rx_bytes
+                                                .saturating_add(u64::from_ne_bytes(bytes));
+                                        }
                                     }
-                                    WGPEER_A_TX_BYTES if p_val.len() >= 8 => {
-                                        stats.tx_bytes = stats.tx_bytes.saturating_add(
-                                            u64::from_ne_bytes(p_val[..8].try_into().unwrap()),
-                                        );
+                                    WGPEER_A_TX_BYTES => {
+                                        if let Some(&bytes) = p_val.first_chunk::<8>() {
+                                            stats.tx_bytes = stats
+                                                .tx_bytes
+                                                .saturating_add(u64::from_ne_bytes(bytes));
+                                        }
                                     }
-                                    WGPEER_A_LAST_HANDSHAKE_TIME if p_val.len() >= 8 => {
-                                        let tv_sec =
-                                            i64::from_ne_bytes(p_val[..8].try_into().unwrap());
-                                        if tv_sec > 0 {
-                                            stats.last_handshake_epoch_secs =
-                                                stats.last_handshake_epoch_secs.max(tv_sec as u64);
+                                    WGPEER_A_LAST_HANDSHAKE_TIME => {
+                                        if let Some(&bytes) = p_val.first_chunk::<8>() {
+                                            let tv_sec = i64::from_ne_bytes(bytes);
+                                            if tv_sec > 0 {
+                                                stats.last_handshake_epoch_secs = stats
+                                                    .last_handshake_epoch_secs
+                                                    .max(tv_sec as u64);
+                                            }
                                         }
                                     }
                                     _ => {}

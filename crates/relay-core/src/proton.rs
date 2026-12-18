@@ -260,7 +260,7 @@ impl ProtonClient {
         );
 
         let http = reqwest::Client::builder()
-            .user_agent("Relay/0.1")
+            .user_agent(crate::APP_USER_AGENT)
             .default_headers(default_headers)
             .connect_timeout(StdDuration::from_secs(6))
             .timeout(StdDuration::from_secs(15))
@@ -386,8 +386,7 @@ impl ProtonClient {
         let needs_2fa = parsed
             .two_factor
             .as_ref()
-            .map(|t| (t.enabled & 1) != 0)
-            .unwrap_or(false);
+            .is_some_and(|t| (t.enabled & 1) != 0);
 
         if needs_2fa {
             return Ok(ProtonLoginOutcome::NeedsTwoFactor(ProtonPending2Fa {
@@ -728,28 +727,24 @@ impl ProtonClient {
             .ok_or_else(|| anyhow!("Proton relay {} is missing public key", relay.display_label))?;
 
         let mut acc = account.clone();
-        let mut updated = false;
-
-        if acc.x25519_private_key.is_empty() || acc.ed25519_pubkey_pem.is_empty() {
+        let mut updated = if acc.x25519_private_key.is_empty() || acc.ed25519_pubkey_pem.is_empty() {
             let kp = generate_proton_keypair();
             acc.ed25519_seed_b64 = kp.ed25519_seed_b64;
             acc.x25519_private_key = kp.x25519_private_key;
             acc.ed25519_pubkey_pem = kp.ed25519_pubkey_pem;
             acc.certificate_pem = None;
             acc.cert_expires_at = None;
-            updated = true;
-        }
+            true
+        } else {
+            false
+        };
 
         let now = Utc::now().timestamp();
         let cert_needs_refresh = acc
             .certificate_pem
             .as_deref()
-            .map(|c| c.trim().is_empty())
-            .unwrap_or(true)
-            || acc
-                .cert_expires_at
-                .map(|exp| exp <= now + 3600)
-                .unwrap_or(true);
+            .is_none_or(|c| c.trim().is_empty())
+            || acc.cert_expires_at.is_none_or(|exp| exp <= now + 3600);
 
         if cert_needs_refresh {
             let (cert, exp) = match self
@@ -792,7 +787,7 @@ impl ProtonClient {
             address_v4: PROTON_CLIENT_IPV4_CIDR.to_string(),
             address_v6: None,
             dns_servers,
-            mtu: settings.effective_mtu(1360),
+            mtu: settings.effective_mtu(Provider::Proton.default_mtu()),
             persistent_keepalive: 15,
             kill_switch: settings.kill_switch,
             allow_lan: settings.allow_lan,
@@ -871,8 +866,7 @@ fn map_logicals_to_relays(
                 && s.entry_ip.trim().parse::<Ipv4Addr>().is_ok()
                 && s.x25519_public_key
                     .as_deref()
-                    .map(|k| !k.trim().is_empty())
-                    .unwrap_or(false)
+                    .is_some_and(|k| !k.trim().is_empty())
         }) else {
             continue;
         };
@@ -900,8 +894,7 @@ fn map_logicals_to_relays(
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| country_name.clone());
+            .map_or_else(|| country_name.clone(), str::to_string);
 
         let centroid = country_centroid(&cc);
         let latitude = logical

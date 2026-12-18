@@ -1,3 +1,6 @@
+/// Canonical HTTP User-Agent derived from the crate version.
+pub const APP_USER_AGENT: &str = concat!("Relay/", env!("CARGO_PKG_VERSION"));
+
 pub mod catalog;
 pub mod crypto;
 pub mod ip_check;

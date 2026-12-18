@@ -802,7 +802,9 @@ fn expand_simple_vars(input: &str, vars: &std::collections::HashMap<String, Stri
                 continue;
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }

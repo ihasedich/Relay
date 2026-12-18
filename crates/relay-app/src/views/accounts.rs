@@ -173,10 +173,10 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                     .devices
                     .iter()
                     .map(|dev| {
-                        let created = dev
-                            .created
-                            .map(|c| c.format("%Y-%m-%d").to_string())
-                            .unwrap_or_else(|| "Registered".into());
+                        let created = dev.created.map_or_else(
+                            || "Registered".into(),
+                            |c| c.format("%Y-%m-%d").to_string(),
+                        );
                         let meta = format!("{created} · {}", short_key_fingerprint(&dev.pubkey));
                         (dev.id.clone(), dev.name.clone(), meta)
                     })
@@ -807,19 +807,17 @@ fn render_proton_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                                 action_select_idx = Some(idx);
                             }
 
-                            let plan_w = plan_tag
-                                .map(|p| {
-                                    ui.painter()
-                                        .layout_no_wrap(
-                                            p.to_string(),
-                                            FontId::new(9.5, FontFamily::Proportional),
-                                            PROTON_FG,
-                                        )
-                                        .size()
-                                        .x
-                                        + 18.0
-                                })
-                                .unwrap_or(0.0);
+                            let plan_w = plan_tag.map_or(0.0, |p| {
+                                ui.painter()
+                                    .layout_no_wrap(
+                                        p.to_string(),
+                                        FontId::new(9.5, FontFamily::Proportional),
+                                        PROTON_FG,
+                                    )
+                                    .size()
+                                    .x
+                                    + 18.0
+                            });
                             let reserved_w = (if is_active { 46.0 } else { 36.0 }) + 72.0 + plan_w;
                             let user_font = FontId::new(12.0, FontFamily::Proportional);
                             let display_user = truncate_with_ellipsis(

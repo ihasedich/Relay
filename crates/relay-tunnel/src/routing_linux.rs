@@ -4,13 +4,15 @@
 
 use crate::netlink_wg::{configure_wireguard, get_device_stats, WgDeviceParams};
 use crate::protocol::TunnelStats;
+use crate::routing::{is_vpn_internal_dns_v4, parse_excluded_ips};
 use anyhow::{anyhow, Context, Result};
 use relay_core::crypto::decode_wg_key;
 use relay_core::TunnelConfig;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -82,8 +84,7 @@ fn is_systemd_resolved_active() -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 /// Pure helper determining whether `/etc/resolv.conf` actually routes DNS through
@@ -127,13 +128,6 @@ fn uses_systemd_resolved_stub() -> bool {
     uses_systemd_resolved_stub_content(true, symlink_target.as_deref(), &content)
 }
 
-/// Returns true for private/CGNAT DNS addresses used internally by Mullvad (`10.64.0.1`,
-/// `100.64.0.x`), PIA (`10.0.0.242`), and Proton (`10.2.0.1`).
-fn is_vpn_internal_dns_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 10 || (o[0] == 100 && (o[1] & 0xC0) == 64)
-}
-
 fn validate_ifname(ifname: &str) -> Result<()> {
     if ifname.is_empty()
         || ifname.len() > 15
@@ -174,8 +168,7 @@ fn resolve_net_cls_dirs() -> Option<(PathBuf, PathBuf)> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+            .is_ok_and(|s| s.success());
         if mounted && run_root.join("net_cls.classid").exists() {
             return Some((run_root.clone(), run_root.join(SPLIT_CGROUP_NAME)));
         }
@@ -343,36 +336,6 @@ pub fn sync_excluded_binaries(binaries: &[String], pinned_pids: &HashSet<u32>) {
     }
 }
 
-/// Validates and splits user-provided excluded IP / CIDR entries into IPv4 and IPv6 lists.
-fn parse_excluded_ips(entries: &[String]) -> (Vec<String>, Vec<String>) {
-    let mut v4 = Vec::new();
-    let mut v6 = Vec::new();
-    for raw in entries {
-        let s = raw.trim();
-        if s.is_empty() {
-            continue;
-        }
-        if let Some((ip_part, prefix_part)) = s.split_once('/') {
-            if let Ok(prefix) = prefix_part.parse::<u8>() {
-                if let Ok(ip) = ip_part.parse::<Ipv4Addr>() {
-                    if prefix <= 32 {
-                        v4.push(format!("{ip}/{prefix}"));
-                    }
-                } else if let Ok(ip) = ip_part.parse::<Ipv6Addr>() {
-                    if prefix <= 128 {
-                        v6.push(format!("{ip}/{prefix}"));
-                    }
-                }
-            }
-        } else if let Ok(ip) = s.parse::<Ipv4Addr>() {
-            v4.push(ip.to_string());
-        } else if let Ok(ip) = s.parse::<Ipv6Addr>() {
-            v6.push(ip.to_string());
-        }
-    }
-    (v4, v6)
-}
-
 fn delete_rules_at_pref(family: &str, pref: &str) {
     for _ in 0..8 {
         let rc = Command::new("ip")
@@ -380,7 +343,7 @@ fn delete_rules_at_pref(family: &str, pref: &str) {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        if !rc.map(|s| s.success()).unwrap_or(false) {
+        if !rc.is_ok_and(|s| s.success()) {
             break;
         }
     }
@@ -447,7 +410,7 @@ pub fn teardown_tunnel(ifname: &str) {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-            if !rc.map(|s| s.success()).unwrap_or(false) {
+            if !rc.is_ok_and(|s| s.success()) {
                 break;
             }
         }
@@ -457,7 +420,7 @@ pub fn teardown_tunnel(ifname: &str) {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
-            if !rc.map(|s| s.success()).unwrap_or(false) {
+            if !rc.is_ok_and(|s| s.success()) {
                 break;
             }
         }
@@ -742,11 +705,11 @@ pub fn build_nft_ruleset(
     excl_v6: &[String],
     include_quality_hooks: bool,
 ) -> String {
-    let mut ruleset = String::new();
+    let mut ruleset = String::with_capacity(1024);
     // Atomic table replacement (zero kill-switch gap during live split-tunnel updates)
-    ruleset.push_str(&format!("table inet {NFT_TABLE} {{}}\n"));
-    ruleset.push_str(&format!("delete table inet {NFT_TABLE}\n"));
-    ruleset.push_str(&format!("table inet {NFT_TABLE} {{\n"));
+    let _ = writeln!(ruleset, "table inet {NFT_TABLE} {{}}");
+    let _ = writeln!(ruleset, "delete table inet {NFT_TABLE}");
+    let _ = writeln!(ruleset, "table inet {NFT_TABLE} {{");
 
     if include_quality_hooks {
         // Restore fwmark on incoming WireGuard UDP & split-tunnel return packets before
@@ -756,30 +719,33 @@ pub fn build_nft_ruleset(
         if let Some(ep) = endpoint {
             match ep.ip() {
                 IpAddr::V4(v4) => {
-                    ruleset.push_str(&format!(
-                        "    ip saddr {v4} udp sport {} meta mark set {FWMARK}\n",
+                    let _ = writeln!(
+                        ruleset,
+                        "    ip saddr {v4} udp sport {} meta mark set {FWMARK}",
                         ep.port()
-                    ));
+                    );
                 }
                 IpAddr::V6(v6) => {
-                    ruleset.push_str(&format!(
-                        "    ip6 saddr {v6} udp sport {} meta mark set {FWMARK}\n",
+                    let _ = writeln!(
+                        ruleset,
+                        "    ip6 saddr {v6} udp sport {} meta mark set {FWMARK}",
                         ep.port()
-                    ));
+                    );
                 }
             }
         }
-        ruleset.push_str(&format!("    ct mark {FWMARK} meta mark set {FWMARK}\n"));
+        let _ = writeln!(ruleset, "    ct mark {FWMARK} meta mark set {FWMARK}");
         ruleset.push_str("  }\n");
 
         // Save fwmark to conntrack for return-path RPF + clamp TCP MSS to route MTU to
         // eliminate PMTU blackholing on PPPoE, DS-Lite, LTE/5G, and constrained links.
         ruleset.push_str("  chain tunnel_post {\n");
         ruleset.push_str("    type filter hook postrouting priority mangle; policy accept;\n");
-        ruleset.push_str(&format!("    meta mark {FWMARK} ct mark set {FWMARK}\n"));
-        ruleset.push_str(&format!(
-            "    oifname \"{ifname}\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n"
-        ));
+        let _ = writeln!(ruleset, "    meta mark {FWMARK} ct mark set {FWMARK}");
+        let _ = writeln!(
+            ruleset,
+            "    oifname \"{ifname}\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu"
+        );
         ruleset.push_str("  }\n");
     }
 
@@ -789,44 +755,46 @@ pub fn build_nft_ruleset(
         // Keep VPN-internal DNS reachable through the tunnel even for split-tunneled apps
         // on systems where `/etc/resolv.conf` points directly to the VPN DNS server.
         if !vpn_dns_v4.is_empty() {
-            ruleset.push_str(&format!(
-                "    ip daddr {{ {} }} accept\n",
-                vpn_dns_v4.join(", ")
-            ));
+            let _ = writeln!(ruleset, "    ip daddr {{ {} }} accept", vpn_dns_v4.join(", "));
         }
         match split_mode {
             SplitCgroupMode::NetCls => {
-                ruleset.push_str(&format!(
-                    "    meta cgroup 0x{SPLIT_NET_CLS_CLASSID:08x} meta mark set {FWMARK}\n"
-                ));
+                let _ = writeln!(
+                    ruleset,
+                    "    meta cgroup 0x{SPLIT_NET_CLS_CLASSID:08x} meta mark set {FWMARK}"
+                );
             }
             SplitCgroupMode::CgroupV2 => {
-                ruleset.push_str(&format!(
-                    "    socket cgroupv2 level 1 \"{SPLIT_CGROUP_NAME}\" meta mark set {FWMARK}\n"
-                ));
+                let _ = writeln!(
+                    ruleset,
+                    "    socket cgroupv2 level 1 \"{SPLIT_CGROUP_NAME}\" meta mark set {FWMARK}"
+                );
             }
             SplitCgroupMode::None => {}
         }
         if !excl_v4.is_empty() {
-            ruleset.push_str(&format!(
-                "    ip daddr {{ {} }} meta mark set {FWMARK}\n",
+            let _ = writeln!(
+                ruleset,
+                "    ip daddr {{ {} }} meta mark set {FWMARK}",
                 excl_v4.join(", ")
-            ));
+            );
         }
         if !excl_v6.is_empty() && !block_ipv6 {
-            ruleset.push_str(&format!(
-                "    ip6 daddr {{ {} }} meta mark set {FWMARK}\n",
+            let _ = writeln!(
+                ruleset,
+                "    ip6 daddr {{ {} }} meta mark set {FWMARK}",
                 excl_v6.join(", ")
-            ));
+            );
         }
         ruleset.push_str("  }\n");
 
         if tunnel_v4.parse::<Ipv4Addr>().is_ok() {
             ruleset.push_str("  chain split_nat {\n");
             ruleset.push_str("    type nat hook postrouting priority srcnat; policy accept;\n");
-            ruleset.push_str(&format!(
-                "    ip saddr {tunnel_v4} oifname != \"{ifname}\" oifname != \"lo\" masquerade\n"
-            ));
+            let _ = writeln!(
+                ruleset,
+                "    ip saddr {tunnel_v4} oifname != \"{ifname}\" oifname != \"lo\" masquerade"
+            );
             ruleset.push_str("  }\n");
         }
     }
@@ -838,8 +806,8 @@ pub fn build_nft_ruleset(
         if block_ipv6 {
             ruleset.push_str("    meta nfproto ipv6 oifname != \"lo\" drop\n");
         }
-        ruleset.push_str(&format!("    meta mark {FWMARK} accept\n"));
-        ruleset.push_str(&format!("    oifname \"{ifname}\" accept\n"));
+        let _ = writeln!(ruleset, "    meta mark {FWMARK} accept");
+        let _ = writeln!(ruleset, "    oifname \"{ifname}\" accept");
         ruleset.push_str("    udp sport 68 udp dport 67 accept\n");
         if !block_ipv6 {
             ruleset.push_str("    udp sport 546 udp dport 547 accept\n");
@@ -909,7 +877,7 @@ fn configure_dns(ifname: &str, dns_servers: &[IpAddr]) -> Result<()> {
 
     let mut content = String::from("# Generated by Relay\n");
     for ip in dns_servers {
-        content.push_str(&format!("nameserver {ip}\n"));
+        let _ = writeln!(content, "nameserver {ip}");
     }
     write_resolv_conf_atomic(&content)?;
     let _ = fs::write(RESOLV_DESIRED_PATH, &content);
@@ -942,8 +910,7 @@ pub fn cleanup_stale_state() {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|st| st.success())
-        .unwrap_or(false);
+        .is_ok_and(|st| st.success());
 
     if has_stale_dns || has_stale_iface || has_stale_nft {
         teardown_tunnel(DEFAULT_IFACE);
@@ -1041,17 +1008,4 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn parses_valid_and_rejects_malformed_split_ips() {
-        let (v4, v6) = parse_excluded_ips(&[
-            "1.1.1.1".into(),
-            "10.0.0.0/24".into(),
-            "not-an-ip".into(),
-            "999.1.1.1".into(),
-            "1.2.3.4/99".into(),
-            "2606:4700:4700::1111".into(),
-        ]);
-        assert_eq!(v4, vec!["1.1.1.1", "10.0.0.0/24"]);
-        assert_eq!(v6, vec!["2606:4700:4700::1111"]);
-    }
 }

@@ -1,7 +1,8 @@
 use crate::models::PersistedState;
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Manages persistent app state and credentials at `$XDG_CONFIG_HOME/relay/state.json`
@@ -33,12 +34,7 @@ impl StateStore {
                 let legacy_state = legacy_dirs.config_dir().join("state.json");
                 if legacy_state.exists() {
                     if let Ok(raw) = fs::read(&legacy_state) {
-                        let _ = fs::write(&target, raw);
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(0o600));
-                        }
+                        let _ = write_private_atomic(&target, &raw);
                     }
                 }
             }
@@ -67,21 +63,105 @@ impl StateStore {
         Ok(state)
     }
 
+    /// Preserves an unreadable/corrupt state file beside `state.json` so a subsequent
+    /// save with default state cannot silently wipe saved accounts.
+    pub fn backup_corrupt(&self) -> Option<PathBuf> {
+        if !self.path.exists() {
+            return None;
+        }
+        let backup = self.path.with_extension("json.corrupt");
+        fs::copy(&self.path, &backup).ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o600));
+        }
+        Some(backup)
+    }
+
     pub fn save(&self, state: &PersistedState) -> Result<()> {
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
         let serialized = serde_json::to_string_pretty(state)?;
-        let tmp_path = self.path.with_extension("json.tmp");
-        fs::write(&tmp_path, serialized)
-            .with_context(|| format!("Failed to write {}", tmp_path.display()))?;
+        write_private_atomic(&self.path, serialized.as_bytes())
+    }
+}
+
+/// Writes `bytes` to a sibling temporary file created directly with `0600` Unix permissions
+/// (avoiding any window where credentials exist with default umask), syncs it, and atomically
+/// renames it into `target`.
+fn write_private_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp_path = target.with_extension("json.tmp");
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let write_res = (|| -> Result<()> {
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("Failed to open {}", tmp_path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        fs::rename(&tmp_path, &self.path)
-            .with_context(|| format!("Failed to commit {}", self.path.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("Failed to write {}", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("Failed to sync {}", tmp_path.display()))?;
         Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    fs::rename(&tmp_path, target).with_context(|| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Failed to commit {}", target.display())
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_load_and_backup_corrupt_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("relay-store-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("state.json");
+        let store = StateStore::at_path(path.clone());
+
+        let state = PersistedState {
+            selected_relay_id: Some("mullvad:se-got-wg-001".to_string()),
+            ..Default::default()
+        };
+        store.save(&state).expect("save state");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = store.load().expect("load state");
+        assert_eq!(loaded.selected_relay_id.as_deref(), Some("mullvad:se-got-wg-001"));
+
+        // Corrupt the file and verify backup_corrupt preserves it
+        fs::write(&path, "{not valid json").expect("write corrupt");
+        assert!(store.load().is_err());
+        let backup = store.backup_corrupt().expect("backup corrupt");
+        assert_eq!(fs::read_to_string(&backup).expect("read backup"), "{not valid json");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

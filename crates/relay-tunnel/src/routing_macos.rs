@@ -2,13 +2,15 @@
 //! `networksetup` DNS + `pfctl` Kill Switch & IPv6 leak blocking + Wi-Fi gateway roaming).
 
 use crate::protocol::TunnelStats;
+use crate::routing::{is_vpn_internal_dns_v4, parse_excluded_ips};
 use anyhow::{anyhow, Context, Result};
 use relay_core::crypto::decode_wg_key;
 use relay_core::TunnelConfig;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -109,7 +111,7 @@ fn active_network_services() -> Vec<String> {
 fn hex_key(bytes: &[u8; 32]) -> String {
     let mut s = String::with_capacity(64);
     for b in bytes {
-        s.push_str(&format!("{b:02x}"));
+        let _ = write!(s, "{b:02x}");
     }
     s
 }
@@ -142,8 +144,7 @@ fn iface_exists(name: &str) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 fn pick_free_utun() -> String {
@@ -155,11 +156,6 @@ fn pick_free_utun() -> String {
         }
     }
     "utun31".to_string()
-}
-
-fn is_vpn_internal_dns_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 10 || (o[0] == 100 && (o[1] & 0xC0) == 64)
 }
 
 fn remove_saved_split_routes() {
@@ -301,10 +297,7 @@ pub fn bring_up_tunnel(cfg: &TunnelConfig, _pinned_pids: &HashSet<u32>) -> Resul
         uapi.push_str("allowed_ip=::/0\n");
     }
     if cfg.persistent_keepalive > 0 {
-        uapi.push_str(&format!(
-            "persistent_keepalive_interval={}\n",
-            cfg.persistent_keepalive
-        ));
+        let _ = writeln!(uapi, "persistent_keepalive_interval={}", cfg.persistent_keepalive);
     }
     uapi.push('\n');
 
@@ -411,22 +404,23 @@ pub fn apply_firewall_and_split(
     // Replace previous split-tunnel routes cleanly
     remove_saved_split_routes();
 
+    let (excl_v4, excl_v6) = if cfg.split_tunnel_enabled {
+        parse_excluded_ips(&cfg.split_tunnel_ips)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
     if cfg.split_tunnel_enabled {
         if let Ok(gw) = fs::read_to_string(GW_FILE) {
             let gw = gw.trim();
             let mut added = Vec::new();
-            for raw in &cfg.split_tunnel_ips {
-                let s = raw.trim();
-                if s.is_empty() {
-                    continue;
-                }
+            for s in &excl_v4 {
                 if s.contains('/') {
                     run_cmd_ignore_err("route", &["-n", "add", "-net", s, gw]);
-                    added.push(s.to_string());
-                } else if s.parse::<Ipv4Addr>().is_ok() {
+                } else {
                     run_cmd_ignore_err("route", &["-n", "add", "-host", s, gw]);
-                    added.push(s.to_string());
                 }
+                added.push(s.clone());
             }
             if let Ok(json) = serde_json::to_string(&added) {
                 let _ = fs::write(SPLIT_ROUTES_FILE, json);
@@ -443,19 +437,20 @@ pub fn apply_firewall_and_split(
         return Ok(());
     }
 
-    let mut pf = String::new();
+    let mut pf = String::with_capacity(512);
     if cfg.kill_switch {
         pf.push_str("pass quick on lo0 all\n");
-        pf.push_str(&format!("pass quick on {utun} all\n"));
+        let _ = writeln!(pf, "pass quick on {utun} all");
         pf.push_str("pass out quick proto udp from any port 68 to any port 67\n");
         if !cfg.block_ipv6 {
             pf.push_str("pass out quick inet6 proto udp from any port 546 to any port 547\n");
             pf.push_str("pass out quick inet6 proto icmp6 all\n");
         }
-        pf.push_str(&format!(
-            "pass out quick proto udp to {} port {}\n",
+        let _ = writeln!(
+            pf,
+            "pass out quick proto udp to {} port {}",
             cfg.endpoint_ip, cfg.endpoint_port
-        ));
+        );
         if cfg.allow_lan {
             pf.push_str("pass quick to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }\n");
             if !cfg.block_ipv6 {
@@ -463,10 +458,12 @@ pub fn apply_firewall_and_split(
             }
         }
         if cfg.split_tunnel_enabled {
-            for ip in &cfg.split_tunnel_ips {
-                let s = ip.trim();
-                if !s.is_empty() {
-                    pf.push_str(&format!("pass out quick to {s}\n"));
+            for s in &excl_v4 {
+                let _ = writeln!(pf, "pass out quick to {s}");
+            }
+            if !cfg.block_ipv6 {
+                for s in &excl_v6 {
+                    let _ = writeln!(pf, "pass out quick inet6 to {s}");
                 }
             }
         }

@@ -158,7 +158,7 @@ where
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<(String, u32)>>();
 
         let blocking = tokio::task::spawn_blocking(move || {
-            unix_dgram_icmp_batch(&ips_clone, &ip_map_clone, timeout, tx)
+            unix_dgram_icmp_batch(&ips_clone, &ip_map_clone, timeout, &tx)
         });
 
         let mut results: HashMap<String, u32> = HashMap::new();
@@ -171,7 +171,7 @@ where
             }
         }
 
-        if let Ok(Ok(())) = blocking.await {
+        if matches!(blocking.await, Ok(Ok(()))) {
             return results;
         }
         // Socket creation failed (e.g. restricted ping_group_range) -> fall back to system `ping`
@@ -271,7 +271,7 @@ fn unix_dgram_icmp_batch(
     unique_ips: &[Ipv4Addr],
     ip_to_ids: &HashMap<Ipv4Addr, Vec<String>>,
     timeout: Duration,
-    tx: tokio::sync::mpsc::UnboundedSender<Vec<(String, u32)>>,
+    tx: &tokio::sync::mpsc::UnboundedSender<Vec<(String, u32)>>,
 ) -> Result<(), std::io::Error> {
     use std::mem;
 

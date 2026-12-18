@@ -1,6 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Default WireGuard interface name used across tunnel configs (overridden on macOS/Windows).
@@ -36,6 +36,14 @@ impl Provider {
             Provider::Mullvad => "MV",
             Provider::Pia => "PIA",
             Provider::Proton => "PRO",
+        }
+    }
+
+    /// Provider-optimal safe default WireGuard MTU when user MTU is set to Auto (`0`).
+    pub const fn default_mtu(self) -> u32 {
+        match self {
+            Provider::Pia => 1280,
+            Provider::Mullvad | Provider::Proton => 1360,
         }
     }
 }
@@ -187,31 +195,26 @@ impl TunnelConfig {
             "0.0.0.0/0"
         };
 
-        let mut out = String::new();
-        out.push_str(&format!(
-            "# Relay WireGuard Configuration ({} - {})\n",
+        let mut out = String::with_capacity(384);
+        let _ = writeln!(
+            out,
+            "# Relay WireGuard Configuration ({} - {})",
             self.provider.full_name(),
             self.relay_location
-        ));
+        );
         out.push_str("[Interface]\n");
-        out.push_str(&format!("PrivateKey = {}\n", self.private_key));
-        out.push_str(&format!("Address = {}\n", addrs.join(", ")));
+        let _ = writeln!(out, "PrivateKey = {}", self.private_key);
+        let _ = writeln!(out, "Address = {}", addrs.join(", "));
         if !dns_str.is_empty() {
-            out.push_str(&format!("DNS = {}\n", dns_str));
+            let _ = writeln!(out, "DNS = {dns_str}");
         }
-        out.push_str(&format!("MTU = {}\n\n", self.mtu));
+        let _ = writeln!(out, "MTU = {}\n", self.mtu);
         out.push_str("[Peer]\n");
-        out.push_str(&format!("PublicKey = {}\n", self.peer_public_key));
-        out.push_str(&format!("AllowedIPs = {}\n", allowed_ips));
-        out.push_str(&format!(
-            "Endpoint = {}:{}\n",
-            self.endpoint_ip, self.endpoint_port
-        ));
+        let _ = writeln!(out, "PublicKey = {}", self.peer_public_key);
+        let _ = writeln!(out, "AllowedIPs = {allowed_ips}");
+        let _ = writeln!(out, "Endpoint = {}:{}", self.endpoint_ip, self.endpoint_port);
         if self.persistent_keepalive > 0 {
-            out.push_str(&format!(
-                "PersistentKeepalive = {}\n",
-                self.persistent_keepalive
-            ));
+            let _ = writeln!(out, "PersistentKeepalive = {}", self.persistent_keepalive);
         }
         out
     }

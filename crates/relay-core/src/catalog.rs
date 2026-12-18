@@ -650,7 +650,7 @@ impl ServerCatalog {
             }
             pick -= w;
         }
-        pool.first().cloned().cloned()
+        pool.first().copied().cloned()
     }
 }
 
@@ -767,7 +767,7 @@ mod tests {
         let mut std_relay = sample_relay("proton:DE#42", Provider::Proton, "DE", "Frankfurt");
         std_relay.weight = 40;
 
-        let catalog = ServerCatalog::merge(vec![], vec![], vec![tor.clone(), sc.clone(), std_relay.clone()]);
+        let catalog = ServerCatalog::merge(vec![], vec![], vec![tor, sc, std_relay]);
         let grouped = catalog.grouped(ProviderFilter::All, "");
         assert_eq!(grouped[0].cities[0].relays[0].id, "proton:DE#42");
 

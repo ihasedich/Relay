@@ -89,7 +89,21 @@ fn main() -> Result<()> {
     let store = StateStore::default_location().unwrap_or_else(|_| {
         StateStore::at_path(std::env::temp_dir().join("relay-state.json"))
     });
-    let persisted = store.load().unwrap_or_default();
+    let persisted = match store.load() {
+        Ok(state) => state,
+        Err(err) => {
+            if let Some(backup) = store.backup_corrupt() {
+                tracing::error!(
+                    "Failed to parse {}; backed up corrupt state to {}: {err:#}",
+                    store.path().display(),
+                    backup.display()
+                );
+            } else {
+                tracing::error!("Failed to load {}: {err:#}", store.path().display());
+            }
+            Default::default()
+        }
+    };
 
     let icon = theme::logo_icon(&persisted.settings);
 

@@ -116,7 +116,9 @@ pub enum WorkerCmd {
         proton_account: Option<ProtonAccountState>,
         settings: AppSettings,
     },
-    Shutdown,
+    Shutdown {
+        done: Option<std::sync::mpsc::SyncSender<()>>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -222,6 +224,14 @@ impl BackendBridge {
 
     pub fn send(&self, cmd: WorkerCmd) {
         let _ = self.tx.send(cmd);
+    }
+
+    /// Signals the worker loop to shut down cleanly and waits up to `timeout` for completion.
+    pub fn shutdown(&self, timeout: Duration) {
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        if self.tx.send(WorkerCmd::Shutdown { done: Some(done_tx) }).is_ok() {
+            let _ = done_rx.recv_timeout(timeout);
+        }
     }
 }
 
@@ -1976,12 +1986,15 @@ async fn worker_loop(
                         }
                     }
 
-                    WorkerCmd::Shutdown => {
+                    WorkerCmd::Shutdown { done } => {
                         connect_gen.fetch_add(1, Ordering::SeqCst);
                         if let Some(h) = active_connect_task.take() {
                             h.abort();
                         }
                         controller.lock().await.shutdown().await;
+                        if let Some(tx) = done {
+                            let _ = tx.try_send(());
+                        }
                         break;
                     }
                 }

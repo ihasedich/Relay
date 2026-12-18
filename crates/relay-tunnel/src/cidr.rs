@@ -10,6 +10,19 @@ pub struct Ipv4Cidr {
 }
 
 impl Ipv4Cidr {
+    pub const fn new(ip: Ipv4Addr, prefix: u8) -> Self {
+        let clamped = if prefix > 32 { 32 } else { prefix };
+        let mask = prefix_mask(clamped);
+        Self {
+            network: u32::from_be_bytes(ip.octets()) & mask,
+            prefix: clamped,
+        }
+    }
+
+    pub const fn host(ip: Ipv4Addr) -> Self {
+        Self::new(ip, 32)
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         let s = raw.trim();
         if let Some((ip_s, pref_s)) = s.split_once('/') {
@@ -44,7 +57,7 @@ impl Ipv4Cidr {
     }
 }
 
-fn prefix_mask(prefix: u8) -> u32 {
+const fn prefix_mask(prefix: u8) -> u32 {
     if prefix == 0 {
         0
     } else {
@@ -141,8 +154,8 @@ pub fn compute_allowed_ipv4_cidrs_with_included(
         }
         cur = e64 + 1;
     }
-    if cur <= u32::MAX as u64 {
-        allowed_ranges.push((cur as u32, u32::MAX));
+    if let Ok(start) = u32::try_from(cur) {
+        allowed_ranges.push((start, u32::MAX));
     }
 
     let mut out = Vec::new();

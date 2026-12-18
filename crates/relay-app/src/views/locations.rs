@@ -106,7 +106,7 @@ pub fn render_locations(app: &mut RelayApp, ui: &mut Ui) {
         if app.search_query != app.last_search_query {
             app.search_collapsed_countries.clear();
             app.search_collapsed_cities.clear();
-            app.last_search_query = app.search_query.clone();
+            app.last_search_query.clone_from(&app.search_query);
         }
 
         ui.add_space(7.0);

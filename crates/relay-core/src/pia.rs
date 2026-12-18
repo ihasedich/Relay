@@ -107,7 +107,7 @@ pub struct PiaAddKeyResponse {
 impl PiaClient {
     pub fn new() -> Result<Self> {
         let http = reqwest::Client::builder()
-            .user_agent("Relay/0.1")
+            .user_agent(crate::APP_USER_AGENT)
             .timeout(StdDuration::from_secs(20))
             .build()
             .context("Failed to initialize PIA HTTP client")?;
@@ -407,7 +407,7 @@ impl PiaClient {
                             .fetch_token(&account.username, &account.password)
                             .await
                         {
-                            account.token = fresh.clone();
+                            account.token.clone_from(&fresh);
                             account.token_obtained_at = Utc::now();
                             token = fresh;
                             match self
@@ -464,7 +464,7 @@ impl PiaClient {
                 address_v4,
                 address_v6: None,
                 dns_servers,
-                mtu: settings.effective_mtu(1280),
+                mtu: settings.effective_mtu(Provider::Pia.default_mtu()),
                 persistent_keepalive: 15,
                 kill_switch: settings.kill_switch,
                 allow_lan: settings.allow_lan,

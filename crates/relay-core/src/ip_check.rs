@@ -1,6 +1,23 @@
+use crate::APP_USER_AGENT;
 use anyhow::{anyhow, Result};
 use std::net::IpAddr;
+use std::sync::OnceLock;
 use std::time::Duration;
+
+fn exit_ip_http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    // Disable idle connection pooling so probes immediately after tunnel bring-up/roaming
+    // always dial fresh sockets over the active tunnel rather than reusing stale pre-VPN sockets.
+    let built = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .pool_max_idle_per_host(0)
+        .user_agent(APP_USER_AGENT)
+        .build()?;
+    Ok(CLIENT.get_or_init(|| built))
+}
 
 /// Queries the actual public exit IP address visible to external websites through the active tunnel.
 ///
@@ -8,10 +25,7 @@ use std::time::Duration;
 /// (especially PIA and multi-IP Mullvad nodes), so querying over the tunnel shows the exact IP
 /// websites see.
 pub async fn fetch_public_exit_ip() -> Result<String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(6))
-        .user_agent("Relay/0.1")
-        .build()?;
+    let client = exit_ip_http_client()?;
 
     let endpoints = [
         "https://am.i.mullvad.net/ip",

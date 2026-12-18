@@ -1043,7 +1043,7 @@ fn effect_choice<T: Copy + Eq>(
     current: &mut T,
     accent: Color32,
 ) -> bool {
-    let active = values.iter().position(|v| v == current).unwrap();
+    let active = values.iter().position(|v| v == current).unwrap_or(0);
     let mut changed = false;
     ui.push_id(label, |ui| {
         theme::aligned_row(ui, width, 38.0, |ui| {

@@ -407,8 +407,7 @@ impl RelayApp {
             .selected_relay_id
             .as_deref()
             .and_then(|id| self.catalog.find_by_id(id))
-            .map(|r| self.persisted.is_logged_in(r.provider))
-            .unwrap_or(false);
+            .is_some_and(|r| self.persisted.is_logged_in(r.provider));
 
         if !valid {
             if let Some(pick) = ServerCatalog::pick_relay(&self.catalog.relays, mv, pia, proton) {
@@ -578,8 +577,7 @@ impl RelayApp {
         let removing_active = self
             .persisted
             .active_mullvad()
-            .map(|a| a.device_id == acc.device_id)
-            .unwrap_or(false);
+            .is_some_and(|a| a.device_id == acc.device_id);
         if removing_active
             && matches!(
                 &self.connection,
@@ -626,8 +624,7 @@ impl RelayApp {
         let removing_active = self
             .persisted
             .active_pia()
-            .map(|a| a.username.eq_ignore_ascii_case(username))
-            .unwrap_or(false);
+            .is_some_and(|a| a.username.eq_ignore_ascii_case(username));
         if removing_active
             && matches!(
                 &self.connection,
@@ -666,8 +663,7 @@ impl RelayApp {
         let removing_active = self
             .persisted
             .active_proton()
-            .map(|a| a.username.eq_ignore_ascii_case(&acc.username))
-            .unwrap_or(false);
+            .is_some_and(|a| a.username.eq_ignore_ascii_case(&acc.username));
         if removing_active
             && matches!(
                 &self.connection,
@@ -741,11 +737,7 @@ impl RelayApp {
         if config.kill_switch != st.kill_switch || config.allow_lan != st.allow_lan {
             return true;
         }
-        let default_mtu = match config.provider {
-            Provider::Pia => 1280,
-            Provider::Mullvad | Provider::Proton => 1360,
-        };
-        if config.mtu != st.effective_mtu(default_mtu) {
+        if config.mtu != st.effective_mtu(config.provider.default_mtu()) {
             return true;
         }
         if config.provider == Provider::Mullvad {
@@ -1352,7 +1344,7 @@ impl eframe::App for RelayApp {
         } else {
             theme::MOTION_TIME
         };
-        if ctx.style().animation_time != duration {
+        if (ctx.style().animation_time - duration).abs() > f32::EPSILON {
             ctx.style_mut(|style| style.animation_time = duration);
         }
 
@@ -1416,8 +1408,7 @@ impl eframe::App for RelayApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_state();
-        self.bridge.send(WorkerCmd::Shutdown);
-        std::thread::sleep(Duration::from_millis(220));
+        self.bridge.shutdown(Duration::from_secs(2));
     }
 }
 

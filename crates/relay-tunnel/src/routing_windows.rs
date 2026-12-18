@@ -4,9 +4,11 @@
 
 use crate::cidr::{compute_allowed_ipv4_cidrs, compute_allowed_ipv4_cidrs_with_included, Ipv4Cidr};
 use crate::protocol::TunnelStats;
+use crate::routing::is_vpn_internal_dns_v4;
 use anyhow::{anyhow, Context, Result};
 use relay_core::TunnelConfig;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
@@ -100,8 +102,7 @@ fn is_windows_tunnel_service_present(ifname: &str) -> bool {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 fn is_windows_tunnel_service_running(ifname: &str) -> bool {
@@ -114,14 +115,6 @@ fn is_windows_tunnel_service_running(ifname: &str) -> bool {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     text.contains("RUNNING")
-}
-
-/// Returns true for RFC1918/CGNAT DNS addresses used internally by Mullvad (`10.64.0.1`,
-/// `100.64.0.x`), PIA (`10.0.0.242`), and Proton (`10.2.0.1`). These MUST stay inside
-/// `AllowedIPs` even when `allow_lan` excludes `10.0.0.0/8`.
-fn is_vpn_internal_dns_v4(ip: Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 10 || (o[0] == 100 && (o[1] & 0xC0) == 64)
 }
 
 pub fn teardown_tunnel(ifname: &str) {
@@ -164,21 +157,18 @@ fn build_windows_wg_conf(cfg: &TunnelConfig) -> String {
         .collect::<Vec<_>>()
         .join(", ");
 
-    let mut conf = String::new();
+    let mut conf = String::with_capacity(512);
     conf.push_str("[Interface]\n");
-    conf.push_str(&format!("PrivateKey = {}\n", cfg.private_key));
-    conf.push_str(&format!("Address = {}\n", addrs.join(", ")));
+    let _ = writeln!(conf, "PrivateKey = {}", cfg.private_key);
+    let _ = writeln!(conf, "Address = {}", addrs.join(", "));
     if !dns.is_empty() {
-        conf.push_str(&format!("DNS = {dns}\n"));
+        let _ = writeln!(conf, "DNS = {dns}");
     }
-    conf.push_str(&format!("MTU = {}\n\n", cfg.mtu));
+    let _ = writeln!(conf, "MTU = {}\n", cfg.mtu);
 
     conf.push_str("[Peer]\n");
-    conf.push_str(&format!("PublicKey = {}\n", cfg.peer_public_key));
-    conf.push_str(&format!(
-        "Endpoint = {}:{}\n",
-        cfg.endpoint_ip, cfg.endpoint_port
-    ));
+    let _ = writeln!(conf, "PublicKey = {}", cfg.peer_public_key);
+    let _ = writeln!(conf, "Endpoint = {}:{}", cfg.endpoint_ip, cfg.endpoint_port);
 
     // Compute exact AllowedIPs with LAN allowlist + split-tunnel IP/CIDR exclusions subtracted,
     // while ALWAYS preserving VPN internal DNS servers (10.64.0.1, 10.0.0.242, 10.2.0.1, etc.)
@@ -222,12 +212,9 @@ fn build_windows_wg_conf(cfg: &TunnelConfig) -> String {
         allowed.push("::/0".to_string());
     }
 
-    conf.push_str(&format!("AllowedIPs = {}\n", allowed.join(", ")));
+    let _ = writeln!(conf, "AllowedIPs = {}", allowed.join(", "));
     if cfg.persistent_keepalive > 0 {
-        conf.push_str(&format!(
-            "PersistentKeepalive = {}\n",
-            cfg.persistent_keepalive
-        ));
+        let _ = writeln!(conf, "PersistentKeepalive = {}", cfg.persistent_keepalive);
     }
     conf
 }
@@ -303,8 +290,8 @@ fn apply_firewall_rules_only(cfg: &TunnelConfig) {
     // destined for non-permitted remote IPs (`remoteip != endpoint, loopback, DHCP, LAN, split`).
     if cfg.kill_switch {
         let mut allowed_locals: Vec<Ipv4Cidr> = vec![
-            Ipv4Cidr::parse("127.0.0.0/8").unwrap(),
-            Ipv4Cidr::parse("0.0.0.0/8").unwrap(),
+            Ipv4Cidr::new(Ipv4Addr::new(127, 0, 0, 0), 8),
+            Ipv4Cidr::new(Ipv4Addr::UNSPECIFIED, 8),
         ];
         if let Some(tun_cidr) = Ipv4Cidr::parse(cfg.address_v4.split('/').next().unwrap_or("")) {
             allowed_locals.push(tun_cidr);
@@ -316,13 +303,11 @@ fn apply_firewall_rules_only(cfg: &TunnelConfig) {
             .join(",");
 
         let mut allowed_remotes: Vec<Ipv4Cidr> = vec![
-            Ipv4Cidr::parse("127.0.0.0/8").unwrap(),
-            Ipv4Cidr::parse("255.255.255.255/32").unwrap(),
+            Ipv4Cidr::new(Ipv4Addr::new(127, 0, 0, 0), 8),
+            Ipv4Cidr::host(Ipv4Addr::BROADCAST),
         ];
         if let IpAddr::V4(ep_v4) = cfg.endpoint_ip {
-            if let Some(c) = Ipv4Cidr::parse(&ep_v4.to_string()) {
-                allowed_remotes.push(c);
-            }
+            allowed_remotes.push(Ipv4Cidr::host(ep_v4));
         }
         if cfg.allow_lan {
             for lan in [

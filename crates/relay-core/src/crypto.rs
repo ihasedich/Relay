@@ -3,7 +3,16 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use ed25519_dalek::SigningKey;
 use rand::{rngs::OsRng, RngCore};
 use sha2::{Digest, Sha512};
+use std::sync::atomic::{compiler_fence, Ordering};
 use x25519_dalek::{PublicKey, StaticSecret};
+
+fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusively borrowed byte in `buf`.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+}
 
 /// RFC 8410 Ed25519 SubjectPublicKeyInfo (SPKI) ASN.1 DER prefix (12 bytes).
 const ED25519_SPKI_PREFIX: [u8; 12] = [
@@ -64,9 +73,13 @@ pub fn generate_proton_keypair() -> ProtonKeyPair {
     let x25519_private_key = BASE64.encode(x25519_priv);
     let x25519_public = PublicKey::from(&StaticSecret::from(x25519_priv));
     let x25519_public_key = BASE64.encode(x25519_public.to_bytes());
+    let ed25519_seed_b64 = BASE64.encode(seed);
+
+    zeroize_bytes(&mut seed);
+    zeroize_bytes(&mut x25519_priv);
 
     ProtonKeyPair {
-        ed25519_seed_b64: BASE64.encode(seed),
+        ed25519_seed_b64,
         ed25519_pubkey_pem,
         x25519_private_key,
         x25519_public_key,
@@ -75,8 +88,9 @@ pub fn generate_proton_keypair() -> ProtonKeyPair {
 
 /// Derives the WireGuard public key (base64) from a base64 private key.
 pub fn derive_public_key(private_key_b64: &str) -> Result<String> {
-    let bytes = decode_wg_key(private_key_b64)?;
+    let mut bytes = decode_wg_key(private_key_b64)?;
     let secret = StaticSecret::from(bytes);
+    zeroize_bytes(&mut bytes);
     let public = PublicKey::from(&secret);
     Ok(BASE64.encode(public.to_bytes()))
 }
@@ -95,10 +109,13 @@ pub fn decode_wg_key(key_b64: &str) -> Result<[u8; 32]> {
 /// Returns a short display fingerprint for a base64 WireGuard public key.
 pub fn short_key_fingerprint(pubkey_b64: &str) -> String {
     let trimmed = pubkey_b64.trim();
-    if trimmed.len() <= 16 {
+    let char_count = trimmed.chars().count();
+    if char_count <= 16 {
         trimmed.to_string()
     } else {
-        format!("{}…{}", &trimmed[..8], &trimmed[trimmed.len() - 6..])
+        let head: String = trimmed.chars().take(8).collect();
+        let tail: String = trimmed.chars().skip(char_count - 6).collect();
+        format!("{head}…{tail}")
     }
 }
 
@@ -139,5 +156,19 @@ mod tests {
         assert_eq!(der.len(), 44);
         assert_eq!(&der[..12], &ED25519_SPKI_PREFIX);
         assert_eq!(&der[12..], &verifying.to_bytes());
+    }
+
+    #[test]
+    fn short_key_fingerprint_handles_ascii_and_unicode() {
+        assert_eq!(short_key_fingerprint("shortkey"), "shortkey");
+        assert_eq!(
+            short_key_fingerprint("abcdefghijklmnopqrstuvwxyz"),
+            "abcdefgh…uvwxyz"
+        );
+        // Must never panic on multi-byte UTF-8 input
+        assert_eq!(
+            short_key_fingerprint("🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑🔑"),
+            "🔑🔑🔑🔑🔑🔑🔑🔑…🔑🔑🔑🔑🔑🔑"
+        );
     }
 }
