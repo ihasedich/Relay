@@ -168,7 +168,7 @@ pub enum WorkerEvent {
     },
     Connected {
         relay: Relay,
-        config: TunnelConfig,
+        config: Box<TunnelConfig>,
         stats: TunnelStats,
     },
     ExitIpResolved {
@@ -850,7 +850,7 @@ fn spawn_connect_task(
                             &ctx,
                             WorkerEvent::Connected {
                                 relay,
-                                config: cfg,
+                                config: Box::new(cfg),
                                 stats,
                             },
                         );
@@ -1073,7 +1073,7 @@ async fn worker_loop(
                                     &ctx,
                                     WorkerEvent::Connected {
                                         relay,
-                                        config: cfg,
+                                        config: Box::new(cfg),
                                         stats,
                                     },
                                 );

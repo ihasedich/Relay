@@ -157,7 +157,7 @@ fn range_to_cidrs(mut start: u64, end: u64, out: &mut Vec<Ipv4Cidr>) {
         let max_size_align = if start == 0 {
             1u64 << 32
         } else {
-            start & start.wrapping_neg()
+            start.isolate_lowest_one()
         };
         let remaining = end - start + 1;
         let mut size = max_size_align;

@@ -169,8 +169,8 @@ fn open_netlink_socket() -> Result<OwnedFd> {
     let rc = unsafe {
         libc::bind(
             owned.as_raw_fd(),
-            &addr as *const libc::sockaddr_nl as *const libc::sockaddr,
-            mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            std::ptr::from_ref(&addr).cast::<libc::sockaddr>(),
+            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
         )
     };
     if rc < 0 {
@@ -187,8 +187,8 @@ fn open_netlink_socket() -> Result<OwnedFd> {
             owned.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_RCVTIMEO,
-            &tv as *const libc::timeval as *const libc::c_void,
-            mem::size_of::<libc::timeval>() as libc::socklen_t,
+            std::ptr::from_ref(&tv).cast::<libc::c_void>(),
+            size_of::<libc::timeval>() as libc::socklen_t,
         );
     }
 
@@ -205,8 +205,8 @@ fn send_netlink(fd: &OwnedFd, data: &[u8]) -> Result<()> {
             data.as_ptr() as *const libc::c_void,
             data.len(),
             0,
-            &dst as *const libc::sockaddr_nl as *const libc::sockaddr,
-            mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            std::ptr::from_ref(&dst).cast::<libc::sockaddr>(),
+            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
         )
     };
     if sent < 0 {
@@ -312,8 +312,8 @@ fn encode_endpoint_sockaddr(endpoint: SocketAddr) -> Vec<u8> {
             };
             let bytes = unsafe {
                 std::slice::from_raw_parts(
-                    &sa as *const libc::sockaddr_in as *const u8,
-                    mem::size_of::<libc::sockaddr_in>(),
+                    std::ptr::from_ref(&sa).cast::<u8>(),
+                    size_of::<libc::sockaddr_in>(),
                 )
             };
             bytes.to_vec()
@@ -327,8 +327,8 @@ fn encode_endpoint_sockaddr(endpoint: SocketAddr) -> Vec<u8> {
             };
             let bytes = unsafe {
                 std::slice::from_raw_parts(
-                    &sa as *const libc::sockaddr_in6 as *const u8,
-                    mem::size_of::<libc::sockaddr_in6>(),
+                    std::ptr::from_ref(&sa).cast::<u8>(),
+                    size_of::<libc::sockaddr_in6>(),
                 )
             };
             bytes.to_vec()

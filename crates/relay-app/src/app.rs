@@ -42,7 +42,7 @@ pub enum ConnectionState {
     },
     Connected {
         relay: Relay,
-        config: TunnelConfig,
+        config: Box<TunnelConfig>,
         /// Actual public exit IP visible to websites over the tunnel (differs from WireGuard entry IP on PIA/some Mullvad nodes)
         exit_ip: Option<String>,
         connected_at: Instant,
@@ -1221,7 +1221,7 @@ impl RelayApp {
                 return;
             }
             if remaining > fade {
-                ctx.request_repaint_after(remaining - fade);
+                ctx.request_repaint_after(remaining.saturating_sub(fade));
             } else {
                 opacity = remaining.as_secs_f32() / fade.as_secs_f32();
                 ctx.request_repaint();

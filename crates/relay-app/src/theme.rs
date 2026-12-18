@@ -72,7 +72,7 @@ pub fn logo_icon(settings: &relay_core::AppSettings) -> std::sync::Arc<egui::Ico
         }
     });
     let mut icon = SOURCE.clone();
-    for pixel in icon.rgba.chunks_exact_mut(4) {
+    for pixel in icon.rgba.as_chunks_mut::<4>().0 {
         // Green and blue are the darkest and lightest channels in the source.
         let level = (pixel[1] as usize + pixel[2] as usize) / 2;
         pixel[..3].copy_from_slice(&palette[level].to_array()[..3]);

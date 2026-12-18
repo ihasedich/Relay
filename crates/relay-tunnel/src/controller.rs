@@ -25,16 +25,18 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 #[cfg(windows)]
 use tokio::net::TcpStream;
 
+struct ElevatedHelperTransport {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+}
+
 enum BackendTransport {
     Daemon {
         writer: OwnedWriteHalf,
         reader: BufReader<OwnedReadHalf>,
     },
-    ElevatedHelper {
-        child: Child,
-        stdin: ChildStdin,
-        stdout: BufReader<ChildStdout>,
-    },
+    ElevatedHelper(Box<ElevatedHelperTransport>),
 }
 
 pub struct TunnelController {
@@ -81,8 +83,8 @@ impl TunnelController {
     }
 
     async fn ensure_transport(&mut self) -> Result<&mut BackendTransport> {
-        if let Some(BackendTransport::ElevatedHelper { child, .. }) = &mut self.transport {
-            if let Ok(Some(_)) = child.try_wait() {
+        if let Some(BackendTransport::ElevatedHelper(helper)) = &mut self.transport {
+            if let Ok(Some(_)) = helper.child.try_wait() {
                 self.transport = None;
             }
         }
@@ -147,11 +149,13 @@ impl TunnelController {
                     .take()
                     .ok_or_else(|| anyhow!("Helper stdout unavailable"))?;
 
-                self.transport = Some(BackendTransport::ElevatedHelper {
-                    child,
-                    stdin,
-                    stdout: BufReader::new(stdout),
-                });
+                self.transport = Some(BackendTransport::ElevatedHelper(Box::new(
+                    ElevatedHelperTransport {
+                        child,
+                        stdin,
+                        stdout: BufReader::new(stdout),
+                    },
+                )));
             }
         }
 
@@ -169,10 +173,10 @@ impl TunnelController {
                 writer.flush().await?;
                 Ok(reader.read_line(&mut resp_line).await?)
             }
-            BackendTransport::ElevatedHelper { stdin, stdout, .. } => {
-                stdin.write_all(line.as_bytes()).await?;
-                stdin.flush().await?;
-                Ok(stdout.read_line(&mut resp_line).await?)
+            BackendTransport::ElevatedHelper(helper) => {
+                helper.stdin.write_all(line.as_bytes()).await?;
+                helper.stdin.flush().await?;
+                Ok(helper.stdout.read_line(&mut resp_line).await?)
             }
         };
 
@@ -300,25 +304,21 @@ impl TunnelController {
     }
 
     pub async fn reset_transport(&mut self) {
-        if let Some(BackendTransport::ElevatedHelper { mut child, .. }) = self.transport.take() {
-            let _ = child.kill().await;
+        if let Some(BackendTransport::ElevatedHelper(mut helper)) = self.transport.take() {
+            let _ = helper.child.kill().await;
         }
         self.transport = None;
     }
 
     pub async fn shutdown(&mut self) {
         match self.transport.take() {
-            Some(BackendTransport::ElevatedHelper {
-                mut child,
-                mut stdin,
-                ..
-            }) => {
+            Some(BackendTransport::ElevatedHelper(mut helper)) => {
                 if let Ok(mut line) = serde_json::to_string(&HelperCommand::Shutdown) {
                     line.push('\n');
-                    let _ = stdin.write_all(line.as_bytes()).await;
-                    let _ = stdin.flush().await;
+                    let _ = helper.stdin.write_all(line.as_bytes()).await;
+                    let _ = helper.stdin.flush().await;
                 }
-                let _ = child.wait().await;
+                let _ = helper.child.wait().await;
             }
             Some(BackendTransport::Daemon { .. }) | None => {}
         }

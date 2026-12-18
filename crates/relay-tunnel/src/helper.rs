@@ -59,7 +59,7 @@ impl TunnelRuntimeState {
     pub fn periodic_maintain(&mut self) {
         self.sync_split_tunnel();
         self.maintain_tick_counter = self.maintain_tick_counter.wrapping_add(1);
-        if self.maintain_tick_counter % 3 == 0 {
+        if self.maintain_tick_counter.is_multiple_of(3) {
             if let Some(cfg) = &self.active_config {
                 maintain_tunnel(cfg, &self.active_iface);
             }

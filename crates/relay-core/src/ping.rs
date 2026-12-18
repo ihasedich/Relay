@@ -206,11 +206,11 @@ pub async fn probe_relays_min_rtt(
 /// RFC 1071 16-bit one's-complement Internet checksum.
 pub fn icmp_checksum(data: &[u8]) -> u16 {
     let mut sum: u32 = 0;
-    let mut chunks = data.chunks_exact(2);
-    for chunk in &mut chunks {
-        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    let (chunks, remainder) = data.as_chunks::<2>();
+    for &[hi, lo] in chunks {
+        sum += u16::from_be_bytes([hi, lo]) as u32;
     }
-    if let Some(&last) = chunks.remainder().first() {
+    if let Some(&last) = remainder.first() {
         sum += (last as u32) << 8;
     }
     while (sum >> 16) != 0 {
@@ -301,8 +301,8 @@ fn unix_dgram_icmp_batch(
             fd,
             libc::SOL_SOCKET,
             libc::SO_RCVBUF,
-            (&rcvbuf as *const libc::c_int).cast(),
-            mem::size_of::<libc::c_int>() as libc::socklen_t,
+            std::ptr::from_ref(&rcvbuf).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
 
@@ -331,14 +331,14 @@ fn unix_dgram_icmp_batch(
                          clean_streak: &mut u32| {
         loop {
             let mut src: libc::sockaddr_in = unsafe { mem::zeroed() };
-            let mut src_len = mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            let mut src_len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
             let n = unsafe {
                 libc::recvfrom(
                     fd,
                     recv_buf.as_mut_ptr().cast(),
                     recv_buf.len(),
                     0,
-                    (&mut src as *mut libc::sockaddr_in).cast(),
+                    std::ptr::from_mut(&mut src).cast(),
                     &mut src_len,
                 )
             };
@@ -430,8 +430,8 @@ fn unix_dgram_icmp_batch(
                     pkt.as_ptr().cast(),
                     pkt.len(),
                     0,
-                    (&addr as *const libc::sockaddr_in).cast(),
-                    mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                    std::ptr::from_ref(&addr).cast(),
+                    size_of::<libc::sockaddr_in>() as libc::socklen_t,
                 )
             };
             if rc >= 0 {
