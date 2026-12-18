@@ -358,14 +358,26 @@ impl PiaClient {
         candidates: &[Relay],
         settings: &AppSettings,
     ) -> Result<TunnelConfig> {
+        self.prepare_tunnel_config_with_limit(account, candidates, settings, 4)
+            .await
+    }
+
+    pub async fn prepare_tunnel_config_with_limit(
+        &self,
+        account: &mut PiaAccountState,
+        candidates: &[Relay],
+        settings: &AppSettings,
+        max_attempts: usize,
+    ) -> Result<TunnelConfig> {
         if candidates.is_empty() {
             return Err(anyhow!("No PIA servers available for selected region"));
         }
 
         let mut token = self.ensure_fresh_token(account).await?;
         let mut last_err = None;
+        let mut refreshed_token = false;
 
-        for (attempt, relay) in candidates.iter().take(4).enumerate() {
+        for relay in candidates.iter().take(max_attempts.max(1)) {
             let cn = relay
                 .pia_cn
                 .as_deref()
@@ -379,7 +391,15 @@ impl PiaClient {
             let add_key = match res {
                 Ok(ok) => ok,
                 Err(err) => {
-                    if attempt == 0 && err.to_string().to_ascii_lowercase().contains("token") {
+                    let msg = err.to_string().to_ascii_lowercase();
+                    let looks_auth_err = msg.contains("token")
+                        || msg.contains("auth")
+                        || msg.contains("expired")
+                        || msg.contains("401")
+                        || msg.contains("403")
+                        || msg.contains("invalid");
+                    if !refreshed_token && looks_auth_err {
+                        refreshed_token = true;
                         if let Ok(fresh) = self
                             .fetch_token(&account.username, &account.password)
                             .await
@@ -441,8 +461,8 @@ impl PiaClient {
                 address_v4,
                 address_v6: None,
                 dns_servers,
-                mtu: 1280,
-                persistent_keepalive: 25,
+                mtu: settings.effective_mtu(1280),
+                persistent_keepalive: 15,
                 kill_switch: settings.kill_switch,
                 allow_lan: settings.allow_lan,
                 block_ipv6: true,

@@ -130,6 +130,13 @@ fn render_general_tab(
         changed |= clean_toggle_row(
             ui,
             inner_w,
+            "Auto-reconnect",
+            &mut app.persisted.settings.auto_reconnect,
+            accent,
+        );
+        changed |= clean_toggle_row(
+            ui,
+            inner_w,
             "Kill switch",
             &mut app.persisted.settings.kill_switch,
             accent,
@@ -218,6 +225,29 @@ fn render_general_tab(
                 }
             },
         );
+
+        ui.add_space(8.0);
+        let (mtu_div_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover());
+        ui.painter().line_segment(
+            [mtu_div_rect.left_center(), mtu_div_rect.right_center()],
+            Stroke::new(1.0_f32, BORDER_SUBTLE),
+        );
+        ui.add_space(8.0);
+        let cur_mtu = app.persisted.settings.wireguard_mtu;
+        theme::aligned_row(ui, inner_w, 26.0, |ui| {
+            ui.label(egui::RichText::new("MTU").size(12.5).color(TEXT_PRIMARY))
+                .on_hover_text("WireGuard packet size (lower if websites hang on cellular, PPPoE, or DS-Lite)");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                for (label, val) in [("1280", 1280u16), ("1320", 1320u16), ("1380", 1380u16), ("Auto", 0u16)] {
+                    let active = cur_mtu == val;
+                    if inline_choice_pill(ui, label, active, accent).clicked() && !active {
+                        app.persisted.settings.wireguard_mtu = val;
+                        changed = true;
+                    }
+                }
+            });
+        });
     });
 
     ui.add_space(10.0);

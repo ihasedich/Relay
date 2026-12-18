@@ -17,6 +17,17 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex};
 
+const MAX_AUTO_RECONNECT_ATTEMPTS: u8 = 4;
+const INITIAL_HANDSHAKE_TIMEOUT_SECS: u64 = 15;
+const STALE_HANDSHAKE_REKEY_SECS: u64 = 145;
+const EXPIRED_HANDSHAKE_SECS: u64 = 195;
+const EXPIRED_HANDSHAKE_GRACE_TICKS: u8 = 4;
+const BLACKHOLE_STALL_SECS: u64 = 15;
+const BLACKHOLE_TX_DELTA_BYTES: u64 = 2048;
+const INACTIVE_GRACE_TICKS: u8 = 2;
+const STATS_ERROR_GRACE_TICKS: u8 = 3;
+const PROTON_CERT_RENEW_LEAD_SECS: i64 = 900;
+
 #[derive(Debug, Clone)]
 pub enum WorkerCmd {
     RefreshRelays {
@@ -218,6 +229,250 @@ fn emit_log(tx: &mpsc::UnboundedSender<WorkerEvent>, ctx: &egui::Context, msg: i
     emit(tx, ctx, WorkerEvent::Log(format!("[{ts}] {}", msg.into())));
 }
 
+fn reconnect_backoff(attempt: u8) -> Duration {
+    match attempt {
+        0 => Duration::ZERO,
+        1 => Duration::from_secs(2),
+        2 => Duration::from_secs(5),
+        3 => Duration::from_secs(10),
+        _ => Duration::from_secs(15),
+    }
+}
+
+fn effective_relay_score(relay: &Relay, ping_ms: u32) -> u32 {
+    // Penalize heavily loaded Proton servers (weight = 100 - load) so Find Fastest
+    // avoids saturated endpoints that drop packets even when ICMP ping looks low.
+    let load_penalty = if relay.provider == Provider::Proton {
+        if relay.weight <= 10 {
+            35
+        } else if relay.weight <= 20 {
+            20
+        } else if relay.weight <= 35 {
+            8
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    ping_ms.saturating_add(load_penalty)
+}
+
+#[derive(Clone)]
+struct ConnectRequest {
+    relay: Relay,
+    pia_siblings: Vec<Relay>,
+    mullvad_account: Option<MullvadAccountState>,
+    pia_account: Option<PiaAccountState>,
+    proton_account: Option<ProtonAccountState>,
+    settings: AppSettings,
+    live_split: Option<(bool, Vec<String>, Vec<String>)>,
+}
+
+impl ConnectRequest {
+    fn rotate_pia_node(&mut self) {
+        if self.relay.provider == Provider::Pia && self.pia_siblings.len() > 1 {
+            self.pia_siblings.rotate_left(1);
+            self.relay = self.pia_siblings[0].clone();
+        }
+    }
+
+    fn proton_cert_expires_at(&self) -> Option<i64> {
+        if self.relay.provider == Provider::Proton {
+            self.proton_account.as_ref().and_then(|a| a.cert_expires_at)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TunnelHealthAction {
+    Healthy,
+    Reconnect {
+        reason: &'static str,
+        rotate_pia_node: bool,
+    },
+}
+
+struct TunnelHealthTracker {
+    connected_at: Instant,
+    connected_epoch_secs: u64,
+    last_rx_bytes: u64,
+    tx_at_last_rx: u64,
+    last_rx_progress_at: Instant,
+    inactive_ticks: u8,
+    stale_hs_ticks: u8,
+    stats_error_ticks: u8,
+    ever_handshaked: bool,
+}
+
+impl TunnelHealthTracker {
+    fn new(stats: &TunnelStats, now: Instant, now_epoch: u64) -> Self {
+        Self {
+            connected_at: now,
+            connected_epoch_secs: now_epoch,
+            last_rx_bytes: stats.rx_bytes,
+            tx_at_last_rx: stats.tx_bytes,
+            last_rx_progress_at: now,
+            inactive_ticks: 0,
+            stale_hs_ticks: 0,
+            stats_error_ticks: 0,
+            ever_handshaked: false,
+        }
+    }
+
+    /// Evaluates current WireGuard tunnel health.
+    /// Returns `(action, newly_confirmed_handshake)`.
+    fn on_stats(
+        &mut self,
+        stats: &TunnelStats,
+        now: Instant,
+        now_epoch: u64,
+        proton_cert_expires_at: Option<i64>,
+    ) -> (TunnelHealthAction, bool) {
+        self.stats_error_ticks = 0;
+
+        if !stats.active {
+            self.inactive_ticks = self.inactive_ticks.saturating_add(1);
+            if self.inactive_ticks >= INACTIVE_GRACE_TICKS {
+                return (
+                    TunnelHealthAction::Reconnect {
+                        reason: "tunnel interface dropped",
+                        rotate_pia_node: false,
+                    },
+                    false,
+                );
+            }
+            return (TunnelHealthAction::Healthy, false);
+        }
+        self.inactive_ticks = 0;
+
+        if stats.rx_bytes > self.last_rx_bytes {
+            self.last_rx_bytes = stats.rx_bytes;
+            self.tx_at_last_rx = stats.tx_bytes;
+            self.last_rx_progress_at = now;
+        }
+
+        let fresh_hs = stats.last_handshake_epoch_secs > 0
+            && stats.last_handshake_epoch_secs >= self.connected_epoch_secs.saturating_sub(2);
+        let newly_confirmed = fresh_hs && !self.ever_handshaked;
+        if fresh_hs {
+            self.ever_handshaked = true;
+        }
+
+        if stats.last_handshake_epoch_secs == 0 {
+            self.stale_hs_ticks = 0;
+            if now.duration_since(self.connected_at)
+                >= Duration::from_secs(INITIAL_HANDSHAKE_TIMEOUT_SECS)
+            {
+                return (
+                    TunnelHealthAction::Reconnect {
+                        reason: "initial WireGuard handshake timed out",
+                        rotate_pia_node: true,
+                    },
+                    false,
+                );
+            }
+            return (TunnelHealthAction::Healthy, false);
+        }
+
+        let hs_age = now_epoch.saturating_sub(stats.last_handshake_epoch_secs);
+        if hs_age >= EXPIRED_HANDSHAKE_SECS {
+            self.stale_hs_ticks = self.stale_hs_ticks.saturating_add(1);
+            if self.stale_hs_ticks >= EXPIRED_HANDSHAKE_GRACE_TICKS {
+                return (
+                    TunnelHealthAction::Reconnect {
+                        reason: "WireGuard session expired (no handshake reply)",
+                        rotate_pia_node: true,
+                    },
+                    newly_confirmed,
+                );
+            }
+        } else {
+            self.stale_hs_ticks = 0;
+        }
+
+        if hs_age >= STALE_HANDSHAKE_REKEY_SECS
+            && stats.tx_bytes.saturating_sub(self.tx_at_last_rx) >= BLACKHOLE_TX_DELTA_BYTES
+            && now.duration_since(self.last_rx_progress_at)
+                >= Duration::from_secs(BLACKHOLE_STALL_SECS)
+        {
+            return (
+                TunnelHealthAction::Reconnect {
+                    reason: "tunnel stalled (outgoing traffic gets no response)",
+                    rotate_pia_node: true,
+                },
+                newly_confirmed,
+            );
+        }
+
+        if let Some(exp) = proton_cert_expires_at {
+            if exp <= (now_epoch as i64) + PROTON_CERT_RENEW_LEAD_SECS
+                && now.duration_since(self.connected_at) >= Duration::from_secs(60)
+            {
+                return (
+                    TunnelHealthAction::Reconnect {
+                        reason: "renewing expiring Proton WireGuard certificate",
+                        rotate_pia_node: false,
+                    },
+                    newly_confirmed,
+                );
+            }
+        }
+
+        (TunnelHealthAction::Healthy, newly_confirmed)
+    }
+
+    fn on_stats_error(&mut self) -> TunnelHealthAction {
+        self.stats_error_ticks = self.stats_error_ticks.saturating_add(1);
+        if self.stats_error_ticks >= STATS_ERROR_GRACE_TICKS {
+            TunnelHealthAction::Reconnect {
+                reason: "lost contact with tunnel daemon",
+                rotate_pia_node: false,
+            }
+        } else {
+            TunnelHealthAction::Healthy
+        }
+    }
+}
+
+struct ActiveSession {
+    request: ConnectRequest,
+    health: TunnelHealthTracker,
+    reconnect_attempts: u8,
+}
+
+impl ActiveSession {
+    fn new(
+        request: ConnectRequest,
+        reconnect_attempts: u8,
+        stats: &TunnelStats,
+        now: Instant,
+        now_epoch: u64,
+    ) -> Self {
+        Self {
+            request,
+            health: TunnelHealthTracker::new(stats, now, now_epoch),
+            reconnect_attempts,
+        }
+    }
+}
+
+enum InternalConnectMsg {
+    Established {
+        generation: u64,
+        tracker: StatsTracker,
+        session: ActiveSession,
+    },
+    Failed {
+        generation: u64,
+        request: ConnectRequest,
+        attempt: u8,
+        error: String,
+    },
+}
+
 struct StatsTracker {
     prev_rx: u64,
     prev_tx: u64,
@@ -246,6 +501,382 @@ impl StatsTracker {
             last_handshake_epoch_secs: stats.last_handshake_epoch_secs,
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_connect_task(
+    mut request: ConnectRequest,
+    attempt: u8,
+    disconnect_first: bool,
+    delay: Duration,
+    reason: Option<&'static str>,
+    my_gen: u64,
+    pia: Arc<PiaClient>,
+    proton: Arc<ProtonClient>,
+    controller: Arc<Mutex<TunnelController>>,
+    is_connected: Arc<AtomicBool>,
+    connect_gen: Arc<AtomicU64>,
+    session_tx: mpsc::UnboundedSender<InternalConnectMsg>,
+    evt_tx: mpsc::UnboundedSender<WorkerEvent>,
+    ctx: egui::Context,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let is_stale = || connect_gen.load(Ordering::SeqCst) != my_gen;
+
+        if attempt > 0 {
+            if let Some(why) = reason {
+                emit_log(
+                    &evt_tx,
+                    &ctx,
+                    format!(
+                        "Watchdog: {why} — auto-reconnecting ({attempt}/{MAX_AUTO_RECONNECT_ATTEMPTS}) to {} ({})",
+                        request.relay.location_title(),
+                        request.relay.display_label
+                    ),
+                );
+            }
+            if !delay.is_zero() {
+                emit(
+                    &evt_tx,
+                    &ctx,
+                    WorkerEvent::Connecting {
+                        relay: request.relay.clone(),
+                        stage: format!(
+                            "Reconnecting in {}s ({attempt}/{MAX_AUTO_RECONNECT_ATTEMPTS})...",
+                            delay.as_secs()
+                        ),
+                    },
+                );
+                tokio::time::sleep(delay).await;
+                if is_stale() {
+                    return;
+                }
+            }
+        }
+
+        emit(
+            &evt_tx,
+            &ctx,
+            WorkerEvent::Connecting {
+                relay: request.relay.clone(),
+                stage: if attempt > 0 {
+                    format!("Reconnecting ({attempt}/{MAX_AUTO_RECONNECT_ATTEMPTS})...")
+                } else {
+                    match request.relay.provider {
+                        Provider::Mullvad => "Preparing Mullvad WireGuard tunnel...".into(),
+                        Provider::Pia => "Registering ephemeral PIA WireGuard key...".into(),
+                        Provider::Proton => "Preparing Proton WireGuard session...".into(),
+                    }
+                },
+            },
+        );
+        if attempt == 0 {
+            emit_log(
+                &evt_tx,
+                &ctx,
+                format!(
+                    "Connecting to {} ({} / {})",
+                    request.relay.location_title(),
+                    request.relay.provider.display_name(),
+                    request.relay.display_label
+                ),
+            );
+        }
+
+        if disconnect_first {
+            // Always tear down a stalled/dead tunnel BEFORE calling PIA/Proton HTTP APIs
+            // so key registration or certificate renewal never hangs on a broken route.
+            let _ = controller.lock().await.disconnect().await;
+            is_connected.store(false, Ordering::SeqCst);
+            if is_stale() {
+                return;
+            }
+        }
+
+        let tunnel_cfg_res = match request.relay.provider {
+            Provider::Mullvad => match &request.mullvad_account {
+                Some(acc) => MullvadClient::build_tunnel_config(acc, &request.relay, &request.settings),
+                None => Err(anyhow::anyhow!(
+                    "Sign in to Mullvad first to connect to Mullvad servers"
+                )),
+            },
+            Provider::Pia => match request.pia_account.clone() {
+                Some(mut acc) => {
+                    let candidates = if request.pia_siblings.is_empty() {
+                        vec![request.relay.clone()]
+                    } else {
+                        request.pia_siblings.clone()
+                    };
+                    let was_connected = is_connected.load(Ordering::SeqCst);
+                    let first_try = if was_connected {
+                        // Fast single-node probe when switching tunnels (4s instead of 24s)
+                        pia.prepare_tunnel_config_with_limit(&mut acc, &candidates, &request.settings, 1)
+                            .await
+                    } else {
+                        pia.prepare_tunnel_config(&mut acc, &candidates, &request.settings)
+                            .await
+                    };
+                    if is_stale() {
+                        return;
+                    }
+                    let final_res = match first_try {
+                        Ok(cfg) => Ok(cfg),
+                        Err(e) if was_connected => {
+                            // PIA :1337/addKey frequently drops requests routed from another VPN exit IP.
+                            // Clear the old tunnel cleanly and retry over the direct connection.
+                            emit_log(
+                                &evt_tx,
+                                &ctx,
+                                format!("Retrying PIA key registration after clearing previous tunnel ({e})"),
+                            );
+                            emit(
+                                &evt_tx,
+                                &ctx,
+                                WorkerEvent::Connecting {
+                                    relay: request.relay.clone(),
+                                    stage: "Refreshing route & retrying PIA gateway...".into(),
+                                },
+                            );
+                            let _ = controller.lock().await.disconnect().await;
+                            is_connected.store(false, Ordering::SeqCst);
+                            if is_stale() {
+                                return;
+                            }
+                            pia.prepare_tunnel_config(&mut acc, &candidates, &request.settings)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if is_stale() {
+                        return;
+                    }
+                    request.pia_account = Some(acc.clone());
+                    emit(&evt_tx, &ctx, WorkerEvent::PiaAccountUpdated(acc));
+                    final_res
+                }
+                None => Err(anyhow::anyhow!(
+                    "Sign in to PIA first to connect to PIA servers"
+                )),
+            },
+            Provider::Proton => match request.proton_account.clone() {
+                Some(acc) => {
+                    let was_connected = is_connected.load(Ordering::SeqCst);
+                    let first_try = proton
+                        .prepare_tunnel_config(&acc, &request.relay, &request.settings)
+                        .await;
+                    if is_stale() {
+                        return;
+                    }
+                    let final_res = match first_try {
+                        Ok(ok) => Ok(ok),
+                        Err(e) if was_connected => {
+                            emit_log(
+                                &evt_tx,
+                                &ctx,
+                                format!("Retrying Proton session after clearing previous tunnel ({e})"),
+                            );
+                            emit(
+                                &evt_tx,
+                                &ctx,
+                                WorkerEvent::Connecting {
+                                    relay: request.relay.clone(),
+                                    stage: "Refreshing route & retrying Proton API...".into(),
+                                },
+                            );
+                            let _ = controller.lock().await.disconnect().await;
+                            is_connected.store(false, Ordering::SeqCst);
+                            if is_stale() {
+                                return;
+                            }
+                            proton
+                                .prepare_tunnel_config(&acc, &request.relay, &request.settings)
+                                .await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    if is_stale() {
+                        return;
+                    }
+                    match final_res {
+                        Ok((cfg, maybe_updated)) => {
+                            if let Some(updated) = maybe_updated {
+                                request.proton_account = Some(updated.clone());
+                                emit(&evt_tx, &ctx, WorkerEvent::ProtonAccountUpdated(updated));
+                            }
+                            Ok(cfg)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                None => Err(anyhow::anyhow!(
+                    "Sign in to Proton VPN first to connect to Proton servers"
+                )),
+            },
+        };
+
+        if is_stale() {
+            return;
+        }
+
+        match tunnel_cfg_res {
+            Ok(mut cfg) => {
+                if let Some((enabled, binaries, ips)) = &request.live_split {
+                    cfg.split_tunnel_enabled = *enabled;
+                    cfg.split_tunnel_binaries = binaries.clone();
+                    cfg.split_tunnel_ips = ips.clone();
+                }
+
+                let using_daemon = controller.lock().await.is_using_daemon();
+                if is_stale() {
+                    return;
+                }
+                emit(
+                    &evt_tx,
+                    &ctx,
+                    WorkerEvent::Connecting {
+                        relay: request.relay.clone(),
+                        stage: if using_daemon {
+                            "Configuring WireGuard via background daemon...".into()
+                        } else {
+                            "Configuring WireGuard & routes...".into()
+                        },
+                    },
+                );
+
+                let mut ctrl = controller.lock().await;
+                if is_stale() {
+                    return;
+                }
+                let connect_res = ctrl.connect(cfg.clone()).await;
+                drop(ctrl);
+
+                if is_stale() {
+                    // User cancelled right while the daemon was finishing setup — clean up!
+                    let _ = controller.lock().await.disconnect().await;
+                    is_connected.store(false, Ordering::SeqCst);
+                    return;
+                }
+
+                match connect_res {
+                    Ok(stats) => {
+                        is_connected.store(true, Ordering::SeqCst);
+                        let relay = request.relay.clone();
+                        let relay_id = relay.id.clone();
+                        emit_log(
+                            &evt_tx,
+                            &ctx,
+                            format!(
+                                "Connected via {} -> {}:{} (tunnel {}, MTU {})",
+                                cfg.provider.display_name(),
+                                cfg.endpoint_ip,
+                                cfg.endpoint_port,
+                                cfg.address_v4,
+                                cfg.mtu
+                            ),
+                        );
+                        let now = Instant::now();
+                        let now_epoch = Utc::now().timestamp().max(0) as u64;
+                        let tracker = StatsTracker::new(&stats, now);
+                        let session = ActiveSession::new(request, attempt, &stats, now, now_epoch);
+                        emit(
+                            &evt_tx,
+                            &ctx,
+                            WorkerEvent::Connected {
+                                relay,
+                                config: cfg,
+                                stats,
+                            },
+                        );
+                        let _ = session_tx.send(InternalConnectMsg::Established {
+                            generation: my_gen,
+                            tracker,
+                            session,
+                        });
+
+                        let tx_ip = evt_tx.clone();
+                        let ctx_ip = ctx.clone();
+                        let gen_ip = Arc::clone(&connect_gen);
+                        tokio::spawn(async move {
+                            for wait_ms in [450u64, 1800, 3500] {
+                                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                                if gen_ip.load(Ordering::SeqCst) != my_gen {
+                                    return;
+                                }
+                                if let Ok(ip) = fetch_public_exit_ip().await {
+                                    if gen_ip.load(Ordering::SeqCst) == my_gen {
+                                        emit_log(
+                                            &tx_ip,
+                                            &ctx_ip,
+                                            format!("Public exit IP resolved: {ip}"),
+                                        );
+                                        emit(
+                                            &tx_ip,
+                                            &ctx_ip,
+                                            WorkerEvent::ExitIpResolved { relay_id, ip },
+                                        );
+                                    }
+                                    return;
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        is_connected.store(false, Ordering::SeqCst);
+                        let msg = format!("{e:#}");
+                        emit_log(&evt_tx, &ctx, format!("Tunnel setup failed: {msg}"));
+                        if attempt > 0
+                            && request.settings.auto_reconnect
+                            && attempt < MAX_AUTO_RECONNECT_ATTEMPTS
+                        {
+                            let _ = session_tx.send(InternalConnectMsg::Failed {
+                                generation: my_gen,
+                                request,
+                                attempt,
+                                error: msg,
+                            });
+                        } else {
+                            emit(&evt_tx, &ctx, WorkerEvent::Disconnected);
+                            emit(
+                                &evt_tx,
+                                &ctx,
+                                WorkerEvent::Error {
+                                    context: "Connection Failed".into(),
+                                    message: msg,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                emit_log(&evt_tx, &ctx, format!("Key/config error: {msg}"));
+                if attempt > 0
+                    && request.settings.auto_reconnect
+                    && attempt < MAX_AUTO_RECONNECT_ATTEMPTS
+                {
+                    let _ = session_tx.send(InternalConnectMsg::Failed {
+                        generation: my_gen,
+                        request,
+                        attempt,
+                        error: msg,
+                    });
+                } else {
+                    if !is_connected.load(Ordering::SeqCst) {
+                        emit(&evt_tx, &ctx, WorkerEvent::Disconnected);
+                    }
+                    emit(
+                        &evt_tx,
+                        &ctx,
+                        WorkerEvent::Error {
+                            context: "Connection Failed".into(),
+                            message: msg,
+                        },
+                    );
+                }
+            }
+        }
+    })
 }
 
 async fn worker_loop(
@@ -302,9 +933,10 @@ async fn worker_loop(
     let ping_gen = Arc::new(AtomicU64::new(0));
     let fastest_gen = Arc::new(AtomicU64::new(0));
     // Updating an atomic in the connect task cannot wake a disabled select! branch.
-    // Send the initial sample to the worker so it starts the timer without another UI command.
-    let (stats_tx, mut stats_rx) = mpsc::unbounded_channel();
+    // Send session state to the worker so it starts the watchdog/stats timer immediately.
+    let (session_tx, mut session_rx) = mpsc::unbounded_channel::<InternalConnectMsg>();
     let mut stats_tracker: Option<StatsTracker> = None;
+    let mut active_session: Option<ActiveSession> = None;
     let mut active_connect_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_ping_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_fastest_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -730,8 +1362,8 @@ async fn worker_loop(
                                 }
                             }
 
-                            // Pick top 10 lowest-ping cities (up to 2 relays per city, max 18 relays)
-                            // for a precise 2-round minimum-RTT verification pass
+                            // Pick top 10 lowest-ping cities (up to 2 highest-weight / lowest-load
+                            // relays per city, max 18 relays) for a 2-round minimum-RTT verification pass
                             let mut ranked_cities: Vec<((Provider, String, String), u32)> =
                                 city_pings
                                     .iter()
@@ -743,17 +1375,19 @@ async fn worker_loop(
 
                             let mut refine_targets: Vec<(String, Ipv4Addr)> = Vec::new();
                             for (city_key, _) in &ranked_cities {
-                                let mut picked_in_city = 0usize;
-                                for r in &candidates {
-                                    if r.provider == city_key.0
-                                        && r.country_code == city_key.1
-                                        && r.city == city_key.2
-                                    {
-                                        refine_targets.push((r.id.clone(), r.ipv4_addr));
-                                        picked_in_city += 1;
-                                        if picked_in_city >= 2 || refine_targets.len() >= 18 {
-                                            break;
-                                        }
+                                let mut city_relays: Vec<&Relay> = candidates
+                                    .iter()
+                                    .filter(|r| {
+                                        r.provider == city_key.0
+                                            && r.country_code == city_key.1
+                                            && r.city == city_key.2
+                                    })
+                                    .collect();
+                                city_relays.sort_by_key(|r| std::cmp::Reverse(r.weight));
+                                for r in city_relays.into_iter().take(2) {
+                                    refine_targets.push((r.id.clone(), r.ipv4_addr));
+                                    if refine_targets.len() >= 18 {
+                                        break;
                                     }
                                 }
                                 if refine_targets.len() >= 18 {
@@ -789,7 +1423,7 @@ async fn worker_loop(
                                 }
                             }
 
-                            // Choose the candidate relay with the lowest exact RTT (or city RTT fallback)
+                            // Choose the candidate relay with the lowest load-adjusted RTT
                             let best = candidates
                                 .iter()
                                 .filter_map(|r| {
@@ -803,15 +1437,18 @@ async fn worker_loop(
                                             ))
                                             .copied()
                                     })?;
-                                    Some((ms, exact.is_none(), r))
+                                    let score = effective_relay_score(r, ms);
+                                    Some((score, ms, exact.is_none(), std::cmp::Reverse(r.weight), r))
                                 })
-                                .min_by_key(|(ms, is_est, _)| (*ms, *is_est));
+                                .min_by_key(|(score, ms, is_est, rev_weight, _)| {
+                                    (*score, *is_est, *ms, *rev_weight)
+                                });
 
                             if fastest_gen.load(Ordering::SeqCst) != my_gen {
                                 return;
                             }
 
-                            if let Some((ping_ms, _, relay)) = best {
+                            if let Some((_, ping_ms, _, _, relay)) = best {
                                 emit_log(
                                     &evt_tx,
                                     &ctx,
@@ -1035,185 +1672,34 @@ async fn worker_loop(
                             prev.abort();
                         }
                         let my_gen = connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
-
-                        let pia = Arc::clone(&pia);
-                        let proton = Arc::clone(&proton_client);
-                        let controller = Arc::clone(&controller);
-                        let is_connected = Arc::clone(&is_connected);
-                        let connect_gen = Arc::clone(&connect_gen);
                         stats_tracker = None;
-                        let stats_tx = stats_tx.clone();
-                        let evt_tx = evt_tx.clone();
-                        let ctx = ctx.clone();
+                        active_session = None;
 
-                        active_connect_task = Some(tokio::spawn(async move {
-                            let is_stale = || connect_gen.load(Ordering::SeqCst) != my_gen;
-
-                            emit(&evt_tx, &ctx, WorkerEvent::Connecting {
-                                relay: relay.clone(),
-                                stage: match relay.provider {
-                                    Provider::Mullvad => "Preparing Mullvad WireGuard tunnel...".into(),
-                                    Provider::Pia => "Registering ephemeral PIA WireGuard key...".into(),
-                                    Provider::Proton => "Preparing Proton WireGuard session...".into(),
-                                },
-                            });
-                            emit_log(&evt_tx, &ctx, format!(
-                                "Connecting to {} ({} / {})",
-                                relay.location_title(),
-                                relay.provider.display_name(),
-                                relay.display_label
-                            ));
-
-                            let tunnel_cfg_res = match relay.provider {
-                                Provider::Mullvad => match mullvad_account {
-                                    Some(acc) => MullvadClient::build_tunnel_config(&acc, &relay, &settings),
-                                    None => Err(anyhow::anyhow!("Sign in to Mullvad first to connect to Mullvad servers")),
-                                },
-                                Provider::Pia => match pia_account {
-                                    Some(mut acc) => {
-                                        let candidates = if pia_siblings.is_empty() {
-                                            vec![relay.clone()]
-                                        } else {
-                                            pia_siblings
-                                        };
-                                        let first_try = pia.prepare_tunnel_config(&mut acc, &candidates, &settings).await;
-                                        if is_stale() {
-                                            return;
-                                        }
-                                        let final_res = match first_try {
-                                            Ok(cfg) => Ok(cfg),
-                                            Err(e) if is_connected.load(Ordering::SeqCst) => {
-                                                // PIA :1337/addKey frequently drops requests routed from another PIA exit IP.
-                                                // Clear the old tunnel cleanly and retry once over the direct connection.
-                                                emit_log(&evt_tx, &ctx, format!("Retrying PIA key registration after clearing previous tunnel ({e})"));
-                                                emit(&evt_tx, &ctx, WorkerEvent::Connecting {
-                                                    relay: relay.clone(),
-                                                    stage: "Refreshing route & retrying PIA gateway...".into(),
-                                                });
-                                                let _ = controller.lock().await.disconnect().await;
-                                                is_connected.store(false, Ordering::SeqCst);
-                                                if is_stale() {
-                                                    return;
-                                                }
-                                                pia.prepare_tunnel_config(&mut acc, &candidates, &settings).await
-                                            }
-                                            Err(e) => Err(e),
-                                        };
-                                        if is_stale() {
-                                            return;
-                                        }
-                                        emit(&evt_tx, &ctx, WorkerEvent::PiaAccountUpdated(acc));
-                                        final_res
-                                    }
-                                    None => Err(anyhow::anyhow!("Sign in to PIA first to connect to PIA servers")),
-                                },
-                                Provider::Proton => match proton_account {
-                                    Some(acc) => {
-                                        let res = proton.prepare_tunnel_config(&acc, &relay, &settings).await;
-                                        if is_stale() {
-                                            return;
-                                        }
-                                        match res {
-                                            Ok((cfg, maybe_updated)) => {
-                                                if let Some(updated) = maybe_updated {
-                                                    emit(&evt_tx, &ctx, WorkerEvent::ProtonAccountUpdated(updated));
-                                                }
-                                                Ok(cfg)
-                                            }
-                                            Err(e) => Err(e),
-                                        }
-                                    }
-                                    None => Err(anyhow::anyhow!("Sign in to Proton VPN first to connect to Proton servers")),
-                                },
-                            };
-
-                            if is_stale() {
-                                return;
-                            }
-
-                            match tunnel_cfg_res {
-                                Ok(cfg) => {
-                                    let using_daemon = controller.lock().await.is_using_daemon();
-                                    if is_stale() {
-                                        return;
-                                    }
-                                    emit(&evt_tx, &ctx, WorkerEvent::Connecting {
-                                        relay: relay.clone(),
-                                        stage: if using_daemon {
-                                            "Configuring WireGuard via background daemon...".into()
-                                        } else {
-                                            "Configuring WireGuard & routes...".into()
-                                        },
-                                    });
-
-                                    let mut ctrl = controller.lock().await;
-                                    if is_stale() {
-                                        return;
-                                    }
-                                    let connect_res = ctrl.connect(cfg.clone()).await;
-                                    drop(ctrl);
-
-                                    if is_stale() {
-                                        // User cancelled right while the daemon was finishing setup — clean up!
-                                        let _ = controller.lock().await.disconnect().await;
-                                        is_connected.store(false, Ordering::SeqCst);
-                                        return;
-                                    }
-
-                                    match connect_res {
-                                        Ok(stats) => {
-                                            is_connected.store(true, Ordering::SeqCst);
-                                            let relay_id = relay.id.clone();
-                                            emit_log(&evt_tx, &ctx, format!(
-                                                "Connected via {} -> {}:{} (tunnel {})",
-                                                cfg.provider.display_name(),
-                                                cfg.endpoint_ip,
-                                                cfg.endpoint_port,
-                                                cfg.address_v4
-                                            ));
-                                            let tracker = StatsTracker::new(&stats, Instant::now());
-                                            emit(&evt_tx, &ctx, WorkerEvent::Connected { relay, config: cfg, stats });
-                                            let _ = stats_tx.send((my_gen, tracker));
-
-                                            let tx_ip = evt_tx.clone();
-                                            let ctx_ip = ctx.clone();
-                                            let gen_ip = Arc::clone(&connect_gen);
-                                            tokio::spawn(async move {
-                                                tokio::time::sleep(Duration::from_millis(450)).await;
-                                                if gen_ip.load(Ordering::SeqCst) != my_gen {
-                                                    return;
-                                                }
-                                                if let Ok(ip) = fetch_public_exit_ip().await {
-                                                    if gen_ip.load(Ordering::SeqCst) == my_gen {
-                                                        emit_log(&tx_ip, &ctx_ip, format!("Public exit IP resolved: {ip}"));
-                                                        emit(&tx_ip, &ctx_ip, WorkerEvent::ExitIpResolved { relay_id, ip });
-                                                    }
-                                                }
-                                            });
-                                        }
-                                        Err(e) => {
-                                            is_connected.store(false, Ordering::SeqCst);
-                                            emit_log(&evt_tx, &ctx, format!("Tunnel setup failed: {e:#}"));
-                                            emit(&evt_tx, &ctx, WorkerEvent::Disconnected);
-                                            emit(&evt_tx, &ctx, WorkerEvent::Error {
-                                                context: "Connection Failed".into(),
-                                                message: format!("{e:#}"),
-                                            });
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    emit_log(&evt_tx, &ctx, format!("Key/config error: {e:#}"));
-                                    if !is_connected.load(Ordering::SeqCst) {
-                                        emit(&evt_tx, &ctx, WorkerEvent::Disconnected);
-                                    }
-                                    emit(&evt_tx, &ctx, WorkerEvent::Error {
-                                        context: "Connection Failed".into(),
-                                        message: format!("{e:#}"),
-                                    });
-                                }
-                            }
-                        }));
+                        let request = ConnectRequest {
+                            relay,
+                            pia_siblings,
+                            mullvad_account,
+                            pia_account,
+                            proton_account,
+                            settings,
+                            live_split: None,
+                        };
+                        active_connect_task = Some(spawn_connect_task(
+                            request,
+                            0,
+                            false,
+                            Duration::ZERO,
+                            None,
+                            my_gen,
+                            Arc::clone(&pia),
+                            Arc::clone(&proton_client),
+                            Arc::clone(&controller),
+                            Arc::clone(&is_connected),
+                            Arc::clone(&connect_gen),
+                            session_tx.clone(),
+                            evt_tx.clone(),
+                            ctx.clone(),
+                        ));
                     }
 
                     WorkerCmd::Disconnect => {
@@ -1247,6 +1733,7 @@ async fn worker_loop(
                         }
 
                         stats_tracker = None;
+                        active_session = None;
                         emit(&evt_tx, &ctx, WorkerEvent::Disconnected);
                         if was_connected {
                             emit_log(&evt_tx, &ctx, "Disconnected cleanly");
@@ -1254,6 +1741,9 @@ async fn worker_loop(
                     }
 
                     WorkerCmd::ApplySplitTunnel { enabled, binaries, ips } => {
+                        if let Some(session) = &mut active_session {
+                            session.request.live_split = Some((enabled, binaries.clone(), ips.clone()));
+                        }
                         if is_connected.load(Ordering::SeqCst) {
                             match controller.lock().await.update_split_tunnel(enabled, binaries, ips).await {
                                 Ok(()) => emit_log(&evt_tx, &ctx, "Updated live split tunneling rules"),
@@ -1337,17 +1827,133 @@ async fn worker_loop(
                 }
             }
 
-            Some((generation, tracker)) = stats_rx.recv() => {
-                if generation == connect_gen.load(Ordering::SeqCst) {
-                    stats_tracker = Some(tracker);
-                    stats_interval.reset();
+            Some(msg) = session_rx.recv() => {
+                match msg {
+                    InternalConnectMsg::Established { generation, tracker, session } => {
+                        if generation == connect_gen.load(Ordering::SeqCst) {
+                            stats_tracker = Some(tracker);
+                            active_session = Some(session);
+                            stats_interval.reset();
+                        }
+                    }
+                    InternalConnectMsg::Failed { generation, mut request, attempt, error } => {
+                        if generation == connect_gen.load(Ordering::SeqCst) {
+                            let next_attempt = attempt + 1;
+                            if request.settings.auto_reconnect && next_attempt <= MAX_AUTO_RECONNECT_ATTEMPTS {
+                                request.rotate_pia_node();
+                                let my_gen = connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                                if let Some(prev) = active_connect_task.take() {
+                                    prev.abort();
+                                }
+                                active_connect_task = Some(spawn_connect_task(
+                                    request,
+                                    next_attempt,
+                                    true,
+                                    reconnect_backoff(next_attempt),
+                                    None,
+                                    my_gen,
+                                    Arc::clone(&pia),
+                                    Arc::clone(&proton_client),
+                                    Arc::clone(&controller),
+                                    Arc::clone(&is_connected),
+                                    Arc::clone(&connect_gen),
+                                    session_tx.clone(),
+                                    evt_tx.clone(),
+                                    ctx.clone(),
+                                ));
+                            } else {
+                                emit(&evt_tx, &ctx, WorkerEvent::Disconnected);
+                                emit(&evt_tx, &ctx, WorkerEvent::Error {
+                                    context: "Reconnect Failed".into(),
+                                    message: error,
+                                });
+                            }
+                        }
+                    }
                 }
             }
+
             _ = stats_interval.tick(), if stats_tracker.is_some() => {
-                if let (Some(tracker), Ok(mut ctrl)) = (&mut stats_tracker, controller.try_lock()) {
-                    if let Ok(stats) = ctrl.stats().await {
-                        if stats.active {
-                            emit(&evt_tx, &ctx, tracker.sample(&stats, Instant::now()));
+                let mut health_action = TunnelHealthAction::Healthy;
+                if let (Some(tracker), Some(session), Ok(mut ctrl)) = (
+                    &mut stats_tracker,
+                    &mut active_session,
+                    controller.try_lock(),
+                ) {
+                    let now = Instant::now();
+                    let now_epoch = Utc::now().timestamp().max(0) as u64;
+                    match ctrl.stats().await {
+                        Ok(stats) => {
+                            if stats.active {
+                                emit(&evt_tx, &ctx, tracker.sample(&stats, now));
+                            }
+                            let (action, confirmed) = session.health.on_stats(
+                                &stats,
+                                now,
+                                now_epoch,
+                                session.request.proton_cert_expires_at(),
+                            );
+                            if confirmed && session.reconnect_attempts > 0 {
+                                session.reconnect_attempts = 0;
+                                emit_log(&evt_tx, &ctx, "WireGuard handshake verified after reconnect");
+                            }
+                            health_action = action;
+                        }
+                        Err(e) => {
+                            health_action = session.health.on_stats_error();
+                            if matches!(health_action, TunnelHealthAction::Reconnect { .. }) {
+                                emit_log(&evt_tx, &ctx, format!("Stats poll error: {e:#}"));
+                            }
+                        }
+                    }
+                }
+
+                if let TunnelHealthAction::Reconnect { reason, rotate_pia_node } = health_action {
+                    stats_tracker = None;
+                    if let Some(mut session) = active_session.take() {
+                        let next_attempt = session.reconnect_attempts.saturating_add(1);
+                        if session.request.settings.auto_reconnect
+                            && next_attempt <= MAX_AUTO_RECONNECT_ATTEMPTS
+                        {
+                            if rotate_pia_node {
+                                session.request.rotate_pia_node();
+                            }
+                            let my_gen = connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                            if let Some(prev) = active_connect_task.take() {
+                                prev.abort();
+                            }
+                            active_connect_task = Some(spawn_connect_task(
+                                session.request,
+                                next_attempt,
+                                true,
+                                reconnect_backoff(next_attempt),
+                                Some(reason),
+                                my_gen,
+                                Arc::clone(&pia),
+                                Arc::clone(&proton_client),
+                                Arc::clone(&controller),
+                                Arc::clone(&is_connected),
+                                Arc::clone(&connect_gen),
+                                session_tx.clone(),
+                                evt_tx.clone(),
+                                ctx.clone(),
+                            ));
+                        } else {
+                            is_connected.store(false, Ordering::SeqCst);
+                            let _ = controller.lock().await.disconnect().await;
+                            let detail = if !session.request.settings.auto_reconnect {
+                                format!("Disconnected: {reason} (auto-reconnect is off)")
+                            } else {
+                                format!(
+                                    "Disconnected after {MAX_AUTO_RECONNECT_ATTEMPTS} reconnect attempts: {reason}"
+                                )
+                            };
+                            emit_log(&evt_tx, &ctx, &detail);
+                            emit(&evt_tx, &ctx, WorkerEvent::Disconnected);
+                            emit(&evt_tx, &ctx, WorkerEvent::Error {
+                                context: "Connection Lost".into(),
+                                message: detail,
+                            });
                         }
                     }
                 }
@@ -1374,12 +1980,183 @@ mod tests {
         stats.tx_bytes += 512;
         for (seconds, expected) in [(2, (2048.0, 256.0)), (3, (0.0, 0.0))] {
             let WorkerEvent::StatsUpdated {
-                rx_bytes, tx_bytes, rx_rate_bps, tx_rate_bps, ..
-            } = tracker.sample(&stats, start + Duration::from_secs(seconds)) else {
+                rx_bytes,
+                tx_bytes,
+                rx_rate_bps,
+                tx_rate_bps,
+                ..
+            } = tracker.sample(&stats, start + Duration::from_secs(seconds))
+            else {
                 unreachable!()
             };
             assert_eq!((rx_rate_bps, tx_rate_bps), expected);
             assert_eq!((rx_bytes, tx_bytes), (4196, 532));
         }
+    }
+
+    #[test]
+    fn health_tracker_detects_initial_handshake_timeout() {
+        let start = Instant::now();
+        let base_epoch = 1_700_000_000u64;
+        let stats = TunnelStats {
+            active: true,
+            last_handshake_epoch_secs: 0,
+            ..Default::default()
+        };
+        let mut health = TunnelHealthTracker::new(&stats, start, base_epoch);
+
+        let (action, _) = health.on_stats(
+            &stats,
+            start + Duration::from_secs(10),
+            base_epoch + 10,
+            None,
+        );
+        assert_eq!(action, TunnelHealthAction::Healthy);
+
+        let (action, _) = health.on_stats(
+            &stats,
+            start + Duration::from_secs(INITIAL_HANDSHAKE_TIMEOUT_SECS),
+            base_epoch + INITIAL_HANDSHAKE_TIMEOUT_SECS,
+            None,
+        );
+        assert!(matches!(
+            action,
+            TunnelHealthAction::Reconnect {
+                rotate_pia_node: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn health_tracker_detects_expired_handshake_after_grace_ticks() {
+        let start = Instant::now();
+        let base_epoch = 1_700_000_000u64;
+        let mut stats = TunnelStats {
+            active: true,
+            last_handshake_epoch_secs: base_epoch + 1,
+            rx_bytes: 1024,
+            tx_bytes: 1024,
+            ..Default::default()
+        };
+        let mut health = TunnelHealthTracker::new(&stats, start, base_epoch);
+
+        let (action, confirmed) =
+            health.on_stats(&stats, start + Duration::from_secs(2), base_epoch + 2, None);
+        assert_eq!(action, TunnelHealthAction::Healthy);
+        assert!(confirmed);
+
+        // Simulate handshake ageing past EXPIRED_HANDSHAKE_SECS without renewal
+        for tick in 1..EXPIRED_HANDSHAKE_GRACE_TICKS {
+            let t = EXPIRED_HANDSHAKE_SECS + u64::from(tick);
+            let (action, confirmed) = health.on_stats(
+                &stats,
+                start + Duration::from_secs(t),
+                base_epoch + 1 + t,
+                None,
+            );
+            assert_eq!(action, TunnelHealthAction::Healthy);
+            assert!(!confirmed);
+        }
+
+        let t = EXPIRED_HANDSHAKE_SECS + u64::from(EXPIRED_HANDSHAKE_GRACE_TICKS);
+        let (action, _) = health.on_stats(
+            &stats,
+            start + Duration::from_secs(t),
+            base_epoch + 1 + t,
+            None,
+        );
+        assert!(matches!(
+            action,
+            TunnelHealthAction::Reconnect {
+                rotate_pia_node: true,
+                ..
+            }
+        ));
+
+        // If a fresh handshake arrives, stale counter resets cleanly
+        stats.last_handshake_epoch_secs = base_epoch + 1 + t;
+        let (action, _) = health.on_stats(
+            &stats,
+            start + Duration::from_secs(t + 1),
+            base_epoch + 2 + t,
+            None,
+        );
+        assert_eq!(action, TunnelHealthAction::Healthy);
+    }
+
+    #[test]
+    fn health_tracker_detects_tx_growing_rx_stalled_blackhole() {
+        let start = Instant::now();
+        let base_epoch = 1_700_000_000u64;
+        let mut stats = TunnelStats {
+            active: true,
+            last_handshake_epoch_secs: base_epoch + 1,
+            rx_bytes: 5000,
+            tx_bytes: 5000,
+            ..Default::default()
+        };
+        let mut health = TunnelHealthTracker::new(&stats, start, base_epoch);
+
+        // Record RX progress at t=130s
+        stats.rx_bytes = 6000;
+        let (action, _) = health.on_stats(
+            &stats,
+            start + Duration::from_secs(130),
+            base_epoch + 130,
+            None,
+        );
+        assert_eq!(action, TunnelHealthAction::Healthy);
+
+        // Now TX grows by >= 2048 while RX stays stuck at 6000 past 145s handshake age and 15s stall
+        stats.tx_bytes += BLACKHOLE_TX_DELTA_BYTES + 100;
+        let (action, _) = health.on_stats(
+            &stats,
+            start + Duration::from_secs(150),
+            base_epoch + 150,
+            None,
+        );
+        assert!(matches!(
+            action,
+            TunnelHealthAction::Reconnect {
+                rotate_pia_node: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn health_tracker_detects_dropped_interface() {
+        let start = Instant::now();
+        let base_epoch = 1_700_000_000u64;
+        let mut stats = TunnelStats {
+            active: true,
+            last_handshake_epoch_secs: base_epoch + 1,
+            ..Default::default()
+        };
+        let mut health = TunnelHealthTracker::new(&stats, start, base_epoch);
+
+        stats.active = false;
+        let (action1, _) = health.on_stats(
+            &stats,
+            start + Duration::from_secs(5),
+            base_epoch + 5,
+            None,
+        );
+        assert_eq!(action1, TunnelHealthAction::Healthy);
+
+        let (action2, _) = health.on_stats(
+            &stats,
+            start + Duration::from_secs(6),
+            base_epoch + 6,
+            None,
+        );
+        assert!(matches!(
+            action2,
+            TunnelHealthAction::Reconnect {
+                rotate_pia_node: false,
+                ..
+            }
+        ));
     }
 }

@@ -18,10 +18,10 @@ pub fn select_representative_targets(
     allow_proton: bool,
     filter: ProviderFilter,
 ) -> Vec<(String, Ipv4Addr)> {
-    let mut seen_cities: HashSet<(Provider, String, String)> = HashSet::new();
-    let mut seen_countries: HashSet<(Provider, String)> = HashSet::new();
-    let mut primary = Vec::new();
-    let mut secondary = Vec::new();
+    // Pick the highest-weight (lowest-load) relay per (provider, country, city) so
+    // latency scans and Fastest Connect don't land on saturated #1 nodes.
+    let mut best_by_city: HashMap<(Provider, String, String), &Relay> = HashMap::new();
+    let mut city_order: Vec<(Provider, String, String)> = Vec::new();
 
     for relay in relays {
         let allowed = match relay.provider {
@@ -37,13 +37,32 @@ pub fn select_representative_targets(
             relay.country_code.clone(),
             relay.city.clone(),
         );
-        if seen_cities.insert(city_key) {
-            let country_key = (relay.provider, relay.country_code.clone());
-            if seen_countries.insert(country_key) {
-                primary.push((relay.id.clone(), relay.ipv4_addr));
-            } else {
-                secondary.push((relay.id.clone(), relay.ipv4_addr));
+        match best_by_city.get_mut(&city_key) {
+            Some(existing) => {
+                if relay.weight > existing.weight {
+                    *existing = relay;
+                }
             }
+            None => {
+                city_order.push(city_key.clone());
+                best_by_city.insert(city_key, relay);
+            }
+        }
+    }
+
+    let mut seen_countries: HashSet<(Provider, String)> = HashSet::new();
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+
+    for city_key in city_order {
+        let Some(relay) = best_by_city.get(&city_key) else {
+            continue;
+        };
+        let country_key = (relay.provider, relay.country_code.clone());
+        if seen_countries.insert(country_key) {
+            primary.push((relay.id.clone(), relay.ipv4_addr));
+        } else {
+            secondary.push((relay.id.clone(), relay.ipv4_addr));
         }
     }
     primary.extend(secondary);

@@ -571,6 +571,8 @@ pub struct ExcludedApp {
 pub struct AppSettings {
     #[serde(default)]
     pub auto_connect_fastest: bool,
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
     pub kill_switch: bool,
     pub allow_lan: bool,
     pub enable_ipv6: bool,
@@ -578,6 +580,9 @@ pub struct AppSettings {
     pub custom_dns_input: String,
     /// 0 means Auto (51820)
     pub mullvad_wg_port: u16,
+    /// 0 means Auto (provider-optimal safe MTU: 1360 Mullvad/Proton, 1280 PIA)
+    #[serde(default)]
+    pub wireguard_mtu: u16,
 
     // Privacy & UI customization
     #[serde(default)]
@@ -611,6 +616,16 @@ pub struct AppSettings {
 }
 
 impl AppSettings {
+    /// Returns the effective WireGuard MTU, honoring a valid user override (1280..=1420)
+    /// or falling back to the provider's safe default.
+    pub fn effective_mtu(&self, provider_default: u32) -> u32 {
+        if (1280..=1420).contains(&self.wireguard_mtu) {
+            u32::from(self.wireguard_mtu)
+        } else {
+            provider_default
+        }
+    }
+
     pub fn active_split_binaries(&self) -> Vec<String> {
         if !self.split_tunnel_enabled {
             return Vec::new();
@@ -638,12 +653,14 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             auto_connect_fastest: false,
+            auto_reconnect: true,
             kill_switch: true,
             allow_lan: true,
             enable_ipv6: false,
             dns_mode: DnsMode::ProviderDefault,
             custom_dns_input: "1.1.1.1".to_string(),
             mullvad_wg_port: 51820,
+            wireguard_mtu: 0,
             hide_ips: false,
             reduce_motion: false,
             hide_title_bar: false,

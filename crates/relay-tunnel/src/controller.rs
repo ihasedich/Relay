@@ -56,6 +56,30 @@ impl TunnelController {
         matches!(self.transport, Some(BackendTransport::Daemon { .. })) || is_daemon_available()
     }
 
+    async fn try_connect_daemon(&mut self) -> bool {
+        #[cfg(unix)]
+        if let Ok(stream) = UnixStream::connect(DAEMON_SOCKET_PATH).await {
+            let (read_half, write_half) = stream.into_split();
+            self.transport = Some(BackendTransport::Daemon {
+                writer: write_half,
+                reader: BufReader::new(read_half),
+            });
+            return true;
+        }
+
+        #[cfg(windows)]
+        if let Ok(stream) = TcpStream::connect(WINDOWS_DAEMON_ADDR).await {
+            let (read_half, write_half) = stream.into_split();
+            self.transport = Some(BackendTransport::Daemon {
+                writer: write_half,
+                reader: BufReader::new(read_half),
+            });
+            return true;
+        }
+
+        false
+    }
+
     async fn ensure_transport(&mut self) -> Result<&mut BackendTransport> {
         if let Some(BackendTransport::ElevatedHelper { child, .. }) = &mut self.transport {
             if let Ok(Some(_)) = child.try_wait() {
@@ -64,23 +88,7 @@ impl TunnelController {
         }
 
         if self.transport.is_none() {
-            #[cfg(unix)]
-            if let Ok(stream) = UnixStream::connect(DAEMON_SOCKET_PATH).await {
-                let (read_half, write_half) = stream.into_split();
-                self.transport = Some(BackendTransport::Daemon {
-                    writer: write_half,
-                    reader: BufReader::new(read_half),
-                });
-            }
-
-            #[cfg(windows)]
-            if let Ok(stream) = TcpStream::connect(WINDOWS_DAEMON_ADDR).await {
-                let (read_half, write_half) = stream.into_split();
-                self.transport = Some(BackendTransport::Daemon {
-                    writer: write_half,
-                    reader: BufReader::new(read_half),
-                });
-            }
+            let _ = self.try_connect_daemon().await;
 
             if self.transport.is_none() {
                 let exe = std::env::current_exe()
@@ -150,11 +158,9 @@ impl TunnelController {
         Ok(self.transport.as_mut().unwrap())
     }
 
-    async fn send_command(&mut self, cmd: HelperCommand) -> Result<HelperResponse> {
-        let mut line = serde_json::to_string(&cmd)?;
-        line.push('\n');
-
+    async fn send_command_once(&mut self, line: &str) -> Result<(String, bool)> {
         let transport = self.ensure_transport().await?;
+        let was_daemon = matches!(transport, BackendTransport::Daemon { .. });
         let mut resp_line = String::new();
 
         let io_res: Result<usize> = match transport {
@@ -184,6 +190,29 @@ impl TunnelController {
                 "Tunnel backend disconnected (authorization canceled or service stopped)"
             ));
         }
+
+        Ok((resp_line, was_daemon))
+    }
+
+    async fn send_command(&mut self, cmd: HelperCommand) -> Result<HelperResponse> {
+        let mut line = serde_json::to_string(&cmd)?;
+        line.push('\n');
+
+        let was_daemon_before = matches!(self.transport, Some(BackendTransport::Daemon { .. }));
+        let resp_line = match self.send_command_once(&line).await {
+            Ok((resp, _)) => resp,
+            Err(first_err) if was_daemon_before => {
+                // If the background daemon restarted or rotated its socket, reconnect once
+                // transparently instead of surfacing a spurious disconnect error.
+                if self.try_connect_daemon().await {
+                    let (resp, _) = self.send_command_once(&line).await?;
+                    resp
+                } else {
+                    return Err(first_err);
+                }
+            }
+            Err(e) => return Err(e),
+        };
 
         let resp: HelperResponse = serde_json::from_str(resp_line.trim())
             .with_context(|| format!("Invalid response from tunnel backend: {}", resp_line.trim()))?;

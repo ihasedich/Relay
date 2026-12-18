@@ -246,7 +246,7 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui, surface: Color32) 
                             let addresses = card_cfg.show_exit_ip || card_cfg.show_local_ip || card_cfg.show_entry_ip;
                             aligned_row(ui, ui.available_width(), HEADER_HEIGHT, |ui| {
                                 if card_cfg.show_handshake {
-                                    handshake_indicator(ui, snap.last_handshake_epoch_secs, accent);
+                                    handshake_indicator(ui, snap.last_handshake_epoch_secs, snap.uptime_secs, accent);
                                 }
                                 ui.label(egui::RichText::new("Tunnel").strong().size(14.0).color(TEXT_PRIMARY));
                                 if split {
@@ -325,17 +325,39 @@ pub fn render_dashboard_hero(app: &mut RelayApp, ui: &mut Ui, surface: Color32) 
     }
 }
 
-fn handshake_indicator(ui: &mut Ui, timestamp: u64, accent: Color32) {
+fn handshake_indicator(ui: &mut Ui, timestamp: u64, uptime_secs: u64, accent: Color32) {
     let (rect, response) = ui.allocate_exact_size(Vec2::new(10.0, HEADER_HEIGHT), Sense::hover());
-    let color = if timestamp == 0 { TEXT_DIM } else { accent };
+    let now_epoch = chrono::Utc::now().timestamp().max(0) as u64;
+    let age = if timestamp == 0 {
+        None
+    } else {
+        Some(now_epoch.saturating_sub(timestamp))
+    };
+    let color = match age {
+        None if uptime_secs >= 10 => ACCENT_UNSECURED,
+        None if uptime_secs >= 5 => ACCENT_CONNECTING,
+        None => TEXT_DIM,
+        Some(a) if a >= 195 => ACCENT_UNSECURED,
+        Some(a) if a >= 155 => ACCENT_CONNECTING,
+        Some(_) => accent,
+    };
     ui.painter().circle_filled(rect.center(), 5.0, color.gamma_multiply(0.16));
     ui.painter().circle_filled(rect.center(), 3.0, color);
-    response.on_hover_ui(|ui| {
-        if timestamp == 0 {
+    response.on_hover_ui(|ui| match age {
+        None if uptime_secs >= 10 => {
+            ui.label("No WireGuard handshake reply yet — checking tunnel");
+        }
+        None => {
             ui.label("Waiting for WireGuard handshake");
-        } else {
-            let age = (chrono::Utc::now().timestamp() as u64).saturating_sub(timestamp);
-            ui.label(format!("Last WireGuard handshake: {age}s ago"));
+        }
+        Some(a) if a >= 195 => {
+            ui.label(format!("WireGuard handshake expired ({a}s ago) — tunnel stalled"));
+        }
+        Some(a) if a >= 155 => {
+            ui.label(format!("WireGuard handshake overdue ({a}s ago) — rekeying"));
+        }
+        Some(a) => {
+            ui.label(format!("Last WireGuard handshake: {a}s ago"));
         }
     });
 }

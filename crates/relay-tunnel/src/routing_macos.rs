@@ -1,5 +1,5 @@
 //! macOS WireGuard tunnel driver (`wireguard-go` utun + UAPI socket + `ifconfig` + `route` +
-//! `scutil`/`networksetup` DNS + `pfctl` Kill Switch & IPv6 leak blocking).
+//! `networksetup` DNS + `pfctl` Kill Switch & IPv6 leak blocking + Wi-Fi gateway roaming).
 
 use crate::protocol::TunnelStats;
 use anyhow::{anyhow, Context, Result};
@@ -21,6 +21,8 @@ const IFACE_FILE: &str = "/var/run/relay/active_iface";
 const GW_FILE: &str = "/var/run/relay/orig_gateway";
 const ENDPOINT_FILE: &str = "/var/run/relay/active_endpoint";
 const DNS_BACKUP_FILE: &str = "/var/run/relay/orig_dns.json";
+const DNS_ROUTES_FILE: &str = "/var/run/relay/dns_routes.json";
+const SPLIT_ROUTES_FILE: &str = "/var/run/relay/split_routes.json";
 const PF_ANCHOR: &str = "dev.relayvpn";
 
 fn run_cmd(program: &str, args: &[&str]) -> Result<String> {
@@ -66,16 +68,26 @@ fn find_wireguard_go() -> Option<PathBuf> {
 
 fn current_default_gateway() -> Option<String> {
     let out = run_cmd("route", &["-n", "get", "default"]).ok()?;
+    let mut iface = None;
+    let mut gw = None;
     for line in out.lines() {
         let t = line.trim();
-        if let Some(gw) = t.strip_prefix("gateway:") {
-            let gw = gw.trim();
-            if !gw.is_empty() {
-                return Some(gw.to_string());
+        if let Some(val) = t.strip_prefix("gateway:") {
+            let val = val.trim();
+            if !val.is_empty() {
+                gw = Some(val.to_string());
+            }
+        } else if let Some(val) = t.strip_prefix("interface:") {
+            let val = val.trim();
+            if !val.is_empty() {
+                iface = Some(val.to_string());
             }
         }
     }
-    None
+    if iface.as_deref().is_some_and(|i| i.starts_with("utun")) {
+        return None;
+    }
+    gw
 }
 
 fn active_network_services() -> Vec<String> {
@@ -102,6 +114,8 @@ fn uapi_request(ifname: &str, payload: &str) -> Result<String> {
     let sock_path = format!("/var/run/wireguard/{ifname}.sock");
     let mut stream = UnixStream::connect(&sock_path)
         .with_context(|| format!("Failed to connect to WireGuard UAPI socket {sock_path}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     stream.write_all(payload.as_bytes())?;
     stream.flush()?;
 
@@ -139,6 +153,26 @@ fn pick_free_utun() -> String {
     "utun31".to_string()
 }
 
+fn is_vpn_internal_dns_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10 || (o[0] == 100 && (o[1] & 0xC0) == 64)
+}
+
+fn remove_saved_split_routes() {
+    if let Ok(raw) = fs::read_to_string(SPLIT_ROUTES_FILE) {
+        if let Ok(saved) = serde_json::from_str::<Vec<String>>(&raw) {
+            for s in saved {
+                if s.contains('/') {
+                    run_cmd_ignore_err("route", &["-n", "delete", "-net", &s]);
+                } else {
+                    run_cmd_ignore_err("route", &["-n", "delete", "-host", &s]);
+                }
+            }
+        }
+        let _ = fs::remove_file(SPLIT_ROUTES_FILE);
+    }
+}
+
 pub fn teardown_tunnel(_ifname: &str) {
     // 1. Flush pf anchor
     run_cmd_ignore_err("pfctl", &["-a", PF_ANCHOR, "-F", "all"]);
@@ -160,9 +194,23 @@ pub fn teardown_tunnel(_ifname: &str) {
         let _ = fs::remove_file(DNS_BACKUP_FILE);
     }
 
-    // 3. Remove split routes, endpoint host route, & stop wireguard-go socket
+    // 3. Remove split routes, DNS host routes, default half-routes, endpoint host route, & utun
+    remove_saved_split_routes();
+
+    if let Ok(raw) = fs::read_to_string(DNS_ROUTES_FILE) {
+        if let Ok(saved) = serde_json::from_str::<Vec<String>>(&raw) {
+            for ip in saved {
+                run_cmd_ignore_err("route", &["-n", "delete", "-host", &ip]);
+            }
+        }
+        let _ = fs::remove_file(DNS_ROUTES_FILE);
+    }
+
     run_cmd_ignore_err("route", &["-n", "delete", "-net", "0.0.0.0/1"]);
     run_cmd_ignore_err("route", &["-n", "delete", "-net", "128.0.0.0/1"]);
+    run_cmd_ignore_err("route", &["-n", "delete", "-inet6", "::/1"]);
+    run_cmd_ignore_err("route", &["-n", "delete", "-inet6", "8000::/1"]);
+
     if let Ok(ep) = fs::read_to_string(ENDPOINT_FILE) {
         let ep = ep.trim();
         if !ep.is_empty() {
@@ -263,6 +311,11 @@ pub fn bring_up_tunnel(cfg: &TunnelConfig, _pinned_pids: &HashSet<u32>) -> Resul
         &[&utun, "inet", local_v4, local_v4, "mtu", &cfg.mtu.to_string(), "up"],
     )?;
 
+    if let Some(v6) = &cfg.address_v6 {
+        let local_v6 = v6.split('/').next().unwrap_or(v6).trim();
+        let _ = run_cmd("ifconfig", &[&utun, "inet6", local_v6, "prefixlen", "128", "alias"]);
+    }
+
     // 4. Pin WireGuard endpoint host route via original gateway, then route 0/1 + 128/1 via utun
     let ep_str = cfg.endpoint_ip.to_string();
     let _ = fs::write(ENDPOINT_FILE, &ep_str);
@@ -271,6 +324,28 @@ pub fn bring_up_tunnel(cfg: &TunnelConfig, _pinned_pids: &HashSet<u32>) -> Resul
     }
     run_cmd("route", &["-n", "add", "-net", "0.0.0.0/1", "-interface", &utun])?;
     run_cmd("route", &["-n", "add", "-net", "128.0.0.0/1", "-interface", &utun])?;
+    if cfg.address_v6.is_some() {
+        let _ = run_cmd("route", &["-n", "add", "-inet6", "::/1", "-interface", &utun]);
+        let _ = run_cmd("route", &["-n", "add", "-inet6", "8000::/1", "-interface", &utun]);
+    }
+
+    // Pin VPN internal DNS servers explicitly through `utun` so a local `10.0.0.0/24` LAN
+    // never hijacks 10.64.0.1 / 10.0.0.242 / 10.2.0.1 away from our /1 tunnel routes.
+    let mut dns_routes = Vec::new();
+    for ip in &cfg.dns_servers {
+        if let IpAddr::V4(v4) = ip {
+            if is_vpn_internal_dns_v4(*v4) {
+                let ip_s = v4.to_string();
+                if run_cmd("route", &["-n", "add", "-host", &ip_s, "-interface", &utun]).is_err() {
+                    let _ = run_cmd("route", &["-n", "change", "-host", &ip_s, "-interface", &utun]);
+                }
+                dns_routes.push(ip_s);
+            }
+        }
+    }
+    if let Ok(json) = serde_json::to_string(&dns_routes) {
+        let _ = fs::write(DNS_ROUTES_FILE, json);
+    }
 
     // 5. Configure DNS on active macOS network services
     if !cfg.dns_servers.is_empty() {
@@ -318,10 +393,13 @@ pub fn apply_firewall_and_split(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| ifname.to_string());
 
-    // Route excluded IPs/CIDRs out original gateway
+    // Replace previous split-tunnel routes cleanly
+    remove_saved_split_routes();
+
     if cfg.split_tunnel_enabled {
         if let Ok(gw) = fs::read_to_string(GW_FILE) {
             let gw = gw.trim();
+            let mut added = Vec::new();
             for raw in &cfg.split_tunnel_ips {
                 let s = raw.trim();
                 if s.is_empty() {
@@ -329,9 +407,14 @@ pub fn apply_firewall_and_split(
                 }
                 if s.contains('/') {
                     run_cmd_ignore_err("route", &["-n", "add", "-net", s, gw]);
+                    added.push(s.to_string());
                 } else if s.parse::<Ipv4Addr>().is_ok() {
                     run_cmd_ignore_err("route", &["-n", "add", "-host", s, gw]);
+                    added.push(s.to_string());
                 }
+            }
+            if let Ok(json) = serde_json::to_string(&added) {
+                let _ = fs::write(SPLIT_ROUTES_FILE, json);
             }
         }
     }
@@ -379,6 +462,27 @@ pub fn apply_firewall_and_split(
     let _ = child.wait_with_output();
     run_cmd_ignore_err("pfctl", &["-e"]);
     Ok(())
+}
+
+/// Detects Wi-Fi / Ethernet default-gateway changes (e.g. roaming or wake from sleep)
+/// and re-pins the WireGuard endpoint host route to the new physical gateway.
+pub fn maintain_tunnel(cfg: &TunnelConfig, _ifname: &str) {
+    let Some(new_gw) = current_default_gateway() else {
+        return;
+    };
+    let old_gw = fs::read_to_string(GW_FILE)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    if new_gw.is_empty() || new_gw == old_gw {
+        return;
+    }
+
+    let ep_str = cfg.endpoint_ip.to_string();
+    if run_cmd("route", &["-n", "change", "-host", &ep_str, &new_gw]).is_err() {
+        let _ = run_cmd("route", &["-n", "add", "-host", &ep_str, &new_gw]);
+    }
+    let _ = fs::write(GW_FILE, &new_gw);
 }
 
 pub fn sync_excluded_binaries(_binaries: &[String], _pinned_pids: &HashSet<u32>) {}

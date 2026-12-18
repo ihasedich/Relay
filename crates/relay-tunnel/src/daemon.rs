@@ -249,7 +249,7 @@ pub fn run_daemon() -> Result<()> {
                     let st = state.clone();
                     let _ = tokio::task::spawn_blocking(move || {
                         if let Ok(mut guard) = st.lock() {
-                            guard.sync_split_tunnel();
+                            guard.periodic_maintain();
                         }
                     }).await;
                 }
@@ -282,6 +282,7 @@ pub fn run_daemon() -> Result<()> {
             .await
             .with_context(|| format!("Failed to bind {WINDOWS_DAEMON_ADDR}"))?;
         let state = Arc::new(Mutex::new(TunnelRuntimeState::new()));
+        let mut maintain_tick = tokio::time::interval(Duration::from_millis(1500));
 
         loop {
             tokio::select! {
@@ -293,6 +294,14 @@ pub fn run_daemon() -> Result<()> {
                             handle_client_lines(r, w, st).await;
                         });
                     }
+                }
+                _ = maintain_tick.tick() => {
+                    let st = state.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Ok(mut guard) = st.lock() {
+                            guard.periodic_maintain();
+                        }
+                    }).await;
                 }
                 _ = tokio::signal::ctrl_c() => break,
             }

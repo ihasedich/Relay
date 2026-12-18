@@ -1,5 +1,6 @@
 //! Linux interface lifecycle, policy routing (fwmark 51820), DNS configuration,
-//! nftables Kill Switch / IPv6 leak protection, and net_cls / cgroup v2 Split Tunneling.
+//! nftables Kill Switch / IPv6 leak protection / TCP MSS clamping / strict rp_filter support,
+//! and net_cls / cgroup v2 Split Tunneling.
 
 use crate::netlink_wg::{configure_wireguard, get_device_stats, WgDeviceParams};
 use crate::protocol::TunnelStats;
@@ -16,8 +17,14 @@ use std::process::{Command, Stdio};
 pub const DEFAULT_IFACE: &str = "relay0";
 const FWMARK: u32 = 51820;
 const ROUTE_TABLE: &str = "51820";
+const RULE_PREF_DNS: &str = "1000";
+const RULE_PREF_SUPPRESS_MAIN: &str = "1010";
+const RULE_PREF_TUNNEL: &str = "1020";
 const NFT_TABLE: &str = "relay_ks";
 const RESOLV_BACKUP_PATH: &str = "/run/relay-resolv.conf.bak";
+const RESOLV_SYMLINK_BACKUP_PATH: &str = "/run/relay-resolv.conf.link";
+const RESOLV_DESIRED_PATH: &str = "/run/relay-resolv.conf.desired";
+const RESOLV_TMP_PATH: &str = "/etc/resolv.conf.relay.tmp";
 
 /// Unique `net_cls.classid` tag (`0x00133701` = 1259265) matched by core `nftables` `meta cgroup`.
 /// Built directly into `nf_tables` (`nft_meta`) with zero external kernel module dependency and
@@ -77,6 +84,54 @@ fn is_systemd_resolved_active() -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Pure helper determining whether `/etc/resolv.conf` actually routes DNS through
+/// `systemd-resolved`'s local stub (`127.0.0.53`).
+///
+/// On many Linux distros (e.g. Arch/Manjaro/Fedora/Debian with NetworkManager),
+/// `systemd-resolved` is running in `foreign` mode while `/etc/resolv.conf` points
+/// directly at the LAN router (`192.168.x.1`). In that mode calling `resolvectl dns`
+/// alone has NO effect on system DNS resolution and leaks or blocks all DNS queries!
+fn uses_systemd_resolved_stub_content(
+    resolved_active: bool,
+    symlink_target: Option<&str>,
+    resolv_conf: &str,
+) -> bool {
+    if !resolved_active {
+        return false;
+    }
+    if let Some(target) = symlink_target {
+        if target.contains("systemd/resolve/stub-resolv.conf") {
+            return true;
+        }
+    }
+    resolv_conf.lines().any(|line| {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            return false;
+        }
+        let mut parts = trimmed.split_whitespace();
+        matches!((parts.next(), parts.next()), (Some("nameserver"), Some("127.0.0.53")))
+    })
+}
+
+fn uses_systemd_resolved_stub() -> bool {
+    if !is_systemd_resolved_active() {
+        return false;
+    }
+    let symlink_target = fs::read_link("/etc/resolv.conf")
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+    let content = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+    uses_systemd_resolved_stub_content(true, symlink_target.as_deref(), &content)
+}
+
+/// Returns true for private/CGNAT DNS addresses used internally by Mullvad (`10.64.0.1`,
+/// `100.64.0.x`), PIA (`10.0.0.242`), and Proton (`10.2.0.1`).
+fn is_vpn_internal_dns_v4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 10 || (o[0] == 100 && (o[1] & 0xC0) == 64)
 }
 
 fn validate_ifname(ifname: &str) -> Result<()> {
@@ -318,6 +373,51 @@ fn parse_excluded_ips(entries: &[String]) -> (Vec<String>, Vec<String>) {
     (v4, v6)
 }
 
+fn delete_rules_at_pref(family: &str, pref: &str) {
+    for _ in 0..8 {
+        let rc = Command::new("ip")
+            .args([family, "rule", "del", "pref", pref])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if !rc.map(|s| s.success()).unwrap_or(false) {
+            break;
+        }
+    }
+}
+
+fn write_resolv_conf_atomic(content: &str) -> Result<()> {
+    fs::write(RESOLV_TMP_PATH, content)
+        .with_context(|| format!("Failed to write {RESOLV_TMP_PATH}"))?;
+    fs::rename(RESOLV_TMP_PATH, "/etc/resolv.conf").with_context(|| {
+        let _ = fs::remove_file(RESOLV_TMP_PATH);
+        "Failed to atomically replace /etc/resolv.conf for VPN DNS"
+    })?;
+    Ok(())
+}
+
+fn restore_resolv_conf() {
+    let _ = fs::remove_file(RESOLV_DESIRED_PATH);
+    let _ = fs::remove_file(RESOLV_TMP_PATH);
+
+    if Path::new(RESOLV_SYMLINK_BACKUP_PATH).exists() {
+        if let Ok(target) = fs::read_to_string(RESOLV_SYMLINK_BACKUP_PATH) {
+            let target = target.trim();
+            if !target.is_empty() {
+                let _ = fs::remove_file("/etc/resolv.conf");
+                let _ = std::os::unix::fs::symlink(target, "/etc/resolv.conf");
+            }
+        }
+        let _ = fs::remove_file(RESOLV_SYMLINK_BACKUP_PATH);
+        let _ = fs::remove_file(RESOLV_BACKUP_PATH);
+    } else if Path::new(RESOLV_BACKUP_PATH).exists() {
+        if let Ok(backup) = fs::read(RESOLV_BACKUP_PATH) {
+            let _ = fs::write("/etc/resolv.conf", backup);
+        }
+        let _ = fs::remove_file(RESOLV_BACKUP_PATH);
+    }
+}
+
 /// Tears down any active Relay interface, policy routing rules, DNS overrides,
 /// split-tunnel cgroup, and nftables kill-switch table cleanly and idempotently.
 pub fn teardown_tunnel(ifname: &str) {
@@ -329,61 +429,47 @@ pub fn teardown_tunnel(ifname: &str) {
 
     run_cmd_ignore_err("nft", &["delete", "table", "inet", NFT_TABLE]);
     cleanup_split_cgroup();
+    restore_resolv_conf();
 
-    if Path::new(RESOLV_BACKUP_PATH).exists() {
-        if let Ok(backup) = fs::read(RESOLV_BACKUP_PATH) {
-            let _ = fs::write("/etc/resolv.conf", backup);
-        }
-        let _ = fs::remove_file(RESOLV_BACKUP_PATH);
+    // Remove prioritized policy routing rules (v4 & v6)
+    for fam in ["-4", "-6"] {
+        delete_rules_at_pref(fam, RULE_PREF_DNS);
+        delete_rules_at_pref(fam, RULE_PREF_SUPPRESS_MAIN);
+        delete_rules_at_pref(fam, RULE_PREF_TUNNEL);
     }
 
+    // Also remove any legacy unprioritized rules left by an older daemon version
     let fwmark_str = FWMARK.to_string();
-    for _ in 0..4 {
-        let rc = Command::new("ip")
-            .args(["-4", "rule", "del", "not", "fwmark", &fwmark_str, "table", ROUTE_TABLE])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !rc.map(|s| s.success()).unwrap_or(false) {
-            break;
+    for fam in ["-4", "-6"] {
+        for _ in 0..4 {
+            let rc = Command::new("ip")
+                .args([fam, "rule", "del", "not", "fwmark", &fwmark_str, "table", ROUTE_TABLE])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if !rc.map(|s| s.success()).unwrap_or(false) {
+                break;
+            }
         }
-    }
-    for _ in 0..4 {
-        let rc = Command::new("ip")
-            .args(["-4", "rule", "del", "table", "main", "suppress_prefixlength", "0"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !rc.map(|s| s.success()).unwrap_or(false) {
-            break;
-        }
-    }
-    for _ in 0..4 {
-        let rc = Command::new("ip")
-            .args(["-6", "rule", "del", "not", "fwmark", &fwmark_str, "table", ROUTE_TABLE])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !rc.map(|s| s.success()).unwrap_or(false) {
-            break;
-        }
-    }
-    for _ in 0..4 {
-        let rc = Command::new("ip")
-            .args(["-6", "rule", "del", "table", "main", "suppress_prefixlength", "0"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        if !rc.map(|s| s.success()).unwrap_or(false) {
-            break;
+        for _ in 0..4 {
+            let rc = Command::new("ip")
+                .args([fam, "rule", "del", "table", "main", "suppress_prefixlength", "0"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            if !rc.map(|s| s.success()).unwrap_or(false) {
+                break;
+            }
         }
     }
 
     run_cmd_ignore_err("ip", &["link", "del", "dev", iface]);
+    run_cmd_ignore_err("resolvectl", &["flush-caches"]);
 }
 
 /// Brings up a full kernel WireGuard tunnel with policy routing, DNS, split tunneling,
-/// and optional kill switch. Automatically rolls back on error.
+/// strict `rp_filter` support, TCP MSS clamping, and optional kill switch.
+/// Automatically rolls back on error.
 pub fn bring_up_tunnel(cfg: &TunnelConfig, pinned_pids: &HashSet<u32>) -> Result<TunnelStats> {
     let ifname = if cfg.interface_name.is_empty() {
         DEFAULT_IFACE
@@ -410,6 +496,9 @@ fn bring_up_inner(
 ) -> Result<TunnelStats> {
     let private_key = decode_wg_key(&cfg.private_key)?;
     let peer_public_key = decode_wg_key(&cfg.peer_public_key)?;
+
+    // Required for policy routing with `not fwmark` on Linux systems with strict `rp_filter=1`.
+    let _ = fs::write("/proc/sys/net/ipv4/conf/all/src_valid_mark", "1\n");
 
     run_cmd("ip", &["link", "add", "dev", ifname, "type", "wireguard"])
         .context("Failed to create kernel WireGuard interface (check kernel wireguard support)")?;
@@ -439,12 +528,40 @@ fn bring_up_inner(
     )?;
     run_cmd(
         "ip",
-        &["-4", "rule", "add", "not", "fwmark", &fwmark_str, "table", ROUTE_TABLE],
+        &[
+            "-4", "rule", "add", "not", "fwmark", &fwmark_str, "table", ROUTE_TABLE, "pref",
+            RULE_PREF_TUNNEL,
+        ],
     )?;
     run_cmd(
         "ip",
-        &["-4", "rule", "add", "table", "main", "suppress_prefixlength", "0"],
+        &[
+            "-4", "rule", "add", "table", "main", "suppress_prefixlength", "0", "pref",
+            RULE_PREF_SUPPRESS_MAIN,
+        ],
     )?;
+
+    // Ensure VPN internal DNS servers (10.64.0.1, 10.0.0.242, 10.2.0.1, etc.) ALWAYS route
+    // through `relay0` (pref 1000) even if the user's local LAN is `10.0.0.0/24` in `table main`!
+    for ip in &cfg.dns_servers {
+        match ip {
+            IpAddr::V4(v4) if is_vpn_internal_dns_v4(*v4) => {
+                let cidr = format!("{v4}/32");
+                let _ = run_cmd(
+                    "ip",
+                    &["-4", "rule", "add", "to", &cidr, "table", ROUTE_TABLE, "pref", RULE_PREF_DNS],
+                );
+            }
+            IpAddr::V6(v6) if cfg.address_v6.is_some() => {
+                let cidr = format!("{v6}/128");
+                let _ = run_cmd(
+                    "ip",
+                    &["-6", "rule", "add", "to", &cidr, "table", ROUTE_TABLE, "pref", RULE_PREF_DNS],
+                );
+            }
+            _ => {}
+        }
+    }
 
     if cfg.address_v6.is_some() {
         run_cmd(
@@ -453,11 +570,17 @@ fn bring_up_inner(
         )?;
         run_cmd(
             "ip",
-            &["-6", "rule", "add", "not", "fwmark", &fwmark_str, "table", ROUTE_TABLE],
+            &[
+                "-6", "rule", "add", "not", "fwmark", &fwmark_str, "table", ROUTE_TABLE, "pref",
+                RULE_PREF_TUNNEL,
+            ],
         )?;
         run_cmd(
             "ip",
-            &["-6", "rule", "add", "table", "main", "suppress_prefixlength", "0"],
+            &[
+                "-6", "rule", "add", "table", "main", "suppress_prefixlength", "0", "pref",
+                RULE_PREF_SUPPRESS_MAIN,
+            ],
         )?;
     }
 
@@ -492,7 +615,7 @@ fn apply_nft_ruleset(ruleset: &str) -> Result<()> {
     Ok(())
 }
 
-/// Live-updates nftables rules + cgroup PID exclusions without dropping the active tunnel.
+/// Live-updates nftables rules + cgroup PID exclusions atomically without dropping the active tunnel.
 pub fn apply_firewall_and_split(
     cfg: &TunnelConfig,
     ifname: &str,
@@ -509,8 +632,6 @@ pub fn apply_firewall_and_split(
         SplitCgroupMode::None
     };
 
-    run_cmd_ignore_err("nft", &["delete", "table", "inet", NFT_TABLE]);
-
     let (excl_v4, excl_v6) = if cfg.split_tunnel_enabled {
         parse_excluded_ips(&cfg.split_tunnel_ips)
     } else {
@@ -519,10 +640,6 @@ pub fn apply_firewall_and_split(
     let need_split_rules = cfg.split_tunnel_enabled
         && (split_mode != SplitCgroupMode::None || !excl_v4.is_empty() || !excl_v6.is_empty());
 
-    if !cfg.kill_switch && !cfg.block_ipv6 && !need_split_rules {
-        return Ok(());
-    }
-
     let tunnel_v4 = cfg
         .address_v4
         .split('/')
@@ -530,9 +647,23 @@ pub fn apply_firewall_and_split(
         .unwrap_or(&cfg.address_v4)
         .trim();
 
+    let vpn_dns_v4: Vec<String> = cfg
+        .dns_servers
+        .iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V4(v4) if is_vpn_internal_dns_v4(*v4) => Some(v4.to_string()),
+            _ => None,
+        })
+        .collect();
+
+    let endpoint = SocketAddr::new(cfg.endpoint_ip, cfg.endpoint_port);
+
+    // 1. Try full ruleset (rp_filter mark restore + TCP MSS clamping + split + kill switch)
     let ruleset = build_nft_ruleset(
         ifname,
         tunnel_v4,
+        Some(endpoint),
+        &vpn_dns_v4,
         cfg.kill_switch,
         cfg.allow_lan,
         cfg.block_ipv6,
@@ -540,22 +671,19 @@ pub fn apply_firewall_and_split(
         split_mode,
         &excl_v4,
         &excl_v6,
+        true,
     );
 
     if let Err(err) = apply_nft_ruleset(&ruleset) {
-        // If the cgroup matcher is unavailable on this kernel (e.g. unrebooted kernel update
-        // without nft_socket), fall back gracefully to IP/CIDR split + killswitch rules so the
-        // VPN tunnel itself still connects cleanly.
+        // 2. Fallback without cgroup matcher if kernel lacks net_cls/nft_socket
         if split_mode != SplitCgroupMode::None {
-            run_cmd_ignore_err("nft", &["delete", "table", "inet", NFT_TABLE]);
             let need_ip_split =
                 cfg.split_tunnel_enabled && (!excl_v4.is_empty() || !excl_v6.is_empty());
-            if !cfg.kill_switch && !cfg.block_ipv6 && !need_ip_split {
-                return Ok(());
-            }
-            let fallback = build_nft_ruleset(
+            let fallback_no_cg = build_nft_ruleset(
                 ifname,
                 tunnel_v4,
+                Some(endpoint),
+                &vpn_dns_v4,
                 cfg.kill_switch,
                 cfg.allow_lan,
                 cfg.block_ipv6,
@@ -563,12 +691,37 @@ pub fn apply_firewall_and_split(
                 SplitCgroupMode::None,
                 &excl_v4,
                 &excl_v6,
+                true,
             );
-            return apply_nft_ruleset(&fallback).with_context(|| {
-                format!("Fallback nftables setup also failed after cgroup error ({err})")
-            });
+            if apply_nft_ruleset(&fallback_no_cg).is_ok() {
+                return Ok(());
+            }
         }
-        return Err(err);
+
+        // 3. Minimal fallback without conntrack/MSS hooks for stripped-down kernels
+        let need_ip_split =
+            cfg.split_tunnel_enabled && (!excl_v4.is_empty() || !excl_v6.is_empty());
+        if !cfg.kill_switch && !cfg.block_ipv6 && !need_ip_split {
+            run_cmd_ignore_err("nft", &["delete", "table", "inet", NFT_TABLE]);
+            return Ok(());
+        }
+        let minimal = build_nft_ruleset(
+            ifname,
+            tunnel_v4,
+            None,
+            &vpn_dns_v4,
+            cfg.kill_switch,
+            cfg.allow_lan,
+            cfg.block_ipv6,
+            need_ip_split,
+            SplitCgroupMode::None,
+            &excl_v4,
+            &excl_v6,
+            false,
+        );
+        return apply_nft_ruleset(&minimal).with_context(|| {
+            format!("Fallback nftables setup also failed after initial error ({err})")
+        });
     }
 
     Ok(())
@@ -578,6 +731,8 @@ pub fn apply_firewall_and_split(
 pub fn build_nft_ruleset(
     ifname: &str,
     tunnel_v4: &str,
+    endpoint: Option<SocketAddr>,
+    vpn_dns_v4: &[String],
     kill_switch: bool,
     allow_lan: bool,
     block_ipv6: bool,
@@ -585,13 +740,60 @@ pub fn build_nft_ruleset(
     split_mode: SplitCgroupMode,
     excl_v4: &[String],
     excl_v6: &[String],
+    include_quality_hooks: bool,
 ) -> String {
     let mut ruleset = String::new();
+    // Atomic table replacement (zero kill-switch gap during live split-tunnel updates)
+    ruleset.push_str(&format!("table inet {NFT_TABLE} {{}}\n"));
+    ruleset.push_str(&format!("delete table inet {NFT_TABLE}\n"));
     ruleset.push_str(&format!("table inet {NFT_TABLE} {{\n"));
+
+    if include_quality_hooks {
+        // Restore fwmark on incoming WireGuard UDP & split-tunnel return packets before
+        // route lookup so strict `rp_filter=1` never drops return packets as martians.
+        ruleset.push_str("  chain rp_in {\n");
+        ruleset.push_str("    type filter hook prerouting priority mangle; policy accept;\n");
+        if let Some(ep) = endpoint {
+            match ep.ip() {
+                IpAddr::V4(v4) => {
+                    ruleset.push_str(&format!(
+                        "    ip saddr {v4} udp sport {} meta mark set {FWMARK}\n",
+                        ep.port()
+                    ));
+                }
+                IpAddr::V6(v6) => {
+                    ruleset.push_str(&format!(
+                        "    ip6 saddr {v6} udp sport {} meta mark set {FWMARK}\n",
+                        ep.port()
+                    ));
+                }
+            }
+        }
+        ruleset.push_str(&format!("    ct mark {FWMARK} meta mark set {FWMARK}\n"));
+        ruleset.push_str("  }\n");
+
+        // Save fwmark to conntrack for return-path RPF + clamp TCP MSS to route MTU to
+        // eliminate PMTU blackholing on PPPoE, DS-Lite, LTE/5G, and constrained links.
+        ruleset.push_str("  chain tunnel_post {\n");
+        ruleset.push_str("    type filter hook postrouting priority mangle; policy accept;\n");
+        ruleset.push_str(&format!("    meta mark {FWMARK} ct mark set {FWMARK}\n"));
+        ruleset.push_str(&format!(
+            "    oifname \"{ifname}\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu\n"
+        ));
+        ruleset.push_str("  }\n");
+    }
 
     if need_split_rules {
         ruleset.push_str("  chain split_route {\n");
         ruleset.push_str("    type route hook output priority mangle; policy accept;\n");
+        // Keep VPN-internal DNS reachable through the tunnel even for split-tunneled apps
+        // on systems where `/etc/resolv.conf` points directly to the VPN DNS server.
+        if !vpn_dns_v4.is_empty() {
+            ruleset.push_str(&format!(
+                "    ip daddr {{ {} }} accept\n",
+                vpn_dns_v4.join(", ")
+            ));
+        }
         match split_mode {
             SplitCgroupMode::NetCls => {
                 ruleset.push_str(&format!(
@@ -664,28 +866,63 @@ pub fn build_nft_ruleset(
 }
 
 fn configure_dns(ifname: &str, dns_servers: &[IpAddr]) -> Result<()> {
-    if is_systemd_resolved_active() {
+    let resolved_active = is_systemd_resolved_active();
+    let stub_active = uses_systemd_resolved_stub();
+
+    if resolved_active {
         let mut args: Vec<String> = vec!["dns".into(), ifname.into()];
         for ip in dns_servers {
             args.push(ip.to_string());
         }
         let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-        run_cmd("resolvectl", &refs)?;
-        run_cmd("resolvectl", &["domain", ifname, "~."])?;
-        Ok(())
-    } else {
-        if !Path::new(RESOLV_BACKUP_PATH).exists() {
-            if let Ok(existing) = fs::read("/etc/resolv.conf") {
-                let _ = fs::write(RESOLV_BACKUP_PATH, existing);
+        if stub_active {
+            run_cmd("resolvectl", &refs)?;
+            run_cmd_ignore_err("resolvectl", &["default-route", ifname, "true"]);
+            run_cmd("resolvectl", &["domain", ifname, "~."])?;
+            run_cmd_ignore_err("resolvectl", &["flush-caches"]);
+            let _ = fs::remove_file(RESOLV_DESIRED_PATH);
+            return Ok(());
+        } else {
+            // Best-effort update resolved too, while managing `/etc/resolv.conf` directly below
+            run_cmd_ignore_err("resolvectl", &refs);
+            run_cmd_ignore_err("resolvectl", &["default-route", ifname, "true"]);
+            run_cmd_ignore_err("resolvectl", &["domain", ifname, "~."]);
+            run_cmd_ignore_err("resolvectl", &["flush-caches"]);
+        }
+    }
+
+    // Back up `/etc/resolv.conf` (preserving symlink target if it was a symlink)
+    if !Path::new(RESOLV_BACKUP_PATH).exists() && !Path::new(RESOLV_SYMLINK_BACKUP_PATH).exists() {
+        if let Ok(link_target) = fs::read_link("/etc/resolv.conf") {
+            let _ = fs::write(
+                RESOLV_SYMLINK_BACKUP_PATH,
+                link_target.to_string_lossy().as_bytes(),
+            );
+        } else if let Ok(existing) = fs::read("/etc/resolv.conf") {
+            let _ = fs::write(RESOLV_BACKUP_PATH, existing);
+        }
+    }
+
+    let mut content = String::from("# Generated by Relay\n");
+    for ip in dns_servers {
+        content.push_str(&format!("nameserver {ip}\n"));
+    }
+    write_resolv_conf_atomic(&content)?;
+    let _ = fs::write(RESOLV_DESIRED_PATH, &content);
+    Ok(())
+}
+
+/// Periodic tunnel maintenance on Linux:
+/// Guards `/etc/resolv.conf` against NetworkManager / DHCP overwrites on non-stub systems
+/// so DNS never silently breaks or leaks mid-session.
+pub fn maintain_tunnel(_cfg: &TunnelConfig, _ifname: &str) {
+    if let Ok(desired) = fs::read_to_string(RESOLV_DESIRED_PATH) {
+        if !desired.is_empty() {
+            let current = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
+            if current != desired {
+                let _ = write_resolv_conf_atomic(&desired);
             }
         }
-        let mut content = String::from("# Generated by Relay\n");
-        for ip in dns_servers {
-            content.push_str(&format!("nameserver {ip}\n"));
-        }
-        fs::write("/etc/resolv.conf", content)
-            .context("Failed to write /etc/resolv.conf for VPN DNS")?;
-        Ok(())
     }
 }
 
@@ -720,9 +957,12 @@ mod tests {
 
     #[test]
     fn generates_valid_split_tunnel_nft_ruleset_net_cls() {
+        let ep = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(193, 138, 218, 74)), 51820);
         let ruleset = build_nft_ruleset(
             "relay0",
             "10.101.9.157",
+            Some(ep),
+            &["10.64.0.1".into()],
             true,
             true,
             true,
@@ -730,11 +970,51 @@ mod tests {
             SplitCgroupMode::NetCls,
             &["1.1.1.1".into(), "192.168.50.0/24".into()],
             &[],
+            true,
         );
+        assert!(ruleset.contains("table inet relay_ks {}\ndelete table inet relay_ks"));
+        assert!(ruleset.contains("ip saddr 193.138.218.74 udp sport 51820 meta mark set 51820"));
+        assert!(ruleset.contains("ct mark 51820 meta mark set 51820"));
+        assert!(ruleset.contains("oifname \"relay0\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu"));
         assert!(ruleset.contains("type route hook output priority mangle"));
+        assert!(ruleset.contains("ip daddr { 10.64.0.1 } accept"));
         assert!(ruleset.contains("meta cgroup 0x00133701 meta mark set 51820"));
         assert!(ruleset.contains("ip daddr { 1.1.1.1, 192.168.50.0/24 } meta mark set 51820"));
         assert!(ruleset.contains("ip saddr 10.101.9.157 oifname != \"relay0\" oifname != \"lo\" masquerade"));
+    }
+
+    #[test]
+    fn detects_systemd_resolved_foreign_vs_stub_mode() {
+        // NetworkManager writing /etc/resolv.conf directly while systemd-resolved is in foreign mode
+        assert!(!uses_systemd_resolved_stub_content(
+            true,
+            None,
+            "# Generated by NetworkManager\nnameserver 192.168.70.1\n"
+        ));
+        // Commented-out 127.0.0.53 should NOT count as stub mode
+        assert!(!uses_systemd_resolved_stub_content(
+            true,
+            None,
+            "# nameserver 127.0.0.53\nnameserver 1.1.1.1\n"
+        ));
+        // Actual stub mode via nameserver 127.0.0.53
+        assert!(uses_systemd_resolved_stub_content(
+            true,
+            None,
+            "nameserver 127.0.0.53\noptions edns0 trust-ad\n"
+        ));
+        // Actual stub mode via systemd stub-resolv.conf symlink
+        assert!(uses_systemd_resolved_stub_content(
+            true,
+            Some("/run/systemd/resolve/stub-resolv.conf"),
+            ""
+        ));
+        // Resolved inactive -> always false
+        assert!(!uses_systemd_resolved_stub_content(
+            false,
+            Some("/run/systemd/resolve/stub-resolv.conf"),
+            "nameserver 127.0.0.53\n"
+        ));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use crate::protocol::{HelperCommand, HelperResponse};
 use crate::routing::{
-    apply_firewall_and_split, bring_up_tunnel, exclude_pid_in_cgroup, query_stats,
+    apply_firewall_and_split, bring_up_tunnel, exclude_pid_in_cgroup, maintain_tunnel, query_stats,
     sync_excluded_binaries, teardown_tunnel, DEFAULT_IFACE,
 };
 use anyhow::{anyhow, Result};
@@ -14,6 +14,7 @@ pub struct TunnelRuntimeState {
     pub active_iface: String,
     pub active_config: Option<TunnelConfig>,
     pub pinned_pids: HashSet<u32>,
+    maintain_tick_counter: u32,
 }
 
 impl Default for TunnelRuntimeState {
@@ -28,6 +29,7 @@ impl TunnelRuntimeState {
             active_iface: DEFAULT_IFACE.to_string(),
             active_config: None,
             pinned_pids: HashSet::new(),
+            maintain_tick_counter: 0,
         }
     }
 
@@ -50,6 +52,20 @@ impl TunnelRuntimeState {
         }
     }
 
+    /// Periodic maintenance hook called by the background daemon (~every 1.5s):
+    /// - syncs split-tunnel binary PIDs every tick
+    /// - every 3rd tick (~4.5s), runs platform tunnel maintenance (Linux `/etc/resolv.conf`
+    ///   drift guard, macOS gateway roam update, etc.).
+    pub fn periodic_maintain(&mut self) {
+        self.sync_split_tunnel();
+        self.maintain_tick_counter = self.maintain_tick_counter.wrapping_add(1);
+        if self.maintain_tick_counter % 3 == 0 {
+            if let Some(cfg) = &self.active_config {
+                maintain_tunnel(cfg, &self.active_iface);
+            }
+        }
+    }
+
     pub fn handle_command(&mut self, cmd: HelperCommand, is_daemon: bool) -> (HelperResponse, bool) {
         match cmd {
             HelperCommand::Connect { config } => {
@@ -61,6 +77,7 @@ impl TunnelRuntimeState {
                 match bring_up_tunnel(&config, &self.pinned_pids) {
                     Ok(stats) => {
                         self.active_config = Some(*config);
+                        self.maintain_tick_counter = 0;
                         (HelperResponse::Ok { stats: Some(stats) }, false)
                     }
                     Err(e) => {
@@ -81,7 +98,11 @@ impl TunnelRuntimeState {
                 (HelperResponse::Ok { stats: None }, false)
             }
             HelperCommand::Stats => {
-                self.sync_split_tunnel();
+                // In ephemeral helper mode (no daemon tick loop), drive periodic sync &
+                // tunnel maintenance from the GUI's 1s Stats poll.
+                if !is_daemon {
+                    self.periodic_maintain();
+                }
                 match query_stats(&self.active_iface) {
                     Ok(stats) => (HelperResponse::Ok { stats: Some(stats) }, false),
                     Err(e) => (

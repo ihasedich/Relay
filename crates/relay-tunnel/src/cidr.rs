@@ -36,7 +36,7 @@ impl Ipv4Cidr {
         format!("{}/{}", Ipv4Addr::from(self.network), self.prefix)
     }
 
-    fn range(self) -> (u32, u32) {
+    pub fn range(self) -> (u32, u32) {
         let mask = prefix_mask(self.prefix);
         let start = self.network & mask;
         let end = start | !mask;
@@ -54,6 +54,17 @@ fn prefix_mask(prefix: u8) -> u32 {
 
 /// Computes minimal IPv4 CIDR blocks representing `0.0.0.0/0` minus all `excluded` CIDRs.
 pub fn compute_allowed_ipv4_cidrs(excluded: &[Ipv4Cidr]) -> Vec<Ipv4Cidr> {
+    compute_allowed_ipv4_cidrs_with_included(excluded, &[])
+}
+
+/// Computes minimal non-overlapping IPv4 CIDR blocks representing `0.0.0.0/0` minus `excluded`,
+/// while guaranteeing every host in `must_include` (such as RFC1918 VPN DNS servers like
+/// `10.64.0.1`, `10.0.0.242`, or `10.2.0.1`) remains routed inside the tunnel even if a broader
+/// LAN range like `10.0.0.0/8` is excluded.
+pub fn compute_allowed_ipv4_cidrs_with_included(
+    excluded: &[Ipv4Cidr],
+    must_include: &[Ipv4Addr],
+) -> Vec<Ipv4Cidr> {
     if excluded.is_empty() {
         return vec![Ipv4Cidr {
             network: 0,
@@ -76,6 +87,47 @@ pub fn compute_allowed_ipv4_cidrs(excluded: &[Ipv4Cidr]) -> Vec<Ipv4Cidr> {
             }
         }
         merged.push((s, e));
+    }
+
+    // Punch out any `must_include` /32 hosts from the excluded ranges so they stay allowed
+    if !must_include.is_empty() {
+        let mut pinned: Vec<u32> = must_include.iter().map(|&ip| u32::from(ip)).collect();
+        pinned.sort_unstable();
+        pinned.dedup();
+
+        let mut carved: Vec<(u32, u32)> = Vec::with_capacity(merged.len() + pinned.len());
+        for (mut s, e) in merged {
+            for &host in &pinned {
+                if host < s {
+                    continue;
+                }
+                if host > e {
+                    break;
+                }
+                if host > s {
+                    carved.push((s, host - 1));
+                }
+                if host == u32::MAX {
+                    s = u32::MAX;
+                    break;
+                }
+                s = host + 1;
+                if s > e {
+                    break;
+                }
+            }
+            if s <= e && !pinned.binary_search(&s).is_ok_and(|_| s == e) {
+                carved.push((s, e));
+            }
+        }
+        merged = carved;
+    }
+
+    if merged.is_empty() {
+        return vec![Ipv4Cidr {
+            network: 0,
+            prefix: 0,
+        }];
     }
 
     // Invert merged excluded ranges inside [0, u32::MAX]
@@ -125,6 +177,14 @@ fn range_to_cidrs(mut start: u64, end: u64, out: &mut Vec<Ipv4Cidr>) {
 mod tests {
     use super::*;
 
+    fn contains_ip(allowed: &[Ipv4Cidr], ip_str: &str) -> bool {
+        let ip = u32::from(ip_str.parse::<Ipv4Addr>().unwrap());
+        allowed.iter().any(|c| {
+            let (s, e) = c.range();
+            ip >= s && ip <= e
+        })
+    }
+
     #[test]
     fn subtracts_lan_and_host_from_default_route() {
         let excl = vec![
@@ -133,17 +193,40 @@ mod tests {
         ];
         let allowed = compute_allowed_ipv4_cidrs(&excl);
         assert!(!allowed.is_empty());
-        // None of the allowed blocks should contain 1.1.1.1 or 192.168.1.42
-        let check_ip = |ip_str: &str| {
-            let ip = u32::from(ip_str.parse::<Ipv4Addr>().unwrap());
-            allowed.iter().any(|c| {
-                let (s, e) = c.range();
-                ip >= s && ip <= e
-            })
-        };
-        assert!(!check_ip("1.1.1.1"));
-        assert!(!check_ip("192.168.1.42"));
-        assert!(check_ip("8.8.8.8"));
-        assert!(check_ip("1.1.1.2"));
+        assert!(!contains_ip(&allowed, "1.1.1.1"));
+        assert!(!contains_ip(&allowed, "192.168.1.42"));
+        assert!(contains_ip(&allowed, "8.8.8.8"));
+        assert!(contains_ip(&allowed, "1.1.1.2"));
+    }
+
+    #[test]
+    fn keeps_vpn_rfc1918_dns_inside_allowed_ips_when_lan_excluded() {
+        let excl = vec![
+            Ipv4Cidr::parse("10.0.0.0/8").unwrap(),
+            Ipv4Cidr::parse("172.16.0.0/12").unwrap(),
+            Ipv4Cidr::parse("192.168.0.0/16").unwrap(),
+            Ipv4Cidr::parse("169.254.0.0/16").unwrap(),
+        ];
+        let vpn_dns = vec![
+            Ipv4Addr::new(10, 64, 0, 1),   // Mullvad
+            Ipv4Addr::new(10, 0, 0, 242),  // PIA
+            Ipv4Addr::new(10, 2, 0, 1),    // Proton
+        ];
+        let allowed = compute_allowed_ipv4_cidrs_with_included(&excl, &vpn_dns);
+
+        // VPN DNS servers MUST be routed through the tunnel
+        assert!(contains_ip(&allowed, "10.64.0.1"));
+        assert!(contains_ip(&allowed, "10.0.0.242"));
+        assert!(contains_ip(&allowed, "10.2.0.1"));
+
+        // Local LAN addresses MUST stay excluded
+        assert!(!contains_ip(&allowed, "10.0.0.1"));
+        assert!(!contains_ip(&allowed, "10.64.0.2"));
+        assert!(!contains_ip(&allowed, "192.168.1.1"));
+        assert!(!contains_ip(&allowed, "172.16.0.5"));
+
+        // Public internet MUST be routed through the tunnel
+        assert!(contains_ip(&allowed, "1.1.1.1"));
+        assert!(contains_ip(&allowed, "8.8.8.8"));
     }
 }
