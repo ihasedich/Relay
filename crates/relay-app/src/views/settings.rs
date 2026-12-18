@@ -248,6 +248,59 @@ fn render_general_tab(
                 }
             });
         });
+
+        ui.add_space(6.0);
+        let cur_port = app.persisted.settings.wireguard_port;
+        theme::aligned_row(ui, inner_w, 26.0, |ui| {
+            ui.label(egui::RichText::new("Port").size(12.5).color(TEXT_PRIMARY))
+                .on_hover_text("WireGuard UDP port for Mullvad & Proton (try 443 or 53 on restricted Wi-Fi; Auto falls back automatically)");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                for (label, val) in [("53", 53u16), ("443", 443u16), ("51820", 51820u16), ("Auto", 0u16)] {
+                    let active = cur_port == val;
+                    if inline_choice_pill(ui, label, active, accent).clicked() && !active {
+                        app.persisted.settings.wireguard_port = val;
+                        if val == 0 {
+                            app.persisted.settings.mullvad_wg_port = 0;
+                        }
+                        changed = true;
+                    }
+                }
+            });
+        });
+
+        let needs_reconnect = app.needs_reconnect_for_settings();
+        let mut trigger_reconnect = false;
+        theme::animated_reveal(
+            ui,
+            ui.id().with("reconnect_apply_reveal"),
+            needs_reconnect,
+            0.18,
+            |ui| {
+                ui.add_space(8.0);
+                let (r_div, _) = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover());
+                ui.painter().line_segment(
+                    [r_div.left_center(), r_div.right_center()],
+                    Stroke::new(1.0_f32, BORDER_SUBTLE),
+                );
+                ui.add_space(8.0);
+                theme::aligned_row(ui, inner_w, 26.0, |ui| {
+                    ui.label(
+                        egui::RichText::new("Reconnect to apply tunnel changes")
+                            .size(11.5)
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if inline_choice_pill(ui, "Reconnect", true, accent).clicked() {
+                            trigger_reconnect = true;
+                        }
+                    });
+                });
+            },
+        );
+        if trigger_reconnect {
+            app.reconnect_current();
+        }
     });
 
     ui.add_space(10.0);

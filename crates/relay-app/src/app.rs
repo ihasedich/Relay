@@ -157,10 +157,16 @@ impl RelayApp {
         let custom_surface_hex = theme::format_hex_rgb(persisted.settings.custom_surface_rgb);
 
         let bridge = BackendBridge::spawn(cc.egui_ctx.clone());
+        bridge.send(WorkerCmd::CheckServiceStatus);
+        bridge.send(WorkerCmd::SyncExistingTunnel {
+            mullvad_account: persisted.active_mullvad().cloned(),
+            pia_account: persisted.active_pia().cloned(),
+            proton_account: persisted.active_proton().cloned(),
+            settings: persisted.settings.clone(),
+        });
         bridge.send(WorkerCmd::RefreshRelays {
             proton_account: persisted.active_proton().cloned(),
         });
-        bridge.send(WorkerCmd::CheckServiceStatus);
 
         let installed_apps = scan_installed_apps();
 
@@ -480,10 +486,10 @@ impl RelayApp {
                         .get(&(r.provider, r.country_code.clone(), r.city.clone()))
                         .copied()
                 })?;
-                Some((ms, exact.is_none(), r))
+                Some((!r.is_standard_routing(), ms, exact.is_none(), std::cmp::Reverse(r.weight), r))
             })
-            .min_by_key(|(ms, is_est, _)| (*ms, *is_est))
-            .map(|(ms, _, r)| (r, ms))
+            .min_by_key(|(non_std, ms, is_est, rev_w, _)| (*non_std, *ms, *is_est, *rev_w))
+            .map(|(_, ms, _, _, r)| (r, ms))
     }
 
     pub fn start_ping_scan(&mut self) {
@@ -725,6 +731,82 @@ impl RelayApp {
         self.bridge.send(WorkerCmd::Disconnect);
     }
 
+    /// Returns true when the user has changed tunnel-level settings (kill switch, LAN, IPv6,
+    /// DNS, MTU, or WireGuard port) that differ from the currently active tunnel.
+    pub fn needs_reconnect_for_settings(&self) -> bool {
+        let ConnectionState::Connected { config, .. } = &self.connection else {
+            return false;
+        };
+        let st = &self.persisted.settings;
+        if config.kill_switch != st.kill_switch || config.allow_lan != st.allow_lan {
+            return true;
+        }
+        let default_mtu = match config.provider {
+            Provider::Pia => 1280,
+            Provider::Mullvad | Provider::Proton => 1360,
+        };
+        if config.mtu != st.effective_mtu(default_mtu) {
+            return true;
+        }
+        if config.provider == Provider::Mullvad {
+            let has_v6_addr = self
+                .persisted
+                .active_mullvad()
+                .and_then(|a| a.ipv6_address.as_ref())
+                .is_some();
+            if has_v6_addr && config.address_v6.is_some() != st.enable_ipv6 {
+                return true;
+            }
+        }
+        if config.provider != Provider::Pia
+            && st.wireguard_port != 0
+            && config.endpoint_port != st.wireguard_port
+        {
+            return true;
+        }
+        if let relay_core::DnsMode::Custom(raw) = &st.dns_mode {
+            let desired = relay_core::DnsMode::parse_custom_dns(raw);
+            if !desired.is_empty() && config.dns_servers != desired {
+                return true;
+            }
+        } else {
+            let expected_default = match config.provider {
+                Provider::Mullvad => std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 64, 0, 1)),
+                Provider::Proton => std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 2, 0, 1)),
+                Provider::Pia => std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 242)),
+            };
+            // PIA gateways can return a region-specific 10.x DNS IP; only flag when custom DNS was active
+            if config.provider != Provider::Pia
+                && st.dns_mode == relay_core::DnsMode::ProviderDefault
+                && config.dns_servers != vec![expected_default]
+            {
+                return true;
+            }
+            if config.provider == Provider::Pia
+                && config
+                    .dns_servers
+                    .iter()
+                    .any(|ip| !matches!(ip, std::net::IpAddr::V4(v4) if v4.octets()[0] == 10))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn reconnect_current(&mut self) {
+        let current = match &self.connection {
+            ConnectionState::Connected { relay, .. } => {
+                self.catalog
+                    .find_by_id(&relay.id)
+                    .cloned()
+                    .unwrap_or_else(|| relay.clone())
+            }
+            _ => return,
+        };
+        self.connect_to_relay(current);
+    }
+
     pub fn export_selected_config(&mut self) {
         let Some(relay) = self.selected_relay().cloned() else {
             self.set_error("Sign in and select a server first to export a WireGuard config");
@@ -755,6 +837,11 @@ impl RelayApp {
                     self.catalog = catalog;
                     self.location_groups = None;
                     self.relays_loading = false;
+                    if let ConnectionState::Connected { relay, .. } = &mut self.connection {
+                        if let Some(full) = self.catalog.find_by_id(&relay.id) {
+                            *relay = full.clone();
+                        }
+                    }
                     self.ensure_valid_selection();
                     if !warnings.is_empty() {
                         self.set_error(warnings.join(" | "));

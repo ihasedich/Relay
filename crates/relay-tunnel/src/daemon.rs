@@ -31,11 +31,25 @@ pub const LAUNCHD_LOG_PATH: &str = "/var/log/relay-daemon.log";
 const MACOS_INSTALL_BIN_PATH: &str = "/usr/local/bin/relay";
 
 #[cfg(target_os = "windows")]
+pub const WINDOWS_DAEMON_PORT: u16 = 49218;
+#[cfg(target_os = "windows")]
 pub const WINDOWS_DAEMON_ADDR: &str = "127.0.0.1:49218";
 #[cfg(target_os = "windows")]
 const WINDOWS_TASK_NAME: &str = "RelayDaemon";
+
 #[cfg(target_os = "windows")]
-const WINDOWS_MARKER_PATH: &str = r"C:\ProgramData\Relay\service.installed";
+fn windows_data_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData"));
+    base.join("Relay")
+}
+
+#[cfg(target_os = "windows")]
+fn windows_marker_path() -> std::path::PathBuf {
+    windows_data_dir().join("service.installed")
+}
 
 /// Returns a human-readable platform service label for the Settings UI.
 pub fn service_display_name() -> &'static str {
@@ -61,11 +75,8 @@ pub fn is_daemon_available() -> bool {
     }
     #[cfg(windows)]
     {
-        std::net::TcpStream::connect_timeout(
-            &WINDOWS_DAEMON_ADDR.parse().unwrap(),
-            Duration::from_millis(120),
-        )
-        .is_ok()
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], WINDOWS_DAEMON_PORT));
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
     }
 }
 
@@ -81,7 +92,7 @@ pub fn is_service_installed() -> bool {
     }
     #[cfg(target_os = "windows")]
     {
-        Path::new(WINDOWS_MARKER_PATH).exists()
+        windows_marker_path().exists()
     }
 }
 
@@ -165,7 +176,7 @@ async fn handle_client_lines<R, W>(
                     Ok(cmd) => {
                         let st_inner = state.clone();
                         let (r, _) = tokio::task::spawn_blocking(move || {
-                            let mut guard = st_inner.lock().unwrap();
+                            let mut guard = st_inner.lock().unwrap_or_else(|e| e.into_inner());
                             guard.handle_command(cmd, true)
                         })
                         .await
@@ -212,6 +223,8 @@ pub fn run_daemon() -> Result<()> {
     if Path::new(DAEMON_SOCKET_PATH).exists() {
         let _ = std::fs::remove_file(DAEMON_SOCKET_PATH);
     }
+    // Recover cleanly if a previous daemon exited uncleanly (crash / SIGKILL / power loss)
+    crate::routing::cleanup_stale_state();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -270,6 +283,8 @@ pub fn run_daemon() -> Result<()> {
 #[cfg(windows)]
 pub fn run_daemon() -> Result<()> {
     use tokio::net::TcpListener;
+
+    crate::routing::cleanup_stale_state();
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -665,7 +680,7 @@ pub fn install_background_service() -> Result<()> {
         .to_str()
         .ok_or_else(|| anyhow!("Executable path is not valid UTF-8"))?;
 
-    let _ = std::fs::create_dir_all(r"C:\ProgramData\Relay");
+    let _ = std::fs::create_dir_all(windows_data_dir());
     let tr = format!("\"{exe_str}\" --daemon");
 
     let out = Command::new("schtasks")
@@ -695,7 +710,7 @@ pub fn install_background_service() -> Result<()> {
     let _ = Command::new("schtasks")
         .args(["/Run", "/TN", WINDOWS_TASK_NAME])
         .status();
-    let _ = std::fs::write(WINDOWS_MARKER_PATH, "installed\n");
+    let _ = std::fs::write(windows_marker_path(), "installed\n");
     Ok(())
 }
 
@@ -710,6 +725,6 @@ pub fn uninstall_background_service() -> Result<()> {
     let _ = Command::new("schtasks")
         .args(["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"])
         .status();
-    let _ = std::fs::remove_file(WINDOWS_MARKER_PATH);
+    let _ = std::fs::remove_file(windows_marker_path());
     Ok(())
 }

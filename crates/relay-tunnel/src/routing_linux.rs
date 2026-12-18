@@ -841,6 +841,10 @@ pub fn build_nft_ruleset(
         ruleset.push_str(&format!("    meta mark {FWMARK} accept\n"));
         ruleset.push_str(&format!("    oifname \"{ifname}\" accept\n"));
         ruleset.push_str("    udp sport 68 udp dport 67 accept\n");
+        if !block_ipv6 {
+            ruleset.push_str("    udp sport 546 udp dport 547 accept\n");
+            ruleset.push_str("    icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n");
+        }
         if allow_lan {
             ruleset.push_str(
                 "    ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 224.0.0.0/4 } accept\n",
@@ -923,6 +927,26 @@ pub fn maintain_tunnel(_cfg: &TunnelConfig, _ifname: &str) {
                 let _ = write_resolv_conf_atomic(&desired);
             }
         }
+    }
+}
+
+/// Recovers stale DNS, interface, or kill-switch state left behind by an unclean shutdown
+/// (e.g. power loss or `SIGKILL` of the daemon).
+pub fn cleanup_stale_state() {
+    let has_stale_dns = Path::new(RESOLV_DESIRED_PATH).exists()
+        || Path::new(RESOLV_BACKUP_PATH).exists()
+        || Path::new(RESOLV_SYMLINK_BACKUP_PATH).exists();
+    let has_stale_iface = Path::new(&format!("/sys/class/net/{DEFAULT_IFACE}")).exists();
+    let has_stale_nft = Command::new("nft")
+        .args(["list", "table", "inet", NFT_TABLE])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|st| st.success())
+        .unwrap_or(false);
+
+    if has_stale_dns || has_stale_iface || has_stale_nft {
+        teardown_tunnel(DEFAULT_IFACE);
     }
 }
 

@@ -1,6 +1,7 @@
 use crate::catalog::{canonical_country_name, country_centroid};
 use crate::crypto::generate_proton_keypair;
 use crate::models::{
+    DEFAULT_TUNNEL_INTERFACE,
     AppSettings, DnsMode, ProtonAccountState, ProtonLoginOutcome, ProtonPending2Fa, Provider,
     Relay, TunnelConfig,
 };
@@ -783,11 +784,11 @@ impl ProtonClient {
             relay_id: relay.id.clone(),
             relay_location: relay.location_title(),
             relay_hostname: relay.display_label.clone(),
-            interface_name: "relay0".to_string(),
+            interface_name: DEFAULT_TUNNEL_INTERFACE.to_string(),
             private_key: acc.x25519_private_key.clone(),
             peer_public_key,
             endpoint_ip: IpAddr::V4(relay.ipv4_addr),
-            endpoint_port: PROTON_WG_PORT,
+            endpoint_port: settings.effective_wg_port(Provider::Proton, relay.default_port),
             address_v4: PROTON_CLIENT_IPV4_CIDR.to_string(),
             address_v6: None,
             dns_servers,
@@ -923,6 +924,8 @@ fn map_logicals_to_relays(
         };
 
         let weight = 100u32.saturating_sub(logical.load).max(1);
+        let secure_core = (logical.features & 1) != 0;
+        let tor = (logical.features & 2) != 0;
         let port_forward = (logical.features & 4) != 0;
 
         relays.push(Relay {
@@ -945,6 +948,8 @@ fn map_logicals_to_relays(
             daita: false,
             port_forward,
             geo_located: false,
+            secure_core,
+            tor,
             hosting_provider: None,
             weight,
         });
@@ -954,10 +959,7 @@ fn map_logicals_to_relays(
 
 fn resolve_proton_dns(mode: &DnsMode) -> Vec<IpAddr> {
     if let DnsMode::Custom(raw) = mode {
-        let parsed: Vec<IpAddr> = raw
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-            .collect();
+        let parsed = DnsMode::parse_custom_dns(raw);
         if !parsed.is_empty() {
             return parsed;
         }

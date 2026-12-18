@@ -155,7 +155,7 @@ impl TunnelController {
             }
         }
 
-        Ok(self.transport.as_mut().unwrap())
+        self.transport.as_mut().ok_or_else(|| anyhow!("Tunnel backend transport unavailable"))
     }
 
     async fn send_command_once(&mut self, line: &str) -> Result<(String, bool)> {
@@ -226,7 +226,7 @@ impl TunnelController {
             })
             .await?
         {
-            HelperResponse::Ok { stats } => Ok(stats.unwrap_or_default()),
+            HelperResponse::Ok { stats, .. } => Ok(stats.unwrap_or_default()),
             HelperResponse::Error { message } => Err(anyhow!(message)),
         }
     }
@@ -246,8 +246,24 @@ impl TunnelController {
             return Ok(TunnelStats::default());
         }
         match self.send_command(HelperCommand::Stats).await? {
-            HelperResponse::Ok { stats } => Ok(stats.unwrap_or_default()),
+            HelperResponse::Ok { stats, .. } => Ok(stats.unwrap_or_default()),
             HelperResponse::Error { message } => Err(anyhow!(message)),
+        }
+    }
+
+    /// Queries an already-running background daemon for an active tunnel session so a freshly
+    /// launched GUI can reattach instead of showing Disconnected. Gracefully returns `Ok(None)`
+    /// when no daemon is running or when talking to an older daemon that predates `Status`.
+    pub async fn status(&mut self) -> Result<Option<(TunnelConfig, TunnelStats)>> {
+        if self.transport.is_none() && !is_daemon_available() {
+            return Ok(None);
+        }
+        match self.send_command(HelperCommand::Status).await? {
+            HelperResponse::Ok {
+                stats: Some(stats),
+                config: Some(cfg),
+            } if stats.active => Ok(Some((*cfg, stats))),
+            HelperResponse::Ok { .. } | HelperResponse::Error { .. } => Ok(None),
         }
     }
 

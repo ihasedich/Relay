@@ -48,6 +48,12 @@ pub enum WorkerCmd {
         city_pings: HashMap<(Provider, String, String), u32>,
     },
     CheckServiceStatus,
+    SyncExistingTunnel {
+        mullvad_account: Option<MullvadAccountState>,
+        pia_account: Option<PiaAccountState>,
+        proton_account: Option<ProtonAccountState>,
+        settings: AppSettings,
+    },
     InstallService,
     UninstallService,
     LoginMullvad {
@@ -267,6 +273,7 @@ struct ConnectRequest {
     proton_account: Option<ProtonAccountState>,
     settings: AppSettings,
     live_split: Option<(bool, Vec<String>, Vec<String>)>,
+    port_fallback_idx: usize,
 }
 
 impl ConnectRequest {
@@ -275,6 +282,23 @@ impl ConnectRequest {
             self.pia_siblings.rotate_left(1);
             self.relay = self.pia_siblings[0].clone();
         }
+    }
+
+    /// When port is set to Auto (`wireguard_port == 0`) and initial handshake times out
+    /// (common on hotel/school/mobile networks blocking UDP 51820), cycles to the next
+    /// supported alternate UDP port (e.g. 443, 53, 500).
+    fn advance_wg_port(&mut self) -> Option<u16> {
+        if self.settings.wireguard_port != 0 {
+            return None;
+        }
+        let ports = AppSettings::fallback_wg_ports(self.relay.provider);
+        if ports.len() <= 1 {
+            return None;
+        }
+        self.port_fallback_idx = (self.port_fallback_idx + 1) % ports.len();
+        let next_port = ports[self.port_fallback_idx];
+        self.relay.default_port = next_port;
+        Some(next_port)
     }
 
     fn proton_cert_expires_at(&self) -> Option<i64> {
@@ -286,12 +310,49 @@ impl ConnectRequest {
     }
 }
 
+fn synthetic_relay_from_config(cfg: &TunnelConfig) -> Relay {
+    let (city, country_name) = match cfg.relay_location.split_once(", ") {
+        Some((c, country)) => (c.to_string(), country.to_string()),
+        None => (cfg.relay_location.clone(), cfg.relay_location.clone()),
+    };
+    let ipv4_addr = match cfg.endpoint_ip {
+        std::net::IpAddr::V4(v4) => v4,
+        std::net::IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+    };
+    Relay {
+        id: cfg.relay_id.clone(),
+        provider: cfg.provider,
+        country_code: String::new(),
+        country_name,
+        city,
+        hostname: cfg.relay_hostname.clone(),
+        display_label: cfg.relay_hostname.clone(),
+        ipv4_addr,
+        ipv6_addr: None,
+        default_port: cfg.endpoint_port,
+        public_key: Some(cfg.peer_public_key.clone()),
+        pia_region_id: None,
+        pia_cn: None,
+        latitude: None,
+        longitude: None,
+        owned: false,
+        daita: false,
+        port_forward: false,
+        geo_located: false,
+        secure_core: false,
+        tor: false,
+        hosting_provider: None,
+        weight: 100,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TunnelHealthAction {
     Healthy,
     Reconnect {
         reason: &'static str,
         rotate_pia_node: bool,
+        try_alt_port: bool,
     },
 }
 
@@ -340,6 +401,7 @@ impl TunnelHealthTracker {
                     TunnelHealthAction::Reconnect {
                         reason: "tunnel interface dropped",
                         rotate_pia_node: false,
+                        try_alt_port: false,
                     },
                     false,
                 );
@@ -370,6 +432,7 @@ impl TunnelHealthTracker {
                     TunnelHealthAction::Reconnect {
                         reason: "initial WireGuard handshake timed out",
                         rotate_pia_node: true,
+                        try_alt_port: true,
                     },
                     false,
                 );
@@ -385,6 +448,7 @@ impl TunnelHealthTracker {
                     TunnelHealthAction::Reconnect {
                         reason: "WireGuard session expired (no handshake reply)",
                         rotate_pia_node: true,
+                        try_alt_port: false,
                     },
                     newly_confirmed,
                 );
@@ -402,6 +466,7 @@ impl TunnelHealthTracker {
                 TunnelHealthAction::Reconnect {
                     reason: "tunnel stalled (outgoing traffic gets no response)",
                     rotate_pia_node: true,
+                    try_alt_port: false,
                 },
                 newly_confirmed,
             );
@@ -415,6 +480,7 @@ impl TunnelHealthTracker {
                     TunnelHealthAction::Reconnect {
                         reason: "renewing expiring Proton WireGuard certificate",
                         rotate_pia_node: false,
+                        try_alt_port: false,
                     },
                     newly_confirmed,
                 );
@@ -430,6 +496,7 @@ impl TunnelHealthTracker {
             TunnelHealthAction::Reconnect {
                 reason: "lost contact with tunnel daemon",
                 rotate_pia_node: false,
+                try_alt_port: false,
             }
         } else {
             TunnelHealthAction::Healthy
@@ -957,6 +1024,85 @@ async fn worker_loop(
                         });
                     }
 
+                    WorkerCmd::SyncExistingTunnel {
+                        mullvad_account,
+                        pia_account,
+                        proton_account,
+                        settings,
+                    } => {
+                        if !is_connected.load(Ordering::SeqCst) && is_daemon_available() {
+                            if let Ok(Some((cfg, stats))) = controller.lock().await.status().await {
+                                let my_gen = connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
+                                is_connected.store(true, Ordering::SeqCst);
+                                let relay = synthetic_relay_from_config(&cfg);
+                                let relay_id = relay.id.clone();
+                                let now = Instant::now();
+                                let now_epoch = Utc::now().timestamp().max(0) as u64;
+                                emit_log(
+                                    &evt_tx,
+                                    &ctx,
+                                    format!(
+                                        "Reattached to active daemon tunnel: {} ({} -> {}:{})",
+                                        cfg.relay_location,
+                                        cfg.provider.display_name(),
+                                        cfg.endpoint_ip,
+                                        cfg.endpoint_port
+                                    ),
+                                );
+                                stats_tracker = Some(StatsTracker::new(&stats, now));
+                                let request = ConnectRequest {
+                                    relay: relay.clone(),
+                                    pia_siblings: Vec::new(),
+                                    mullvad_account,
+                                    pia_account,
+                                    proton_account,
+                                    settings,
+                                    live_split: None,
+                                    port_fallback_idx: 0,
+                                };
+                                active_session = Some(ActiveSession::new(
+                                    request,
+                                    0,
+                                    &stats,
+                                    now,
+                                    now_epoch,
+                                ));
+                                stats_interval.reset();
+                                emit(
+                                    &evt_tx,
+                                    &ctx,
+                                    WorkerEvent::Connected {
+                                        relay,
+                                        config: cfg,
+                                        stats,
+                                    },
+                                );
+
+                                let tx_ip = evt_tx.clone();
+                                let ctx_ip = ctx.clone();
+                                let gen_ip = Arc::clone(&connect_gen);
+                                tokio::spawn(async move {
+                                    for wait_ms in [250u64, 1500, 3500] {
+                                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                                        if gen_ip.load(Ordering::SeqCst) != my_gen {
+                                            return;
+                                        }
+                                        if let Ok(ip) = fetch_public_exit_ip().await {
+                                            if gen_ip.load(Ordering::SeqCst) == my_gen {
+                                                emit(
+                                                    &tx_ip,
+                                                    &ctx_ip,
+                                                    WorkerEvent::ExitIpResolved { relay_id, ip },
+                                                );
+                                            }
+                                            return;
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+
                     WorkerCmd::InstallService => {
                         let svc_name = service_display_name();
                         emit_log(&evt_tx, &ctx, format!("Installing {svc_name} background daemon..."));
@@ -1274,6 +1420,19 @@ async fn worker_loop(
                                 );
                                 return;
                             }
+
+                            // Exclude Proton Tor & Secure Core double-hop servers from Fastest Connect
+                            // unless the candidate pool contains nothing else.
+                            let standard_candidates: Vec<Relay> = candidates
+                                .iter()
+                                .filter(|r| r.is_standard_routing())
+                                .cloned()
+                                .collect();
+                            let candidates = if standard_candidates.is_empty() {
+                                candidates
+                            } else {
+                                standard_candidates
+                            };
 
                             emit_log(
                                 &evt_tx,
@@ -1683,6 +1842,7 @@ async fn worker_loop(
                             proton_account,
                             settings,
                             live_split: None,
+                            port_fallback_idx: 0,
                         };
                         active_connect_task = Some(spawn_connect_task(
                             request,
@@ -1908,7 +2068,12 @@ async fn worker_loop(
                     }
                 }
 
-                if let TunnelHealthAction::Reconnect { reason, rotate_pia_node } = health_action {
+                if let TunnelHealthAction::Reconnect {
+                    reason,
+                    rotate_pia_node,
+                    try_alt_port,
+                } = health_action
+                {
                     stats_tracker = None;
                     if let Some(mut session) = active_session.take() {
                         let next_attempt = session.reconnect_attempts.saturating_add(1);
@@ -1917,6 +2082,18 @@ async fn worker_loop(
                         {
                             if rotate_pia_node {
                                 session.request.rotate_pia_node();
+                            }
+                            if try_alt_port {
+                                if let Some(alt_port) = session.request.advance_wg_port() {
+                                    emit_log(
+                                        &evt_tx,
+                                        &ctx,
+                                        format!(
+                                            "Watchdog: trying alternate WireGuard UDP port {alt_port} for {}",
+                                            session.request.relay.provider.display_name()
+                                        ),
+                                    );
+                                }
                             }
                             let my_gen = connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
                             if let Some(prev) = active_connect_task.take() {
@@ -2023,6 +2200,7 @@ mod tests {
             action,
             TunnelHealthAction::Reconnect {
                 rotate_pia_node: true,
+                try_alt_port: true,
                 ..
             }
         ));
@@ -2158,5 +2336,53 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn port_fallback_cycles_in_auto_mode_and_respects_manual_override() {
+        let relay = Relay {
+            id: "mullvad:se-got-wg-001".into(),
+            provider: Provider::Mullvad,
+            country_code: "SE".into(),
+            country_name: "Sweden".into(),
+            city: "Gothenburg".into(),
+            hostname: "se-got-wg-001".into(),
+            display_label: "se-got-wg-001".into(),
+            ipv4_addr: Ipv4Addr::new(193, 138, 218, 74),
+            ipv6_addr: None,
+            default_port: 51820,
+            public_key: Some("abc".into()),
+            pia_region_id: None,
+            pia_cn: None,
+            latitude: None,
+            longitude: None,
+            owned: true,
+            daita: false,
+            port_forward: false,
+            geo_located: false,
+            secure_core: false,
+            tor: false,
+            hosting_provider: None,
+            weight: 100,
+        };
+
+        let mut req = ConnectRequest {
+            relay,
+            pia_siblings: Vec::new(),
+            mullvad_account: None,
+            pia_account: None,
+            proton_account: None,
+            settings: AppSettings::default(),
+            live_split: None,
+            port_fallback_idx: 0,
+        };
+        assert_eq!(req.advance_wg_port(), Some(443));
+        assert_eq!(req.relay.default_port, 443);
+        assert_eq!(req.advance_wg_port(), Some(53));
+        assert_eq!(req.relay.default_port, 53);
+
+        // Explicit user port override disables automatic port fallback
+        req.settings.wireguard_port = 51820;
+        assert_eq!(req.advance_wg_port(), None);
     }
 }

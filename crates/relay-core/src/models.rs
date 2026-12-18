@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+/// Default WireGuard interface name used across tunnel configs (overridden on macOS/Windows).
+pub const DEFAULT_TUNNEL_INTERFACE: &str = "relay0";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
@@ -99,11 +102,20 @@ pub struct Relay {
     pub daita: bool,
     pub port_forward: bool,
     pub geo_located: bool,
+    #[serde(default)]
+    pub secure_core: bool,
+    #[serde(default)]
+    pub tor: bool,
     pub hosting_provider: Option<String>,
     pub weight: u32,
 }
 
 impl Relay {
+    /// Returns true for normal single-hop relays (excludes Proton Secure Core double-hop & Tor exits).
+    pub fn is_standard_routing(&self) -> bool {
+        !self.secure_core && !self.tor
+    }
+
     pub fn location_title(&self) -> String {
         if self.city.is_empty() || self.city.eq_ignore_ascii_case(&self.country_name) {
             self.country_name.clone()
@@ -346,6 +358,13 @@ pub enum DnsMode {
 }
 
 impl DnsMode {
+    /// Parses a comma- or whitespace-separated list of custom DNS IP addresses.
+    pub fn parse_custom_dns(raw: &str) -> Vec<IpAddr> {
+        raw.split(|c: char| c == ',' || c.is_whitespace())
+            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+            .collect()
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             DnsMode::ProviderDefault => "Provider Default",
@@ -578,8 +597,12 @@ pub struct AppSettings {
     pub enable_ipv6: bool,
     pub dns_mode: DnsMode,
     pub custom_dns_input: String,
-    /// 0 means Auto (51820)
+    /// Legacy Mullvad WireGuard port field (kept for persisted config backwards compatibility).
+    #[serde(default)]
     pub mullvad_wg_port: u16,
+    /// User-selected WireGuard UDP port override for Mullvad & Proton (0 = Auto with port fallback).
+    #[serde(default)]
+    pub wireguard_port: u16,
     /// 0 means Auto (provider-optimal safe MTU: 1360 Mullvad/Proton, 1280 PIA)
     #[serde(default)]
     pub wireguard_mtu: u16,
@@ -626,6 +649,31 @@ impl AppSettings {
         }
     }
 
+    /// Returns the effective WireGuard UDP port for Mullvad or Proton.
+    /// `wireguard_port == 0` means Auto (uses `relay_default_port` and permits automatic fallback).
+    pub fn effective_wg_port(&self, provider: Provider, relay_default_port: u16) -> u16 {
+        if self.wireguard_port != 0 {
+            return self.wireguard_port;
+        }
+        if provider == Provider::Mullvad
+            && self.mullvad_wg_port != 0
+            && self.mullvad_wg_port != 51820
+        {
+            return self.mullvad_wg_port;
+        }
+        relay_default_port
+    }
+
+    /// Alternative WireGuard UDP ports supported by each provider when UDP 51820 is blocked
+    /// on restricted Wi-Fi, hotel, corporate, or cellular networks.
+    pub fn fallback_wg_ports(provider: Provider) -> &'static [u16] {
+        match provider {
+            Provider::Mullvad => &[51820, 443, 53, 123],
+            Provider::Proton => &[51820, 443, 500, 4500],
+            Provider::Pia => &[],
+        }
+    }
+
     pub fn active_split_binaries(&self) -> Vec<String> {
         if !self.split_tunnel_enabled {
             return Vec::new();
@@ -659,7 +707,8 @@ impl Default for AppSettings {
             enable_ipv6: false,
             dns_mode: DnsMode::ProviderDefault,
             custom_dns_input: "1.1.1.1".to_string(),
-            mullvad_wg_port: 51820,
+            mullvad_wg_port: 0,
+            wireguard_port: 0,
             wireguard_mtu: 0,
             hide_ips: false,
             reduce_motion: false,

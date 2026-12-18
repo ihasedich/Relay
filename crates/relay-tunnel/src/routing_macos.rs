@@ -23,6 +23,8 @@ const ENDPOINT_FILE: &str = "/var/run/relay/active_endpoint";
 const DNS_BACKUP_FILE: &str = "/var/run/relay/orig_dns.json";
 const DNS_ROUTES_FILE: &str = "/var/run/relay/dns_routes.json";
 const SPLIT_ROUTES_FILE: &str = "/var/run/relay/split_routes.json";
+const PF_RULES_FILE: &str = "/var/run/relay/pf.conf";
+const PF_TOKEN_FILE: &str = "/var/run/relay/pf_token";
 const PF_ANCHOR: &str = "dev.relayvpn";
 
 fn run_cmd(program: &str, args: &[&str]) -> Result<String> {
@@ -52,6 +54,8 @@ fn find_wireguard_go() -> Option<PathBuf> {
     for candidate in [
         "/opt/homebrew/bin/wireguard-go",
         "/usr/local/bin/wireguard-go",
+        "/opt/local/bin/wireguard-go",
+        "/run/current-system/sw/bin/wireguard-go",
         "/usr/bin/wireguard-go",
     ] {
         if Path::new(candidate).exists() {
@@ -174,8 +178,19 @@ fn remove_saved_split_routes() {
 }
 
 pub fn teardown_tunnel(_ifname: &str) {
-    // 1. Flush pf anchor
+    // 1. Flush pf anchor, restore stock /etc/pf.conf, and release our pfctl -E reference token
     run_cmd_ignore_err("pfctl", &["-a", PF_ANCHOR, "-F", "all"]);
+    if Path::new(PF_RULES_FILE).exists() {
+        let _ = fs::remove_file(PF_RULES_FILE);
+        run_cmd_ignore_err("pfctl", &["-f", "/etc/pf.conf"]);
+    }
+    if let Ok(token) = fs::read_to_string(PF_TOKEN_FILE) {
+        let token = token.trim();
+        if !token.is_empty() {
+            run_cmd_ignore_err("pfctl", &["-X", token]);
+        }
+        let _ = fs::remove_file(PF_TOKEN_FILE);
+    }
 
     // 2. Restore DNS on network services
     if let Ok(raw) = fs::read_to_string(DNS_BACKUP_FILE) {
@@ -421,6 +436,10 @@ pub fn apply_firewall_and_split(
 
     run_cmd_ignore_err("pfctl", &["-a", PF_ANCHOR, "-F", "all"]);
     if !cfg.kill_switch && !cfg.block_ipv6 {
+        if Path::new(PF_RULES_FILE).exists() {
+            let _ = fs::remove_file(PF_RULES_FILE);
+            run_cmd_ignore_err("pfctl", &["-f", "/etc/pf.conf"]);
+        }
         return Ok(());
     }
 
@@ -428,12 +447,20 @@ pub fn apply_firewall_and_split(
     if cfg.kill_switch {
         pf.push_str("pass quick on lo0 all\n");
         pf.push_str(&format!("pass quick on {utun} all\n"));
+        pf.push_str("pass out quick proto udp from any port 68 to any port 67\n");
+        if !cfg.block_ipv6 {
+            pf.push_str("pass out quick inet6 proto udp from any port 546 to any port 547\n");
+            pf.push_str("pass out quick inet6 proto icmp6 all\n");
+        }
         pf.push_str(&format!(
             "pass out quick proto udp to {} port {}\n",
             cfg.endpoint_ip, cfg.endpoint_port
         ));
         if cfg.allow_lan {
             pf.push_str("pass quick to { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }\n");
+            if !cfg.block_ipv6 {
+                pf.push_str("pass quick inet6 to { fe80::/10, fc00::/7 }\n");
+            }
         }
         if cfg.split_tunnel_enabled {
             for ip in &cfg.split_tunnel_ips {
@@ -446,26 +473,70 @@ pub fn apply_firewall_and_split(
         pf.push_str("block drop out all\n");
     } else if cfg.block_ipv6 {
         pf.push_str("pass quick on lo0 all\n");
+        if cfg.allow_lan {
+            pf.push_str("pass quick inet6 to { fe80::/10, fc00::/7 }\n");
+        }
         pf.push_str("block drop out inet6 all\n");
     }
 
+    // Write the anchor rules and explicitly hook `anchor "dev.relayvpn"` on top of stock
+    // `/etc/pf.conf` — stock macOS `/etc/pf.conf` does NOT evaluate custom anchors otherwise.
+    fs::write(PF_RULES_FILE, pf.as_bytes()).context("Failed to write macOS pf anchor rules")?;
+    let base_pf = fs::read_to_string("/etc/pf.conf").unwrap_or_default();
+    let combined = format!(
+        "{base_pf}\nanchor \"{PF_ANCHOR}\"\nload anchor \"{PF_ANCHOR}\" from \"{PF_RULES_FILE}\"\n"
+    );
+
     let mut child = Command::new("pfctl")
-        .args(["-a", PF_ANCHOR, "-f", "-"])
+        .args(["-f", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .context("Failed to spawn pfctl")?;
     if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(pf.as_bytes())?;
+        stdin.write_all(combined.as_bytes())?;
     }
     let _ = child.wait_with_output();
-    run_cmd_ignore_err("pfctl", &["-e"]);
+
+    // Enable pf with a reference-counted token if we don't already hold one.
+    if !Path::new(PF_TOKEN_FILE).exists() {
+        if let Ok(out) = Command::new("pfctl").arg("-E").output() {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            for line in text.lines() {
+                if let Some(tok) = line.split("Token :").nth(1) {
+                    let tok = tok.trim();
+                    if !tok.is_empty() {
+                        let _ = fs::write(PF_TOKEN_FILE, tok);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
-/// Detects Wi-Fi / Ethernet default-gateway changes (e.g. roaming or wake from sleep)
-/// and re-pins the WireGuard endpoint host route to the new physical gateway.
+fn reapply_dns_macos(dns_servers: &[IpAddr]) {
+    if dns_servers.is_empty() {
+        return;
+    }
+    let dns_strs: Vec<String> = dns_servers.iter().map(|ip| ip.to_string()).collect();
+    for svc in active_network_services() {
+        let mut args = vec!["-setdnsservers".to_string(), svc];
+        args.extend(dns_strs.clone());
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        run_cmd_ignore_err("networksetup", &refs);
+    }
+}
+
+/// Detects Wi-Fi / Ethernet default-gateway changes (e.g. roaming or wake from sleep),
+/// re-pins the WireGuard endpoint host route to the new physical gateway, and re-applies
+/// VPN DNS in case DHCP reset `networksetup` servers on wake.
 pub fn maintain_tunnel(cfg: &TunnelConfig, _ifname: &str) {
     let Some(new_gw) = current_default_gateway() else {
         return;
@@ -483,6 +554,18 @@ pub fn maintain_tunnel(cfg: &TunnelConfig, _ifname: &str) {
         let _ = run_cmd("route", &["-n", "add", "-host", &ep_str, &new_gw]);
     }
     let _ = fs::write(GW_FILE, &new_gw);
+    reapply_dns_macos(&cfg.dns_servers);
+}
+
+/// Recovers any leftover utun, pf rules, or DNS overrides left behind by an unclean daemon exit.
+pub fn cleanup_stale_state() {
+    if Path::new(IFACE_FILE).exists()
+        || Path::new(DNS_BACKUP_FILE).exists()
+        || Path::new(PF_RULES_FILE).exists()
+        || Path::new(PF_TOKEN_FILE).exists()
+    {
+        teardown_tunnel(DEFAULT_IFACE);
+    }
 }
 
 pub fn sync_excluded_binaries(_binaries: &[String], _pinned_pids: &HashSet<u32>) {}

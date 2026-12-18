@@ -1235,6 +1235,12 @@ fn relay_row(
             *right_x = tr.left() - 5.0;
         };
 
+        if relay.tor {
+            paint_tag(&mut right_cursor, "TOR", ACCENT_CONNECTING);
+        }
+        if relay.secure_core {
+            paint_tag(&mut right_cursor, "SC", PROTON_FG);
+        }
         if relay.port_forward {
             paint_tag(&mut right_cursor, "PF", PIA_FG);
         }

@@ -1,6 +1,7 @@
 use crate::catalog::{canonical_country_name, country_centroid, normalize_pia_city};
 use crate::crypto::generate_wg_keypair;
-use crate::models::{AppSettings, DnsMode, PiaAccountState, Provider, Relay, TunnelConfig};
+use crate::models::{
+    DEFAULT_TUNNEL_INTERFACE,AppSettings, DnsMode, PiaAccountState, Provider, Relay, TunnelConfig};
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use reqwest::Certificate;
@@ -283,6 +284,8 @@ impl PiaClient {
                     daita: false,
                     port_forward: region.port_forward,
                     geo_located: region.geo,
+                    secure_core: false,
+                    tor: false,
                     hosting_provider: None,
                     weight: 100,
                 });
@@ -453,7 +456,7 @@ impl PiaClient {
                 relay_id: relay.id.clone(),
                 relay_location: relay.location_title(),
                 relay_hostname: relay.display_label.clone(),
-                interface_name: "relay0".to_string(),
+                interface_name: DEFAULT_TUNNEL_INTERFACE.to_string(),
                 private_key: kp.private_key,
                 peer_public_key: server_key,
                 endpoint_ip,
@@ -478,10 +481,7 @@ impl PiaClient {
 
 fn resolve_pia_dns(mode: &DnsMode, gateway_dns: &[String]) -> Vec<IpAddr> {
     if let DnsMode::Custom(raw) = mode {
-        let parsed: Vec<IpAddr> = raw
-            .split(|c: char| c == ',' || c.is_whitespace())
-            .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-            .collect();
+        let parsed = DnsMode::parse_custom_dns(raw);
         if !parsed.is_empty() {
             return parsed;
         }

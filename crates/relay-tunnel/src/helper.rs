@@ -78,7 +78,7 @@ impl TunnelRuntimeState {
                     Ok(stats) => {
                         self.active_config = Some(*config);
                         self.maintain_tick_counter = 0;
-                        (HelperResponse::Ok { stats: Some(stats) }, false)
+                        (HelperResponse::ok(Some(stats)), false)
                     }
                     Err(e) => {
                         self.active_config = None;
@@ -95,7 +95,7 @@ impl TunnelRuntimeState {
                 teardown_tunnel(&self.active_iface);
                 self.active_config = None;
                 self.pinned_pids.clear();
-                (HelperResponse::Ok { stats: None }, false)
+                (HelperResponse::ok(None), false)
             }
             HelperCommand::Stats => {
                 // In ephemeral helper mode (no daemon tick loop), drive periodic sync &
@@ -104,7 +104,7 @@ impl TunnelRuntimeState {
                     self.periodic_maintain();
                 }
                 match query_stats(&self.active_iface) {
-                    Ok(stats) => (HelperResponse::Ok { stats: Some(stats) }, false),
+                    Ok(stats) => (HelperResponse::ok(Some(stats)), false),
                     Err(e) => (
                         HelperResponse::Error {
                             message: format!("{e:#}"),
@@ -113,6 +113,28 @@ impl TunnelRuntimeState {
                     ),
                 }
             }
+            HelperCommand::Status => match query_stats(&self.active_iface) {
+                Ok(stats) => {
+                    let config = if stats.active {
+                        self.active_config.clone().map(Box::new)
+                    } else {
+                        None
+                    };
+                    (
+                        HelperResponse::Ok {
+                            stats: Some(stats),
+                            config,
+                        },
+                        false,
+                    )
+                }
+                Err(e) => (
+                    HelperResponse::Error {
+                        message: format!("{e:#}"),
+                    },
+                    false,
+                ),
+            },
             HelperCommand::UpdateSplitTunnel {
                 enabled,
                 binaries,
@@ -125,7 +147,7 @@ impl TunnelRuntimeState {
                     let cfg_clone = cfg.clone();
                     match apply_firewall_and_split(&cfg_clone, &self.active_iface, &self.pinned_pids)
                     {
-                        Ok(()) => (HelperResponse::Ok { stats: None }, false),
+                        Ok(()) => (HelperResponse::ok(None), false),
                         Err(e) => (
                             HelperResponse::Error {
                                 message: format!("{e:#}"),
@@ -134,14 +156,14 @@ impl TunnelRuntimeState {
                         ),
                     }
                 } else {
-                    (HelperResponse::Ok { stats: None }, false)
+                    (HelperResponse::ok(None), false)
                 }
             }
             HelperCommand::ExcludePid { pid } => {
                 self.pinned_pids.insert(pid);
                 if self.active_config.is_some() {
                     match exclude_pid_in_cgroup(pid) {
-                        Ok(()) => (HelperResponse::Ok { stats: None }, false),
+                        Ok(()) => (HelperResponse::ok(None), false),
                         Err(e) => (
                             HelperResponse::Error {
                                 message: format!("{e:#}"),
@@ -150,14 +172,14 @@ impl TunnelRuntimeState {
                         ),
                     }
                 } else {
-                    (HelperResponse::Ok { stats: None }, false)
+                    (HelperResponse::ok(None), false)
                 }
             }
             HelperCommand::Shutdown => {
                 if !is_daemon {
                     self.teardown_if_active();
                 }
-                (HelperResponse::Ok { stats: None }, !is_daemon)
+                (HelperResponse::ok(None), !is_daemon)
             }
         }
     }

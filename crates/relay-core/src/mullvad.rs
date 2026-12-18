@@ -1,6 +1,7 @@
 use crate::catalog::canonical_country_name;
 use crate::crypto::generate_wg_keypair;
 use crate::models::{
+    DEFAULT_TUNNEL_INTERFACE,
     AppSettings, DnsMode, MullvadAccountState, MullvadDevice, MullvadLoginOutcome,
     MullvadPendingDeviceLimit, Provider, Relay, TunnelConfig,
 };
@@ -472,6 +473,8 @@ impl MullvadClient {
                 daita: r.daita,
                 port_forward: false,
                 geo_located: false,
+                secure_core: false,
+                tor: false,
                 hosting_provider: r.provider,
                 weight: r.weight.max(1),
             });
@@ -492,11 +495,7 @@ impl MullvadClient {
             .ok_or_else(|| anyhow!("Mullvad relay {} is missing public key", relay.hostname))?;
 
         let dns_servers = resolve_mullvad_dns(&settings.dns_mode);
-        let endpoint_port = if settings.mullvad_wg_port == 0 {
-            relay.default_port
-        } else {
-            settings.mullvad_wg_port
-        };
+        let endpoint_port = settings.effective_wg_port(Provider::Mullvad, relay.default_port);
 
         let address_v6 = if settings.enable_ipv6 {
             account.ipv6_address.clone()
@@ -509,7 +508,7 @@ impl MullvadClient {
             relay_id: relay.id.clone(),
             relay_location: relay.location_title(),
             relay_hostname: relay.hostname.clone(),
-            interface_name: "relay0".to_string(),
+            interface_name: DEFAULT_TUNNEL_INTERFACE.to_string(),
             private_key: account.wg_private_key.clone(),
             peer_public_key,
             endpoint_ip: IpAddr::V4(relay.ipv4_addr),
@@ -536,10 +535,7 @@ fn resolve_mullvad_dns(mode: &DnsMode) -> Vec<IpAddr> {
         DnsMode::MullvadAdTrackerBlock => vec![MULLVAD_AD_TRACKER_DNS_V4],
         DnsMode::MullvadAdTrackerMalwareBlock => vec![MULLVAD_AD_TRACKER_MALWARE_DNS_V4],
         DnsMode::Custom(raw) => {
-            let parsed: Vec<IpAddr> = raw
-                .split(|c: char| c == ',' || c.is_whitespace())
-                .filter_map(|s| s.trim().parse::<IpAddr>().ok())
-                .collect();
+            let parsed = DnsMode::parse_custom_dns(raw);
             if parsed.is_empty() {
                 vec![MULLVAD_DEFAULT_DNS_V4]
             } else {

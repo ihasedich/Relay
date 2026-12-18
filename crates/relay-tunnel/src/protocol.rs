@@ -9,6 +9,9 @@ pub enum HelperCommand {
     },
     Disconnect,
     Stats,
+    /// Queries live tunnel stats alongside the active `TunnelConfig` so a newly opened
+    /// GUI window can seamlessly reattach to an already-running background daemon tunnel.
+    Status,
     UpdateSplitTunnel {
         enabled: bool,
         binaries: Vec<String>,
@@ -26,10 +29,21 @@ pub enum HelperResponse {
     Ok {
         #[serde(default)]
         stats: Option<TunnelStats>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        config: Option<Box<TunnelConfig>>,
     },
     Error {
         message: String,
     },
+}
+
+impl HelperResponse {
+    pub fn ok(stats: Option<TunnelStats>) -> Self {
+        Self::Ok {
+            stats,
+            config: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

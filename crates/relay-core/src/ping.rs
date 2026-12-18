@@ -39,7 +39,9 @@ pub fn select_representative_targets(
         );
         match best_by_city.get_mut(&city_key) {
             Some(existing) => {
-                if relay.weight > existing.weight {
+                let candidate_rank = (relay.is_standard_routing(), relay.weight);
+                let existing_rank = (existing.is_standard_routing(), existing.weight);
+                if candidate_rank > existing_rank {
                     *existing = relay;
                 }
             }

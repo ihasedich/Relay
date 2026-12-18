@@ -575,7 +575,9 @@ impl ServerCatalog {
 
                 let cities: Vec<CityGroup> = city_map
                     .into_iter()
-                    .map(|(city, relays)| {
+                    .map(|(city, mut relays)| {
+                        // Place standard single-hop relays before Proton Secure Core / Tor exits
+                        relays.sort_by_key(|r| (!r.is_standard_routing(), std::cmp::Reverse(r.weight)));
                         let city_mv = relays.iter().any(|r| r.provider == Provider::Mullvad);
                         let city_pia = relays.iter().any(|r| r.provider == Provider::Pia);
                         let city_proton = relays.iter().any(|r| r.provider == Provider::Proton);
@@ -616,7 +618,7 @@ impl ServerCatalog {
         has_pia: bool,
         has_proton: bool,
     ) -> Option<Relay> {
-        let pool: Vec<&Relay> = relays
+        let all_allowed: Vec<&Relay> = relays
             .iter()
             .filter(|r| match r.provider {
                 Provider::Mullvad => has_mv,
@@ -624,6 +626,16 @@ impl ServerCatalog {
                 Provider::Proton => has_proton,
             })
             .collect();
+        let standard_pool: Vec<&Relay> = all_allowed
+            .iter()
+            .copied()
+            .filter(|r| r.is_standard_routing())
+            .collect();
+        let pool = if standard_pool.is_empty() {
+            all_allowed
+        } else {
+            standard_pool
+        };
 
         if pool.is_empty() {
             return None;
@@ -696,6 +708,8 @@ mod tests {
             daita: false,
             port_forward: provider == Provider::Pia,
             geo_located: false,
+            secure_core: false,
+            tor: false,
             hosting_provider: None,
             weight: 100,
         }
@@ -740,5 +754,36 @@ mod tests {
         assert_eq!(normalize_pia_city("US", "US New York"), "New York");
         assert_eq!(normalize_pia_city("GB", "UK London"), "London");
         assert_eq!(normalize_pia_city("CH", "Switzerland"), "Switzerland");
+    }
+
+    #[test]
+    fn prefers_standard_relays_over_tor_and_secure_core() {
+        let mut tor = sample_relay("proton:DE#1-TOR", Provider::Proton, "DE", "Frankfurt");
+        tor.tor = true;
+        tor.weight = 99;
+        let mut sc = sample_relay("proton:CH-DE#1", Provider::Proton, "DE", "Frankfurt");
+        sc.secure_core = true;
+        sc.weight = 98;
+        let mut std_relay = sample_relay("proton:DE#42", Provider::Proton, "DE", "Frankfurt");
+        std_relay.weight = 40;
+
+        let catalog = ServerCatalog::merge(vec![], vec![], vec![tor.clone(), sc.clone(), std_relay.clone()]);
+        let grouped = catalog.grouped(ProviderFilter::All, "");
+        assert_eq!(grouped[0].cities[0].relays[0].id, "proton:DE#42");
+
+        for _ in 0..10 {
+            let picked = ServerCatalog::pick_relay(&catalog.relays, false, false, true).unwrap();
+            assert_eq!(picked.id, "proton:DE#42");
+        }
+
+        let reps = crate::ping::select_representative_targets(
+            &catalog.relays,
+            false,
+            false,
+            true,
+            ProviderFilter::All,
+        );
+        assert_eq!(reps.len(), 1);
+        assert_eq!(reps[0].0, "proton:DE#42");
     }
 }
