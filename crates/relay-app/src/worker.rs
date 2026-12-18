@@ -245,6 +245,45 @@ fn emit_log(tx: &mpsc::UnboundedSender<WorkerEvent>, ctx: &egui::Context, msg: i
     emit(tx, ctx, WorkerEvent::Log(format!("[{ts}] {}", msg.into())));
 }
 
+fn proton_account_changed(before: &ProtonAccountState, after: &ProtonAccountState) -> bool {
+    before.access_token != after.access_token
+        || before.refresh_token != after.refresh_token
+        || before.max_tier != after.max_tier
+        || before.plan_title != after.plan_title
+        || before.certificate_pem != after.certificate_pem
+        || before.cert_expires_at != after.cert_expires_at
+        || before.x25519_private_key != after.x25519_private_key
+        || before.ed25519_pubkey_pem != after.ed25519_pubkey_pem
+}
+
+fn spawn_exit_ip_lookup(
+    evt_tx: mpsc::UnboundedSender<WorkerEvent>,
+    ctx: egui::Context,
+    connect_gen: Arc<AtomicU64>,
+    my_gen: u64,
+    relay_id: String,
+    waits_ms: [u64; 3],
+    log_result: bool,
+) {
+    tokio::spawn(async move {
+        for wait_ms in waits_ms {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            if connect_gen.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            if let Ok(ip) = fetch_public_exit_ip().await {
+                if connect_gen.load(Ordering::SeqCst) == my_gen {
+                    if log_result {
+                        emit_log(&evt_tx, &ctx, format!("Public exit IP resolved: {ip}"));
+                    }
+                    emit(&evt_tx, &ctx, WorkerEvent::ExitIpResolved { relay_id, ip });
+                }
+                return;
+            }
+        }
+    });
+}
+
 fn reconnect_backoff(attempt: u8) -> Duration {
     match attempt {
         0 => Duration::ZERO,
@@ -291,6 +330,19 @@ impl ConnectRequest {
         if self.relay.provider == Provider::Pia && self.pia_siblings.len() > 1 {
             self.pia_siblings.rotate_left(1);
             self.relay = self.pia_siblings[0].clone();
+        }
+    }
+
+    fn sync_selected_pia_sibling(&mut self, chosen_relay_id: &str) {
+        if self.relay.provider == Provider::Pia && self.relay.id != chosen_relay_id {
+            if let Some(pos) = self
+                .pia_siblings
+                .iter()
+                .position(|s| s.id == chosen_relay_id)
+            {
+                self.pia_siblings.rotate_left(pos);
+                self.relay = self.pia_siblings[0].clone();
+            }
         }
     }
 
@@ -516,6 +568,7 @@ impl TunnelHealthTracker {
 
 struct ActiveSession {
     request: ConnectRequest,
+    config: Box<TunnelConfig>,
     health: TunnelHealthTracker,
     reconnect_attempts: u8,
 }
@@ -523,6 +576,7 @@ struct ActiveSession {
 impl ActiveSession {
     fn new(
         request: ConnectRequest,
+        config: Box<TunnelConfig>,
         reconnect_attempts: u8,
         stats: &TunnelStats,
         now: Instant,
@@ -530,6 +584,7 @@ impl ActiveSession {
     ) -> Self {
         Self {
             request,
+            config,
             health: TunnelHealthTracker::new(stats, now, now_epoch),
             reconnect_attempts,
         }
@@ -548,11 +603,16 @@ enum InternalConnectMsg {
         attempt: u8,
         error: String,
     },
+    ConfigFailedKeepPrevious {
+        generation: u64,
+        error: String,
+    },
 }
 
 struct StatsTracker {
     prev_rx: u64,
     prev_tx: u64,
+    last_handshake_epoch_secs: u64,
     prev_sample: Instant,
 }
 
@@ -561,6 +621,7 @@ impl StatsTracker {
         Self {
             prev_rx: stats.rx_bytes,
             prev_tx: stats.tx_bytes,
+            last_handshake_epoch_secs: stats.last_handshake_epoch_secs,
             prev_sample: now,
         }
     }
@@ -736,16 +797,21 @@ fn spawn_connect_task(
                 )),
             },
             Provider::Proton => match request.proton_account.clone() {
-                Some(acc) => {
+                Some(orig_acc) => {
+                    let mut acc = orig_acc.clone();
                     let was_connected = is_connected.load(Ordering::SeqCst);
                     let first_try = proton
-                        .prepare_tunnel_config(&acc, &request.relay, &request.settings)
+                        .prepare_tunnel_config(&mut acc, &request.relay, &request.settings)
                         .await;
+                    if proton_account_changed(&orig_acc, &acc) {
+                        request.proton_account = Some(acc.clone());
+                        emit(&evt_tx, &ctx, WorkerEvent::ProtonAccountUpdated(acc.clone()));
+                    }
                     if is_stale() {
                         return;
                     }
                     let final_res = match first_try {
-                        Ok(ok) => Ok(ok),
+                        Ok((cfg, _)) => Ok(cfg),
                         Err(e) if was_connected => {
                             emit_log(
                                 &evt_tx,
@@ -765,25 +831,22 @@ fn spawn_connect_task(
                             if is_stale() {
                                 return;
                             }
-                            proton
-                                .prepare_tunnel_config(&acc, &request.relay, &request.settings)
-                                .await
+                            let before_retry = acc.clone();
+                            let retry = proton
+                                .prepare_tunnel_config(&mut acc, &request.relay, &request.settings)
+                                .await;
+                            if proton_account_changed(&before_retry, &acc) {
+                                request.proton_account = Some(acc.clone());
+                                emit(&evt_tx, &ctx, WorkerEvent::ProtonAccountUpdated(acc.clone()));
+                            }
+                            retry.map(|(cfg, _)| cfg)
                         }
                         Err(e) => Err(e),
                     };
                     if is_stale() {
                         return;
                     }
-                    match final_res {
-                        Ok((cfg, maybe_updated)) => {
-                            if let Some(updated) = maybe_updated {
-                                request.proton_account = Some(updated.clone());
-                                emit(&evt_tx, &ctx, WorkerEvent::ProtonAccountUpdated(updated));
-                            }
-                            Ok(cfg)
-                        }
-                        Err(e) => Err(e),
-                    }
+                    final_res
                 }
                 None => Err(anyhow::anyhow!(
                     "Sign in to Proton VPN first to connect to Proton servers"
@@ -797,6 +860,8 @@ fn spawn_connect_task(
 
         match tunnel_cfg_res {
             Ok(mut cfg) => {
+                request.sync_selected_pia_sibling(&cfg.relay_id);
+
                 if let Some((enabled, binaries, ips)) = &request.live_split {
                     cfg.split_tunnel_enabled = *enabled;
                     cfg.split_tunnel_binaries = binaries.clone();
@@ -854,13 +919,21 @@ fn spawn_connect_task(
                         let now = Instant::now();
                         let now_epoch = Utc::now().timestamp().max(0) as u64;
                         let tracker = StatsTracker::new(&stats, now);
-                        let session = ActiveSession::new(request, attempt, &stats, now, now_epoch);
+                        let cfg_box = Box::new(cfg);
+                        let session = ActiveSession::new(
+                            request,
+                            cfg_box.clone(),
+                            attempt,
+                            &stats,
+                            now,
+                            now_epoch,
+                        );
                         emit(
                             &evt_tx,
                             &ctx,
                             WorkerEvent::Connected {
                                 relay,
-                                config: Box::new(cfg),
+                                config: cfg_box,
                                 stats,
                             },
                         );
@@ -870,32 +943,15 @@ fn spawn_connect_task(
                             session,
                         });
 
-                        let tx_ip = evt_tx.clone();
-                        let ctx_ip = ctx.clone();
-                        let gen_ip = Arc::clone(&connect_gen);
-                        tokio::spawn(async move {
-                            for wait_ms in [450u64, 1800, 3500] {
-                                tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                                if gen_ip.load(Ordering::SeqCst) != my_gen {
-                                    return;
-                                }
-                                if let Ok(ip) = fetch_public_exit_ip().await {
-                                    if gen_ip.load(Ordering::SeqCst) == my_gen {
-                                        emit_log(
-                                            &tx_ip,
-                                            &ctx_ip,
-                                            format!("Public exit IP resolved: {ip}"),
-                                        );
-                                        emit(
-                                            &tx_ip,
-                                            &ctx_ip,
-                                            WorkerEvent::ExitIpResolved { relay_id, ip },
-                                        );
-                                    }
-                                    return;
-                                }
-                            }
-                        });
+                        spawn_exit_ip_lookup(
+                            evt_tx.clone(),
+                            ctx.clone(),
+                            Arc::clone(&connect_gen),
+                            my_gen,
+                            relay_id,
+                            [450, 1800, 3500],
+                            true,
+                        );
                     }
                     Err(e) => {
                         is_connected.store(false, Ordering::SeqCst);
@@ -938,10 +994,13 @@ fn spawn_connect_task(
                         attempt,
                         error: msg,
                     });
+                } else if is_connected.load(Ordering::SeqCst) {
+                    let _ = session_tx.send(InternalConnectMsg::ConfigFailedKeepPrevious {
+                        generation: my_gen,
+                        error: msg,
+                    });
                 } else {
-                    if !is_connected.load(Ordering::SeqCst) {
-                        emit(&evt_tx, &ctx, WorkerEvent::Disconnected);
-                    }
+                    emit(&evt_tx, &ctx, WorkerEvent::Disconnected);
                     emit(
                         &evt_tx,
                         &ctx,
@@ -1014,6 +1073,7 @@ async fn worker_loop(
     let (session_tx, mut session_rx) = mpsc::unbounded_channel::<InternalConnectMsg>();
     let mut stats_tracker: Option<StatsTracker> = None;
     let mut active_session: Option<ActiveSession> = None;
+    let mut previous_session: Option<(ActiveSession, StatsTracker)> = None;
     let mut active_connect_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_ping_task: Option<tokio::task::JoinHandle<()>> = None;
     let mut active_fastest_task: Option<tokio::task::JoinHandle<()>> = None;
@@ -1070,45 +1130,36 @@ async fn worker_loop(
                                     live_split: None,
                                     port_fallback_idx: 0,
                                 };
+                                let cfg_box = Box::new(cfg);
                                 active_session = Some(ActiveSession::new(
                                     request,
+                                    cfg_box.clone(),
                                     0,
                                     &stats,
                                     now,
                                     now_epoch,
                                 ));
+                                previous_session = None;
                                 stats_interval.reset();
                                 emit(
                                     &evt_tx,
                                     &ctx,
                                     WorkerEvent::Connected {
                                         relay,
-                                        config: Box::new(cfg),
+                                        config: cfg_box,
                                         stats,
                                     },
                                 );
 
-                                let tx_ip = evt_tx.clone();
-                                let ctx_ip = ctx.clone();
-                                let gen_ip = Arc::clone(&connect_gen);
-                                tokio::spawn(async move {
-                                    for wait_ms in [250u64, 1500, 3500] {
-                                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
-                                        if gen_ip.load(Ordering::SeqCst) != my_gen {
-                                            return;
-                                        }
-                                        if let Ok(ip) = fetch_public_exit_ip().await {
-                                            if gen_ip.load(Ordering::SeqCst) == my_gen {
-                                                emit(
-                                                    &tx_ip,
-                                                    &ctx_ip,
-                                                    WorkerEvent::ExitIpResolved { relay_id, ip },
-                                                );
-                                            }
-                                            return;
-                                        }
-                                    }
-                                });
+                                spawn_exit_ip_lookup(
+                                    evt_tx.clone(),
+                                    ctx.clone(),
+                                    Arc::clone(&connect_gen),
+                                    my_gen,
+                                    relay_id,
+                                    [250, 1500, 3500],
+                                    false,
+                                );
                             }
                         }
                     }
@@ -1199,8 +1250,12 @@ async fn worker_loop(
                             mullvad.fetch_relays(),
                             pia.fetch_relays(),
                             async {
-                                if let Some(acc) = proton_account.as_ref() {
-                                    Some(proton_client.fetch_relays(acc).await)
+                                if let Some(orig_acc) = proton_account {
+                                    let mut acc = orig_acc.clone();
+                                    let res = proton_client.fetch_relays(&mut acc).await;
+                                    let updated = proton_account_changed(&orig_acc, &acc)
+                                        .then_some(acc);
+                                    Some((res, updated))
                                 } else {
                                     None
                                 }
@@ -1232,18 +1287,22 @@ async fn worker_loop(
                             }
                         };
                         let proton_relays = match proton_res {
-                            Some(Ok((r, updated))) => {
+                            Some((res, updated)) => {
                                 if let Some(acc) = updated {
                                     emit(&evt_tx, &ctx, WorkerEvent::ProtonAccountUpdated(acc));
                                 }
-                                emit_log(&evt_tx, &ctx, format!("Loaded {} Proton VPN WireGuard servers", r.len()));
-                                r
-                            }
-                            Some(Err(e)) => {
-                                let w = format!("Proton relays: {e:#}");
-                                emit_log(&evt_tx, &ctx, &w);
-                                warnings.push(w);
-                                Vec::new()
+                                match res {
+                                    Ok((r, _)) => {
+                                        emit_log(&evt_tx, &ctx, format!("Loaded {} Proton VPN WireGuard servers", r.len()));
+                                        r
+                                    }
+                                    Err(e) => {
+                                        let w = format!("Proton relays: {e:#}");
+                                        emit_log(&evt_tx, &ctx, &w);
+                                        warnings.push(w);
+                                        Vec::new()
+                                    }
+                                }
                             }
                             None => Vec::new(),
                         };
@@ -1410,6 +1469,15 @@ async fn worker_loop(
                         ping_gen.fetch_add(1, Ordering::SeqCst);
                         if let Some(prev_ping) = active_ping_task.take() {
                             prev_ping.abort();
+                            emit(
+                                &evt_tx,
+                                &ctx,
+                                WorkerEvent::PingsUpdated {
+                                    results: Vec::new(),
+                                    done: true,
+                                    is_full_scan: true,
+                                },
+                            );
                         }
                         if let Some(prev) = active_fastest_task.take() {
                             prev.abort();
@@ -1841,8 +1909,13 @@ async fn worker_loop(
                             prev.abort();
                         }
                         let my_gen = connect_gen.fetch_add(1, Ordering::SeqCst) + 1;
-                        stats_tracker = None;
-                        active_session = None;
+                        if let (Some(sess), Some(tracker)) =
+                            (active_session.take(), stats_tracker.take())
+                        {
+                            previous_session = Some((sess, tracker));
+                        } else if !is_connected.load(Ordering::SeqCst) {
+                            previous_session = None;
+                        }
 
                         let request = ConnectRequest {
                             relay,
@@ -1904,6 +1977,7 @@ async fn worker_loop(
 
                         stats_tracker = None;
                         active_session = None;
+                        previous_session = None;
                         emit(&evt_tx, &ctx, WorkerEvent::Disconnected);
                         if was_connected {
                             emit_log(&evt_tx, &ctx, "Disconnected cleanly");
@@ -1962,15 +2036,16 @@ async fn worker_loop(
                                 None => Err(anyhow::anyhow!("Log into PIA first to export a PIA config")),
                             },
                             Provider::Proton => match proton_account {
-                                Some(acc) => match proton_client.prepare_tunnel_config(&acc, &relay, &settings).await {
-                                    Ok((cfg, maybe_updated)) => {
-                                        if let Some(updated) = maybe_updated {
-                                            emit(&evt_tx, &ctx, WorkerEvent::ProtonAccountUpdated(updated));
-                                        }
-                                        Ok(cfg)
+                                Some(orig_acc) => {
+                                    let mut acc = orig_acc.clone();
+                                    let out = proton_client
+                                        .prepare_tunnel_config(&mut acc, &relay, &settings)
+                                        .await;
+                                    if proton_account_changed(&orig_acc, &acc) {
+                                        emit(&evt_tx, &ctx, WorkerEvent::ProtonAccountUpdated(acc));
                                     }
-                                    Err(e) => Err(e),
-                                },
+                                    out.map(|(cfg, _)| cfg)
+                                }
                                 None => Err(anyhow::anyhow!("Log into Proton VPN first to export a Proton config")),
                             },
                         };
@@ -1988,6 +2063,14 @@ async fn worker_loop(
 
                     WorkerCmd::Shutdown { done } => {
                         connect_gen.fetch_add(1, Ordering::SeqCst);
+                        ping_gen.fetch_add(1, Ordering::SeqCst);
+                        fastest_gen.fetch_add(1, Ordering::SeqCst);
+                        if let Some(h) = active_ping_task.take() {
+                            h.abort();
+                        }
+                        if let Some(h) = active_fastest_task.take() {
+                            h.abort();
+                        }
                         if let Some(h) = active_connect_task.take() {
                             h.abort();
                         }
@@ -2004,6 +2087,7 @@ async fn worker_loop(
                 match msg {
                     InternalConnectMsg::Established { generation, tracker, session } => {
                         if generation == connect_gen.load(Ordering::SeqCst) {
+                            previous_session = None;
                             stats_tracker = Some(tracker);
                             active_session = Some(session);
                             stats_interval.reset();
@@ -2011,6 +2095,7 @@ async fn worker_loop(
                     }
                     InternalConnectMsg::Failed { generation, mut request, attempt, error } => {
                         if generation == connect_gen.load(Ordering::SeqCst) {
+                            previous_session = None;
                             let next_attempt = attempt + 1;
                             if request.settings.auto_reconnect && next_attempt <= MAX_AUTO_RECONNECT_ATTEMPTS {
                                 request.rotate_pia_node();
@@ -2043,6 +2128,59 @@ async fn worker_loop(
                             }
                         }
                     }
+                    InternalConnectMsg::ConfigFailedKeepPrevious { generation, error } => {
+                        if generation == connect_gen.load(Ordering::SeqCst) {
+                            if is_connected.load(Ordering::SeqCst) {
+                                if let Some((prev_sess, prev_tracker)) = previous_session.take() {
+                                    let relay = prev_sess.request.relay.clone();
+                                    let relay_id = relay.id.clone();
+                                    let config = prev_sess.config.clone();
+                                    let stats = TunnelStats {
+                                        interface_name: config.interface_name.clone(),
+                                        active: true,
+                                        rx_bytes: prev_tracker.prev_rx,
+                                        tx_bytes: prev_tracker.prev_tx,
+                                        last_handshake_epoch_secs: prev_tracker.last_handshake_epoch_secs,
+                                    };
+                                    stats_tracker = Some(prev_tracker);
+                                    active_session = Some(prev_sess);
+                                    stats_interval.reset();
+                                    emit(
+                                        &evt_tx,
+                                        &ctx,
+                                        WorkerEvent::Connected {
+                                            relay,
+                                            config,
+                                            stats,
+                                        },
+                                    );
+                                    spawn_exit_ip_lookup(
+                                        evt_tx.clone(),
+                                        ctx.clone(),
+                                        Arc::clone(&connect_gen),
+                                        generation,
+                                        relay_id,
+                                        [200, 1200, 3000],
+                                        false,
+                                    );
+                                } else {
+                                    is_connected.store(false, Ordering::SeqCst);
+                                    emit(&evt_tx, &ctx, WorkerEvent::Disconnected);
+                                }
+                            } else {
+                                previous_session = None;
+                                emit(&evt_tx, &ctx, WorkerEvent::Disconnected);
+                            }
+                            emit(
+                                &evt_tx,
+                                &ctx,
+                                WorkerEvent::Error {
+                                    context: "Connection Failed".into(),
+                                    message: error,
+                                },
+                            );
+                        }
+                    }
                 }
             }
 
@@ -2060,11 +2198,16 @@ async fn worker_loop(
                             if stats.active {
                                 emit(&evt_tx, &ctx, tracker.sample(&stats, now));
                             }
+                            let proton_cert_exp = if session.request.settings.auto_reconnect {
+                                session.request.proton_cert_expires_at()
+                            } else {
+                                None
+                            };
                             let (action, confirmed) = session.health.on_stats(
                                 &stats,
                                 now,
                                 now_epoch,
-                                session.request.proton_cert_expires_at(),
+                                proton_cert_exp,
                             );
                             if confirmed && session.reconnect_attempts > 0 {
                                 session.reconnect_attempts = 0;
@@ -2088,6 +2231,7 @@ async fn worker_loop(
                 } = health_action
                 {
                     stats_tracker = None;
+                    previous_session = None;
                     if let Some(mut session) = active_session.take() {
                         let next_attempt = session.reconnect_attempts.saturating_add(1);
                         if session.request.settings.auto_reconnect

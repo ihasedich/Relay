@@ -11,8 +11,11 @@ use proton_srp::{SRPAuth, SRPProofB64, SrpHashVersion};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::Duration as StdDuration;
+use tokio::sync::Mutex;
 
 const PROTON_API_BASE: &str = "https://vpn-api.proton.me";
 const PROTON_CODE_OK: i64 = 1000;
@@ -23,9 +26,18 @@ pub const PROTON_DEFAULT_DNS_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 2, 0, 1))
 pub const PROTON_CLIENT_IPV4_CIDR: &str = "10.2.0.2/32";
 pub const PROTON_WG_PORT: u16 = 51820;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProtonClient {
     http: reqwest::Client,
+    /// Serializes single-use `POST /auth/v4/refresh` per Proton UID and caches the latest
+    /// `(access_token, refresh_token)` pair so concurrent 401s never burn/revoke a session.
+    refresh_cache: Arc<Mutex<HashMap<String, (String, String)>>>,
+}
+
+impl std::fmt::Debug for ProtonClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProtonClient").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -267,7 +279,7 @@ impl ProtonClient {
             .build()
             .context("Failed to initialize Proton VPN HTTP client")?;
 
-        Ok(Self { http })
+        Ok(Self { http, refresh_cache: Arc::new(Mutex::new(HashMap::new())) })
     }
 
     /// Initiates SRP login by fetching the signed modulus, salt, version, and server ephemeral
@@ -381,6 +393,16 @@ impl ProtonClient {
             || parsed.refresh_token.is_empty()
         {
             return Err(anyhow!("Proton login response missing session credentials"));
+        }
+
+        if parsed
+            .two_factor
+            .as_ref()
+            .is_some_and(|t| t.enabled != 0 && (t.enabled & 1) == 0)
+        {
+            return Err(anyhow!(
+                "Proton account uses hardware/FIDO2 2FA without TOTP; enable an authenticator app (TOTP) to sign in"
+            ));
         }
 
         let needs_2fa = parsed
@@ -613,11 +635,22 @@ impl ProtonClient {
         Ok(AuthCallResult::Ok((cert, expires_at)))
     }
 
-    /// Refreshes an expired Proton VPN session via `POST /auth/v4/refresh`.
+    /// Refreshes an expired Proton VPN session via `POST /auth/v4/refresh`, serialized per UID
+    /// so concurrent 401s reuse the newly rotated single-use refresh token instead of revoking it.
     pub async fn refresh_session(
         &self,
         account: &ProtonAccountState,
     ) -> Result<ProtonAccountState> {
+        let mut cache = self.refresh_cache.lock().await;
+        if let Some((cached_access, cached_refresh)) = cache.get(&account.uid) {
+            if cached_access != &account.access_token && !cached_access.is_empty() {
+                let mut updated = account.clone();
+                updated.access_token.clone_from(cached_access);
+                updated.refresh_token.clone_from(cached_refresh);
+                return Ok(updated);
+            }
+        }
+
         let resp = self
             .http
             .post(format!("{PROTON_API_BASE}/auth/v4/refresh"))
@@ -650,6 +683,11 @@ impl ProtonClient {
             ));
         }
 
+        cache.insert(
+            account.uid.clone(),
+            (parsed.access_token.clone(), parsed.refresh_token.clone()),
+        );
+
         let mut updated = account.clone();
         updated.access_token = parsed.access_token;
         updated.refresh_token = parsed.refresh_token;
@@ -657,25 +695,43 @@ impl ProtonClient {
     }
 
     /// Fetches active Proton VPN WireGuard servers (`GET /vpn/v1/logicals`), automatically
-    /// refreshing the session once on `401`.
+    /// refreshing the session once on `401` and mutating `account` in place immediately so
+    /// rotated single-use refresh tokens are never lost if a subsequent call fails.
     pub async fn fetch_relays(
         &self,
-        account: &ProtonAccountState,
-    ) -> Result<(Vec<Relay>, Option<ProtonAccountState>)> {
-        match self.fetch_logicals_once(account).await? {
-            AuthCallResult::Ok(logicals) => Ok((map_logicals_to_relays(logicals, account), None)),
+        account: &mut ProtonAccountState,
+    ) -> Result<(Vec<Relay>, bool)> {
+        let mut changed = false;
+        let logicals = match self.fetch_logicals_once(account).await? {
+            AuthCallResult::Ok(logicals) => logicals,
             AuthCallResult::Unauthorized => {
-                let refreshed = self.refresh_session(account).await?;
-                match self.fetch_logicals_once(&refreshed).await? {
-                    AuthCallResult::Ok(logicals) => {
-                        Ok((map_logicals_to_relays(logicals, &refreshed), Some(refreshed)))
+                *account = self.refresh_session(account).await?;
+                changed = true;
+                match self.fetch_logicals_once(account).await? {
+                    AuthCallResult::Ok(logicals) => logicals,
+                    AuthCallResult::Unauthorized => {
+                        return Err(anyhow!(
+                            "Proton VPN session expired; please sign in again"
+                        ));
                     }
-                    AuthCallResult::Unauthorized => Err(anyhow!(
-                        "Proton VPN session expired; please sign in again"
-                    )),
                 }
             }
+        };
+
+        // If a transient error at login left plan metadata empty, re-fetch `/vpn/v2` now so
+        // paid users are never permanently trapped on Free tier (`max_tier == 0`).
+        if account.plan_title.is_none() {
+            let (tier, title) = self
+                .fetch_vpn_plan_best_effort(&account.uid, &account.access_token)
+                .await;
+            if title.is_some() || tier != account.max_tier {
+                account.max_tier = tier;
+                account.plan_title = title;
+                changed = true;
+            }
         }
+
+        Ok((map_logicals_to_relays(logicals, account), changed))
     }
 
     async fn fetch_logicals_once(
@@ -716,46 +772,54 @@ impl ProtonClient {
     /// refreshing the session on `401` if necessary, and builds a ready-to-apply `TunnelConfig`.
     pub async fn prepare_tunnel_config(
         &self,
-        account: &ProtonAccountState,
+        account: &mut ProtonAccountState,
         relay: &Relay,
         settings: &AppSettings,
-    ) -> Result<(TunnelConfig, Option<ProtonAccountState>)> {
+    ) -> Result<(TunnelConfig, bool)> {
         let peer_public_key = relay
             .public_key
             .clone()
             .filter(|k| !k.trim().is_empty())
             .ok_or_else(|| anyhow!("Proton relay {} is missing public key", relay.display_label))?;
 
-        let mut acc = account.clone();
-        let mut updated = if acc.x25519_private_key.is_empty() || acc.ed25519_pubkey_pem.is_empty() {
-            let kp = generate_proton_keypair();
-            acc.ed25519_seed_b64 = kp.ed25519_seed_b64;
-            acc.x25519_private_key = kp.x25519_private_key;
-            acc.ed25519_pubkey_pem = kp.ed25519_pubkey_pem;
-            acc.certificate_pem = None;
-            acc.cert_expires_at = None;
-            true
-        } else {
-            false
-        };
+        let mut updated =
+            if account.x25519_private_key.is_empty() || account.ed25519_pubkey_pem.is_empty() {
+                let kp = generate_proton_keypair();
+                account.ed25519_seed_b64 = kp.ed25519_seed_b64;
+                account.x25519_private_key = kp.x25519_private_key;
+                account.ed25519_pubkey_pem = kp.ed25519_pubkey_pem;
+                account.certificate_pem = None;
+                account.cert_expires_at = None;
+                true
+            } else {
+                false
+            };
 
         let now = Utc::now().timestamp();
-        let cert_needs_refresh = acc
+        let cert_needs_refresh = account
             .certificate_pem
             .as_deref()
             .is_none_or(|c| c.trim().is_empty())
-            || acc.cert_expires_at.is_none_or(|exp| exp <= now + 3600);
+            || account.cert_expires_at.is_none_or(|exp| exp <= now + 3600);
 
         if cert_needs_refresh {
             let (cert, exp) = match self
-                .register_certificate(&acc.uid, &acc.access_token, &acc.ed25519_pubkey_pem)
+                .register_certificate(
+                    &account.uid,
+                    &account.access_token,
+                    &account.ed25519_pubkey_pem,
+                )
                 .await?
             {
                 AuthCallResult::Ok(pair) => pair,
                 AuthCallResult::Unauthorized => {
-                    acc = self.refresh_session(&acc).await?;
+                    *account = self.refresh_session(account).await?;
                     match self
-                        .register_certificate(&acc.uid, &acc.access_token, &acc.ed25519_pubkey_pem)
+                        .register_certificate(
+                            &account.uid,
+                            &account.access_token,
+                            &account.ed25519_pubkey_pem,
+                        )
                         .await?
                     {
                         AuthCallResult::Ok(pair) => pair,
@@ -767,8 +831,8 @@ impl ProtonClient {
                     }
                 }
             };
-            acc.certificate_pem = Some(cert);
-            acc.cert_expires_at = exp;
+            account.certificate_pem = Some(cert);
+            account.cert_expires_at = exp;
             updated = true;
         }
 
@@ -780,7 +844,7 @@ impl ProtonClient {
             relay_location: relay.location_title(),
             relay_hostname: relay.display_label.clone(),
             interface_name: DEFAULT_TUNNEL_INTERFACE.to_string(),
-            private_key: acc.x25519_private_key.clone(),
+            private_key: account.x25519_private_key.clone(),
             peer_public_key,
             endpoint_ip: IpAddr::V4(relay.ipv4_addr),
             endpoint_port: settings.effective_wg_port(Provider::Proton, relay.default_port),
@@ -797,18 +861,33 @@ impl ProtonClient {
             split_tunnel_ips: settings.active_split_ips(),
         };
 
-        Ok((config, if updated { Some(acc) } else { None }))
+        Ok((config, updated))
     }
 
-    /// Best-effort logout via `DELETE /auth/v4`.
+    /// Best-effort logout via `DELETE /auth/v4`, refreshing once on `401` so remote sessions
+    /// are still revoked even if the cached access token expired before sign-out.
     pub async fn logout(&self, account: &ProtonAccountState) -> Result<()> {
-        let _ = self
+        let resp = self
             .http
             .delete(format!("{PROTON_API_BASE}/auth/v4"))
             .header("x-pm-uid", &account.uid)
             .bearer_auth(&account.access_token)
             .send()
             .await;
+
+        if let Ok(r) = resp {
+            if r.status() == StatusCode::UNAUTHORIZED {
+                if let Ok(refreshed) = self.refresh_session(account).await {
+                    let _ = self
+                        .http
+                        .delete(format!("{PROTON_API_BASE}/auth/v4"))
+                        .header("x-pm-uid", &refreshed.uid)
+                        .bearer_auth(&refreshed.access_token)
+                        .send()
+                        .await;
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -952,7 +1031,10 @@ fn map_logicals_to_relays(
 
 fn resolve_proton_dns(mode: &DnsMode) -> Vec<IpAddr> {
     if let DnsMode::Custom(raw) = mode {
-        let parsed = DnsMode::parse_custom_dns(raw);
+        let parsed: Vec<IpAddr> = DnsMode::parse_custom_dns(raw)
+            .into_iter()
+            .filter(IpAddr::is_ipv4)
+            .collect();
         if !parsed.is_empty() {
             return parsed;
         }

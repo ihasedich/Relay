@@ -527,6 +527,7 @@ impl RelayApp {
         let allow_pia = self.persisted.is_logged_in(Provider::Pia);
         let allow_proton = self.persisted.is_logged_in(Provider::Proton);
         if !allow_mv && !allow_pia && !allow_proton {
+            self.pings_loading = false;
             self.set_error("Sign in to a VPN account first");
             self.navigate(Screen::Accounts);
             return;
@@ -546,6 +547,7 @@ impl RelayApp {
             .cloned()
             .collect();
         if candidates.is_empty() {
+            self.pings_loading = false;
             self.set_error("Server list is still loading");
             return;
         }
@@ -720,6 +722,7 @@ impl RelayApp {
 
     pub fn disconnect(&mut self) {
         self.finding_fastest = false;
+        self.pings_loading = false;
         // Immediate optimistic feedback when cancelling an in-flight connection attempt
         if matches!(self.connection, ConnectionState::Connecting { .. }) {
             self.connection = ConnectionState::Disconnected;
@@ -728,7 +731,7 @@ impl RelayApp {
     }
 
     /// Returns true when the user has changed tunnel-level settings (kill switch, LAN, IPv6,
-    /// DNS, MTU, or WireGuard port) that differ from the currently active tunnel.
+    /// DNS, MTU, WireGuard port, or active Mullvad key) that differ from the currently active tunnel.
     pub fn needs_reconnect_for_settings(&self) -> bool {
         let ConnectionState::Connected { config, .. } = &self.connection else {
             return false;
@@ -741,13 +744,17 @@ impl RelayApp {
             return true;
         }
         if config.provider == Provider::Mullvad {
-            let has_v6_addr = self
-                .persisted
-                .active_mullvad()
-                .and_then(|a| a.ipv6_address.as_ref())
-                .is_some();
-            if has_v6_addr && config.address_v6.is_some() != st.enable_ipv6 {
-                return true;
+            if let Some(active_mv) = self.persisted.active_mullvad() {
+                if config.private_key != active_mv.wg_private_key {
+                    return true;
+                }
+                let has_v6_addr = active_mv
+                    .ipv6_address
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                if has_v6_addr && config.address_v6.is_some() != st.enable_ipv6 {
+                    return true;
+                }
             }
         }
         if config.provider != Provider::Pia
@@ -800,7 +807,7 @@ impl RelayApp {
     }
 
     pub fn export_selected_config(&mut self) {
-        let Some(relay) = self.selected_relay().cloned() else {
+        let Some(relay) = self.active_or_selected_relay().cloned() else {
             self.set_error("Sign in and select a server first to export a WireGuard config");
             return;
         };
@@ -882,6 +889,7 @@ impl RelayApp {
 
                 WorkerEvent::FastestFound { relay, ping_ms } => {
                     self.finding_fastest = false;
+                    self.pings_loading = false;
                     if self.sort_by_ping {
                         self.location_groups = None;
                     }
@@ -903,6 +911,7 @@ impl RelayApp {
 
                 WorkerEvent::FastestFailed(msg) => {
                     self.finding_fastest = false;
+                    self.pings_loading = false;
                     self.set_error(msg);
                 }
 
@@ -1115,6 +1124,9 @@ impl RelayApp {
                     self.pia_busy = false;
                     self.proton_busy = false;
                     self.service_busy = false;
+                    if context == "Mullvad Devices" {
+                        self.mv_open_devices_for = None;
+                    }
                     self.set_error(format!("{context}: {message}"));
                 }
 

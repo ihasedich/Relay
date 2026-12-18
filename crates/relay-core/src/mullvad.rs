@@ -176,7 +176,7 @@ impl MullvadClient {
     pub async fn ensure_token(&self, account: &mut MullvadAccountState) -> Result<String> {
         let expired = account
             .token_expiry
-            .is_some_and(|exp| exp <= Utc::now() + Duration::minutes(5));
+            .is_none_or(|exp| exp <= Utc::now() + Duration::minutes(5));
         if expired || account.access_token.is_empty() {
             let (token, expiry) = self.authenticate(&account.account_number).await?;
             account.access_token = token;
@@ -270,9 +270,9 @@ impl MullvadClient {
         &self,
         account: &mut MullvadAccountState,
     ) -> Result<MullvadDevice> {
-        let token = self.ensure_token(account).await?;
+        let mut token = self.ensure_token(account).await?;
         let kp = generate_wg_keypair();
-        let resp = self
+        let mut resp = self
             .http
             .put(format!(
                 "{MULLVAD_API_BASE}/accounts/v1/devices/{}/pubkey",
@@ -286,6 +286,27 @@ impl MullvadClient {
             .send()
             .await
             .context("Failed to rotate Mullvad WireGuard key")?;
+
+        if resp.status() == StatusCode::UNAUTHORIZED {
+            let (fresh_token, expiry) = self.authenticate(&account.account_number).await?;
+            account.access_token.clone_from(&fresh_token);
+            account.token_expiry = expiry;
+            token = fresh_token;
+            resp = self
+                .http
+                .put(format!(
+                    "{MULLVAD_API_BASE}/accounts/v1/devices/{}/pubkey",
+                    account.device_id
+                ))
+                .bearer_auth(&token)
+                .header("Accept", "application/json")
+                .json(&UpdatePubkeyRequest {
+                    pubkey: &kp.public_key,
+                })
+                .send()
+                .await
+                .context("Failed to rotate Mullvad WireGuard key")?;
+        }
 
         if !resp.status().is_success() {
             let status = resp.status();
@@ -375,17 +396,34 @@ impl MullvadClient {
         pending: &MullvadPendingDeviceLimit,
         device_id_to_kick: &str,
     ) -> Result<MullvadAccountState> {
-        self.delete_device(&pending.access_token, device_id_to_kick)
-            .await?;
+        let mut access_token = pending.access_token.clone();
+        let mut token_expiry = pending.token_expiry;
+        if token_expiry.is_none_or(|exp| exp <= Utc::now() + Duration::minutes(2))
+            || access_token.is_empty()
+        {
+            let (fresh, exp) = self.authenticate(&pending.account_number).await?;
+            access_token = fresh;
+            token_expiry = exp;
+        }
+        if let Err(err) = self.delete_device(&access_token, device_id_to_kick).await {
+            if err.to_string().contains("401") {
+                let (fresh, exp) = self.authenticate(&pending.account_number).await?;
+                access_token = fresh;
+                token_expiry = exp;
+                self.delete_device(&access_token, device_id_to_kick).await?;
+            } else {
+                return Err(err);
+            }
+        }
         let kp = generate_wg_keypair();
         match self
-            .try_register_device(&pending.access_token, &kp.public_key, false)
+            .try_register_device(&access_token, &kp.public_key, false)
             .await?
         {
             RegisterDeviceResult::Created(device) => Ok(MullvadAccountState {
                 account_number: pending.account_number.clone(),
-                access_token: pending.access_token.clone(),
-                token_expiry: pending.token_expiry,
+                access_token,
+                token_expiry,
                 account_expiry: pending.account_expiry,
                 device_id: device.id,
                 device_name: device.name,
@@ -403,8 +441,34 @@ impl MullvadClient {
 
     /// Logs out cleanly by revoking this device's WireGuard key from Mullvad.
     pub async fn logout(&self, account: &mut MullvadAccountState) -> Result<()> {
-        if let Ok(token) = self.ensure_token(account).await {
-            let _ = self.delete_device(&token, &account.device_id).await;
+        match self.ensure_token(account).await {
+            Ok(token) => {
+                if let Err(err) = self.delete_device(&token, &account.device_id).await {
+                    if err.to_string().contains("401") {
+                        if let Ok((fresh, exp)) = self.authenticate(&account.account_number).await {
+                            account.access_token.clone_from(&fresh);
+                            account.token_expiry = exp;
+                            if let Err(e2) = self.delete_device(&fresh, &account.device_id).await {
+                                tracing::warn!(
+                                    "Failed to revoke Mullvad device {} after token refresh: {e2:#}",
+                                    account.device_id
+                                );
+                            }
+                        }
+                    } else {
+                        tracing::warn!(
+                            "Failed to revoke Mullvad device {}: {err:#}",
+                            account.device_id
+                        );
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "Failed to refresh Mullvad token during logout for device {}: {err:#}",
+                    account.device_id
+                );
+            }
         }
         Ok(())
     }
@@ -436,6 +500,9 @@ impl MullvadClient {
             let Ok(ipv4) = r.ipv4_addr_in.parse::<Ipv4Addr>() else {
                 continue;
             };
+            if crate::crypto::decode_wg_key(&r.public_key).is_err() {
+                continue;
+            }
             let ipv6 = r
                 .ipv6_addr_in
                 .as_deref()
@@ -446,6 +513,7 @@ impl MullvadClient {
                 .location
                 .split('-')
                 .next()
+                .filter(|s| !s.is_empty())
                 .unwrap_or("XX")
                 .to_ascii_uppercase();
             let raw_country = loc.map_or(cc.as_str(), |l| l.country.as_str());
@@ -493,14 +561,19 @@ impl MullvadClient {
             .clone()
             .ok_or_else(|| anyhow!("Mullvad relay {} is missing public key", relay.hostname))?;
 
-        let dns_servers = resolve_mullvad_dns(&settings.dns_mode);
         let endpoint_port = settings.effective_wg_port(Provider::Mullvad, relay.default_port);
 
         let address_v6 = if settings.enable_ipv6 {
-            account.ipv6_address.clone()
+            account
+                .ipv6_address
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
         } else {
             None
         };
+        let dns_servers = resolve_mullvad_dns(&settings.dns_mode, address_v6.is_some());
 
         Ok(TunnelConfig {
             provider: Provider::Mullvad,
@@ -527,14 +600,17 @@ impl MullvadClient {
     }
 }
 
-fn resolve_mullvad_dns(mode: &DnsMode) -> Vec<IpAddr> {
+fn resolve_mullvad_dns(mode: &DnsMode, allow_ipv6: bool) -> Vec<IpAddr> {
     match mode {
         DnsMode::ProviderDefault => vec![MULLVAD_DEFAULT_DNS_V4],
         DnsMode::MullvadAdBlock => vec![MULLVAD_ADBLOCK_DNS_V4],
         DnsMode::MullvadAdTrackerBlock => vec![MULLVAD_AD_TRACKER_DNS_V4],
         DnsMode::MullvadAdTrackerMalwareBlock => vec![MULLVAD_AD_TRACKER_MALWARE_DNS_V4],
         DnsMode::Custom(raw) => {
-            let parsed = DnsMode::parse_custom_dns(raw);
+            let parsed: Vec<IpAddr> = DnsMode::parse_custom_dns(raw)
+                .into_iter()
+                .filter(|ip| allow_ipv6 || ip.is_ipv4())
+                .collect();
             if parsed.is_empty() {
                 vec![MULLVAD_DEFAULT_DNS_V4]
             } else {

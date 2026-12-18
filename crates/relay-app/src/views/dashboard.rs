@@ -436,8 +436,8 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
     centered_column(ui, max_dock_w, 14.0, 16.0, |ui| {
         ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
 
-        // Location selector and fastest server
-        let selected = app.selected_relay();
+        // Location selector and fastest server (always reflect the active tunnel if connected)
+        let selected = app.active_or_selected_relay();
         let selected_ping = selected.and_then(|r| app.relay_ping_ms(r));
         let fastest_preview_ms = app
             .current_fastest_relay(ProviderFilter::All)
@@ -515,9 +515,11 @@ pub fn render_dashboard_dock(app: &mut RelayApp, ui: &mut Ui) {
             } else {
                 app.connect_fastest(ProviderFilter::All);
             }
+        } else if reconnect_clicked {
+            app.reconnect_current();
         } else if primary_clicked && (is_connected || is_connecting) {
             app.disconnect();
-        } else if primary_clicked || reconnect_clicked {
+        } else if primary_clicked {
             if let Some(relay) = selected {
                 app.connect_to_relay(relay.clone());
             } else {

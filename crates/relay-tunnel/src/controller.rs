@@ -8,6 +8,7 @@ use crate::protocol::{HelperCommand, HelperResponse, TunnelStats};
 use anyhow::{anyhow, Context, Result};
 use relay_core::TunnelConfig;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
@@ -37,6 +38,37 @@ enum BackendTransport {
         reader: BufReader<OwnedReadHalf>,
     },
     ElevatedHelper(Box<ElevatedHelperTransport>),
+}
+
+/// Ensures an in-flight transport is discarded rather than left half-read/desynchronized
+/// if an I/O error occurs or the enclosing async future is cancelled/aborted mid-request.
+struct TransportGuard<'a> {
+    slot: &'a mut Option<BackendTransport>,
+    transport: Option<BackendTransport>,
+}
+
+impl<'a> TransportGuard<'a> {
+    fn take(slot: &'a mut Option<BackendTransport>) -> Option<Self> {
+        let transport = slot.take()?;
+        Some(Self {
+            slot,
+            transport: Some(transport),
+        })
+    }
+
+    fn as_mut(&mut self) -> &mut BackendTransport {
+        self.transport.as_mut().expect("transport present")
+    }
+
+    fn commit(mut self) {
+        *self.slot = self.transport.take();
+    }
+}
+
+impl Drop for TransportGuard<'_> {
+    fn drop(&mut self) {
+        drop(self.transport.take());
+    }
 }
 
 pub struct TunnelController {
@@ -82,7 +114,7 @@ impl TunnelController {
         false
     }
 
-    async fn ensure_transport(&mut self) -> Result<&mut BackendTransport> {
+    async fn ensure_transport(&mut self, allow_spawn_helper: bool) -> Result<()> {
         if let Some(BackendTransport::ElevatedHelper(helper)) = &mut self.transport {
             if let Ok(Some(_)) = helper.child.try_wait() {
                 self.transport = None;
@@ -93,6 +125,10 @@ impl TunnelController {
             let _ = self.try_connect_daemon().await;
 
             if self.transport.is_none() {
+                if !allow_spawn_helper {
+                    return Err(anyhow!("Tunnel backend daemon is not running"));
+                }
+
                 let exe = std::env::current_exe()
                     .context("Failed to determine current relay executable path")?;
 
@@ -126,9 +162,22 @@ impl TunnelController {
 
                 #[cfg(target_os = "windows")]
                 let mut cmd = {
-                    let mut c = Command::new(&exe);
-                    c.arg("--tunnel-helper");
-                    c
+                    let is_admin = Command::new("net")
+                        .arg("session")
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await
+                        .is_ok_and(|s| s.success());
+                    if is_admin {
+                        let mut c = Command::new(&exe);
+                        c.arg("--tunnel-helper");
+                        c
+                    } else {
+                        return Err(anyhow!(
+                            "Install the background service in Settings (1-click) to connect on Windows without UAC prompts."
+                        ));
+                    }
                 };
 
                 cmd.stdin(Stdio::piped())
@@ -159,57 +208,74 @@ impl TunnelController {
             }
         }
 
-        self.transport.as_mut().ok_or_else(|| anyhow!("Tunnel backend transport unavailable"))
+        if self.transport.is_some() {
+            Ok(())
+        } else {
+            Err(anyhow!("Tunnel backend transport unavailable"))
+        }
     }
 
-    async fn send_command_once(&mut self, line: &str) -> Result<(String, bool)> {
-        let transport = self.ensure_transport().await?;
-        let was_daemon = matches!(transport, BackendTransport::Daemon { .. });
+    async fn send_command_once(
+        &mut self,
+        line: &str,
+        allow_spawn_helper: bool,
+    ) -> Result<(String, bool)> {
+        self.ensure_transport(allow_spawn_helper).await?;
+        let mut guard = TransportGuard::take(&mut self.transport)
+            .ok_or_else(|| anyhow!("Tunnel backend transport unavailable"))?;
+        let was_daemon = matches!(guard.as_mut(), BackendTransport::Daemon { .. });
         let mut resp_line = String::new();
 
-        let io_res: Result<usize> = match transport {
-            BackendTransport::Daemon { writer, reader } => {
-                writer.write_all(line.as_bytes()).await?;
-                writer.flush().await?;
-                Ok(reader.read_line(&mut resp_line).await?)
+        let io_res: std::io::Result<usize> = async {
+            match guard.as_mut() {
+                BackendTransport::Daemon { writer, reader } => {
+                    writer.write_all(line.as_bytes()).await?;
+                    writer.flush().await?;
+                    reader.read_line(&mut resp_line).await
+                }
+                BackendTransport::ElevatedHelper(helper) => {
+                    helper.stdin.write_all(line.as_bytes()).await?;
+                    helper.stdin.flush().await?;
+                    helper.stdout.read_line(&mut resp_line).await
+                }
             }
-            BackendTransport::ElevatedHelper(helper) => {
-                helper.stdin.write_all(line.as_bytes()).await?;
-                helper.stdin.flush().await?;
-                Ok(helper.stdout.read_line(&mut resp_line).await?)
-            }
-        };
+        }
+        .await;
 
         let n = match io_res {
             Ok(n) => n,
             Err(e) => {
-                self.transport = None;
+                // `guard` drops without commit(), clearing `self.transport`.
                 return Err(anyhow!("Tunnel backend communication error: {e}"));
             }
         };
 
         if n == 0 {
-            self.transport = None;
             return Err(anyhow!(
                 "Tunnel backend disconnected (authorization canceled or service stopped)"
             ));
         }
 
+        guard.commit();
         Ok((resp_line, was_daemon))
     }
 
-    async fn send_command(&mut self, cmd: HelperCommand) -> Result<HelperResponse> {
+    async fn send_command(
+        &mut self,
+        cmd: HelperCommand,
+        allow_spawn_helper: bool,
+    ) -> Result<HelperResponse> {
         let mut line = serde_json::to_string(&cmd)?;
         line.push('\n');
 
         let was_daemon_before = matches!(self.transport, Some(BackendTransport::Daemon { .. }));
-        let resp_line = match self.send_command_once(&line).await {
+        let resp_line = match self.send_command_once(&line, allow_spawn_helper).await {
             Ok((resp, _)) => resp,
             Err(first_err) if was_daemon_before => {
                 // If the background daemon restarted or rotated its socket, reconnect once
                 // transparently instead of surfacing a spurious disconnect error.
                 if self.try_connect_daemon().await {
-                    let (resp, _) = self.send_command_once(&line).await?;
+                    let (resp, _) = self.send_command_once(&line, false).await?;
                     resp
                 } else {
                     return Err(first_err);
@@ -225,9 +291,12 @@ impl TunnelController {
 
     pub async fn connect(&mut self, config: TunnelConfig) -> Result<TunnelStats> {
         match self
-            .send_command(HelperCommand::Connect {
-                config: Box::new(config),
-            })
+            .send_command(
+                HelperCommand::Connect {
+                    config: Box::new(config),
+                },
+                true,
+            )
             .await?
         {
             HelperResponse::Ok { stats, .. } => Ok(stats.unwrap_or_default()),
@@ -239,7 +308,7 @@ impl TunnelController {
         if self.transport.is_none() && !is_daemon_available() {
             return Ok(());
         }
-        match self.send_command(HelperCommand::Disconnect).await? {
+        match self.send_command(HelperCommand::Disconnect, false).await? {
             HelperResponse::Ok { .. } => Ok(()),
             HelperResponse::Error { message } => Err(anyhow!(message)),
         }
@@ -249,7 +318,7 @@ impl TunnelController {
         if self.transport.is_none() && !is_daemon_available() {
             return Ok(TunnelStats::default());
         }
-        match self.send_command(HelperCommand::Stats).await? {
+        match self.send_command(HelperCommand::Stats, false).await? {
             HelperResponse::Ok { stats, .. } => Ok(stats.unwrap_or_default()),
             HelperResponse::Error { message } => Err(anyhow!(message)),
         }
@@ -262,7 +331,7 @@ impl TunnelController {
         if self.transport.is_none() && !is_daemon_available() {
             return Ok(None);
         }
-        match self.send_command(HelperCommand::Status).await? {
+        match self.send_command(HelperCommand::Status, false).await? {
             HelperResponse::Ok {
                 stats: Some(stats),
                 config: Some(cfg),
@@ -281,11 +350,14 @@ impl TunnelController {
             return Ok(());
         }
         match self
-            .send_command(HelperCommand::UpdateSplitTunnel {
-                enabled,
-                binaries,
-                ips,
-            })
+            .send_command(
+                HelperCommand::UpdateSplitTunnel {
+                    enabled,
+                    binaries,
+                    ips,
+                },
+                false,
+            )
             .await?
         {
             HelperResponse::Ok { .. } => Ok(()),
@@ -297,7 +369,10 @@ impl TunnelController {
         if self.transport.is_none() && !is_daemon_available() {
             return Ok(());
         }
-        match self.send_command(HelperCommand::ExcludePid { pid }).await? {
+        match self
+            .send_command(HelperCommand::ExcludePid { pid }, false)
+            .await?
+        {
             HelperResponse::Ok { .. } => Ok(()),
             HelperResponse::Error { message } => Err(anyhow!(message)),
         }
@@ -318,7 +393,14 @@ impl TunnelController {
                     let _ = helper.stdin.write_all(line.as_bytes()).await;
                     let _ = helper.stdin.flush().await;
                 }
-                let _ = helper.child.wait().await;
+                drop(helper.stdin);
+                if tokio::time::timeout(Duration::from_secs(2), helper.child.wait())
+                    .await
+                    .is_err()
+                {
+                    let _ = helper.child.kill().await;
+                    let _ = helper.child.wait().await;
+                }
             }
             Some(BackendTransport::Daemon { .. }) | None => {}
         }
@@ -381,20 +463,23 @@ async fn run_elevated_flag(flag: &str) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
+        let exe_escaped = exe.display().to_string().replace('\'', "''");
+        let flag_escaped = flag.replace('\'', "''");
         let ps_cmd = format!(
-            "Start-Process -FilePath '{}' -ArgumentList '{}' -Verb RunAs -Wait",
-            exe.display(),
-            flag
+            "$p = Start-Process -FilePath '{exe_escaped}' -ArgumentList '{flag_escaped}' -Verb RunAs -Wait -PassThru; exit $p.ExitCode"
         );
         let out = Command::new("powershell")
             .args(["-NoProfile", "-Command", &ps_cmd])
             .output()
             .await?;
         if !out.status.success() {
-            return Err(anyhow!(
-                "Elevated service command failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            ));
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let detail = if stderr.is_empty() {
+                format!("exit status {}", out.status)
+            } else {
+                stderr
+            };
+            return Err(anyhow!("Elevated service command failed: {detail}"));
         }
         Ok(())
     }

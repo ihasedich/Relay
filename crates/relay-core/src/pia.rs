@@ -137,11 +137,15 @@ impl PiaClient {
                         ));
                     }
                     if let Ok(parsed) = serde_json::from_str::<PiaTokenResponse>(&body) {
-                        if let Some(tok) = parsed.token.filter(|t| !t.is_empty()) {
-                            return Ok(tok);
+                        if status.is_success() {
+                            if let Some(tok) = parsed.token.filter(|t| !t.is_empty()) {
+                                return Ok(tok);
+                            }
                         }
-                        if let Some(msg) = parsed.message {
-                            return Err(anyhow!("PIA authentication failed: {msg}"));
+                        if status.is_client_error() {
+                            if let Some(msg) = parsed.message {
+                                return Err(anyhow!("PIA authentication failed: {msg}"));
+                            }
                         }
                     }
                     last_err = Some(anyhow!("PIA token endpoint returned {status}: {body}"));
@@ -175,7 +179,7 @@ impl PiaClient {
         }
         Ok(PiaAccountInfo {
             plan: None,
-            active: Some(true),
+            active: None,
             days_remaining: None,
             recurring: None,
         })
@@ -304,19 +308,34 @@ impl PiaClient {
         server_cn: &str,
         client_pubkey: &str,
     ) -> Result<PiaAddKeyResponse> {
+        let cn = server_cn.trim();
+        if cn.is_empty()
+            || cn.starts_with('.')
+            || cn.ends_with('.')
+            || cn.starts_with('-')
+            || cn.ends_with('-')
+            || !cn
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return Err(anyhow!("Invalid PIA gateway hostname '{server_cn}'"));
+        }
+
         let cert = Certificate::from_pem(PIA_CA_CERT_PEM)
             .context("Failed to load embedded PIA RSA-4096 CA certificate")?;
 
         let wg_client = reqwest::Client::builder()
             .tls_built_in_root_certs(false)
             .add_root_certificate(cert)
-            .resolve(server_cn, SocketAddr::new(IpAddr::V4(server_ip), 1337))
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve(cn, SocketAddr::new(IpAddr::V4(server_ip), 1337))
             .connect_timeout(StdDuration::from_secs(4))
             .timeout(StdDuration::from_secs(6))
             .build()
             .context("Failed to construct PIA pinned-CA TLS client")?;
 
-        let url = format!("https://{server_cn}:1337/addKey");
+        let url = format!("https://{cn}:1337/addKey");
         let resp = wg_client
             .get(&url)
             .query(&[("pt", token), ("pubkey", client_pubkey)])
@@ -337,7 +356,7 @@ impl PiaClient {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         let parsed: PiaAddKeyResponse = serde_json::from_str(&text).with_context(|| {
-            format!("Invalid JSON from PIA /addKey (HTTP {status}): {text}")
+            format!("Malformed JSON from PIA /addKey (HTTP {status}): {text}")
         })?;
 
         if parsed.status != "OK" {
@@ -395,34 +414,39 @@ impl PiaClient {
                 Ok(ok) => ok,
                 Err(err) => {
                     let msg = err.to_string().to_ascii_lowercase();
-                    let looks_auth_err = msg.contains("token")
-                        || msg.contains("auth")
-                        || msg.contains("expired")
-                        || msg.contains("401")
-                        || msg.contains("403")
-                        || msg.contains("invalid");
+                    let looks_auth_err = !msg.contains("malformed json")
+                        && (msg.contains("token")
+                            || msg.contains("auth")
+                            || msg.contains("expired")
+                            || msg.contains("401")
+                            || msg.contains("403")
+                            || msg.contains("unauthorized"));
                     if !refreshed_token && looks_auth_err {
                         refreshed_token = true;
-                        if let Ok(fresh) = self
-                            .fetch_token(&account.username, &account.password)
-                            .await
-                        {
-                            account.token.clone_from(&fresh);
-                            account.token_obtained_at = Utc::now();
-                            token = fresh;
-                            match self
-                                .register_wireguard_key(&token, relay.ipv4_addr, cn, &kp.public_key)
-                                .await
-                            {
-                                Ok(ok) => ok,
-                                Err(e2) => {
-                                    last_err = Some(e2);
-                                    continue;
+                        match self.fetch_token(&account.username, &account.password).await {
+                            Ok(fresh) => {
+                                account.token.clone_from(&fresh);
+                                account.token_obtained_at = Utc::now();
+                                token = fresh;
+                                match self
+                                    .register_wireguard_key(
+                                        &token,
+                                        relay.ipv4_addr,
+                                        cn,
+                                        &kp.public_key,
+                                    )
+                                    .await
+                                {
+                                    Ok(ok) => ok,
+                                    Err(e2) => {
+                                        last_err = Some(e2);
+                                        continue;
+                                    }
                                 }
                             }
-                        } else {
-                            last_err = Some(err);
-                            continue;
+                            Err(token_err) => {
+                                return Err(token_err);
+                            }
                         }
                     } else {
                         last_err = Some(err);
@@ -431,12 +455,31 @@ impl PiaClient {
                 }
             };
 
-            let server_key = add_key
+            let Some(server_key) = add_key
                 .server_key
-                .ok_or_else(|| anyhow!("PIA /addKey response missing server_key"))?;
-            let peer_ip_raw = add_key
+                .map(|k| k.trim().to_string())
+                .filter(|k| crate::crypto::decode_wg_key(k).is_ok())
+            else {
+                last_err = Some(anyhow!(
+                    "PIA gateway {} returned missing or invalid server_key",
+                    relay.display_label
+                ));
+                continue;
+            };
+            let Some(peer_ip_raw) = add_key
                 .peer_ip
-                .ok_or_else(|| anyhow!("PIA /addKey response missing peer_ip"))?;
+                .map(|s| s.trim().to_string())
+                .filter(|s| {
+                    let host = s.split('/').next().unwrap_or("");
+                    host.parse::<Ipv4Addr>().is_ok()
+                })
+            else {
+                last_err = Some(anyhow!(
+                    "PIA gateway {} returned missing or invalid peer_ip",
+                    relay.display_label
+                ));
+                continue;
+            };
             let address_v4 = if peer_ip_raw.contains('/') {
                 peer_ip_raw
             } else {
@@ -481,7 +524,10 @@ impl PiaClient {
 
 fn resolve_pia_dns(mode: &DnsMode, gateway_dns: &[String]) -> Vec<IpAddr> {
     if let DnsMode::Custom(raw) = mode {
-        let parsed = DnsMode::parse_custom_dns(raw);
+        let parsed: Vec<IpAddr> = DnsMode::parse_custom_dns(raw)
+            .into_iter()
+            .filter(IpAddr::is_ipv4)
+            .collect();
         if !parsed.is_empty() {
             return parsed;
         }
@@ -490,6 +536,7 @@ fn resolve_pia_dns(mode: &DnsMode, gateway_dns: &[String]) -> Vec<IpAddr> {
     let parsed: Vec<IpAddr> = gateway_dns
         .iter()
         .filter_map(|s| s.trim().parse::<IpAddr>().ok())
+        .filter(IpAddr::is_ipv4)
         .collect();
     if parsed.is_empty() {
         vec![PIA_DEFAULT_DNS_V4]

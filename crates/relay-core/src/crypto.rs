@@ -20,14 +20,23 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
 ];
 
 /// A WireGuard X25519 keypair stored as standard base64 strings.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct WgKeyPair {
     pub private_key: String,
     pub public_key: String,
 }
 
+impl std::fmt::Debug for WgKeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgKeyPair")
+            .field("private_key", &"[REDACTED]")
+            .field("public_key", &self.public_key)
+            .finish()
+    }
+}
+
 /// Paired Ed25519 (certificate registration) and derived X25519 (WireGuard) keys for Proton VPN.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProtonKeyPair {
     pub ed25519_seed_b64: String,
     pub ed25519_pubkey_pem: String,
@@ -35,12 +44,26 @@ pub struct ProtonKeyPair {
     pub x25519_public_key: String,
 }
 
+impl std::fmt::Debug for ProtonKeyPair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProtonKeyPair")
+            .field("ed25519_seed_b64", &"[REDACTED]")
+            .field("ed25519_pubkey_pem", &self.ed25519_pubkey_pem)
+            .field("x25519_private_key", &"[REDACTED]")
+            .field("x25519_public_key", &self.x25519_public_key)
+            .finish()
+    }
+}
+
 /// Generates a fresh cryptographically secure WireGuard X25519 keypair.
 pub fn generate_wg_keypair() -> WgKeyPair {
     let secret = StaticSecret::random_from_rng(OsRng);
     let public = PublicKey::from(&secret);
+    let mut raw_secret = secret.to_bytes();
+    let private_key = BASE64.encode(raw_secret);
+    zeroize_bytes(&mut raw_secret);
     WgKeyPair {
-        private_key: BASE64.encode(secret.to_bytes()),
+        private_key,
         public_key: BASE64.encode(public.to_bytes()),
     }
 }
@@ -63,9 +86,10 @@ pub fn generate_proton_keypair() -> ProtonKeyPair {
     );
 
     // RFC 8032 Ed25519 -> X25519 private key derivation: SHA-512(seed)[..32] with scalar clamping
-    let digest = Sha512::digest(seed);
+    let mut digest = Sha512::digest(seed);
     let mut x25519_priv = [0u8; 32];
     x25519_priv.copy_from_slice(&digest[..32]);
+    zeroize_bytes(&mut digest);
     x25519_priv[0] &= 248;
     x25519_priv[31] &= 127;
     x25519_priv[31] |= 64;
@@ -97,12 +121,16 @@ pub fn derive_public_key(private_key_b64: &str) -> Result<String> {
 
 /// Decodes a standard base64 WireGuard 32-byte key into a fixed `[u8; 32]`.
 pub fn decode_wg_key(key_b64: &str) -> Result<[u8; 32]> {
-    let raw = BASE64
+    let mut raw = BASE64
         .decode(key_b64.trim())
         .map_err(|e| anyhow!("Invalid base64 WireGuard key: {e}"))?;
-    let arr: [u8; 32] = raw
-        .try_into()
-        .map_err(|_| anyhow!("WireGuard key must be exactly 32 bytes"))?;
+    if raw.len() != 32 {
+        zeroize_bytes(&mut raw);
+        return Err(anyhow!("WireGuard key must be exactly 32 bytes"));
+    }
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&raw);
+    zeroize_bytes(&mut raw);
     Ok(arr)
 }
 

@@ -69,11 +69,16 @@ impl TunnelRuntimeState {
     pub fn handle_command(&mut self, cmd: HelperCommand, is_daemon: bool) -> (HelperResponse, bool) {
         match cmd {
             HelperCommand::Connect { config } => {
-                self.active_iface = if config.interface_name.is_empty() {
+                let next_iface = if config.interface_name.is_empty() {
                     DEFAULT_IFACE.to_string()
                 } else {
                     config.interface_name.clone()
                 };
+                if self.active_config.is_some() && self.active_iface != next_iface {
+                    teardown_tunnel(&self.active_iface);
+                    self.active_config = None;
+                }
+                self.active_iface = next_iface;
                 match bring_up_tunnel(&config, &self.pinned_pids) {
                     Ok(stats) => {
                         self.active_config = Some(*config);
@@ -140,14 +145,17 @@ impl TunnelRuntimeState {
                 binaries,
                 ips,
             } => {
-                if let Some(cfg) = &mut self.active_config {
-                    cfg.split_tunnel_enabled = enabled;
-                    cfg.split_tunnel_binaries = binaries;
-                    cfg.split_tunnel_ips = ips;
-                    let cfg_clone = cfg.clone();
-                    match apply_firewall_and_split(&cfg_clone, &self.active_iface, &self.pinned_pids)
+                if let Some(cfg) = &self.active_config {
+                    let mut next_cfg = cfg.clone();
+                    next_cfg.split_tunnel_enabled = enabled;
+                    next_cfg.split_tunnel_binaries = binaries;
+                    next_cfg.split_tunnel_ips = ips;
+                    match apply_firewall_and_split(&next_cfg, &self.active_iface, &self.pinned_pids)
                     {
-                        Ok(()) => (HelperResponse::ok(None), false),
+                        Ok(()) => {
+                            self.active_config = Some(next_cfg);
+                            (HelperResponse::ok(None), false)
+                        }
                         Err(e) => (
                             HelperResponse::Error {
                                 message: format!("{e:#}"),
@@ -160,6 +168,14 @@ impl TunnelRuntimeState {
                 }
             }
             HelperCommand::ExcludePid { pid } => {
+                if pid <= 2 {
+                    return (
+                        HelperResponse::Error {
+                            message: format!("Refusing to exclude system PID {pid}"),
+                        },
+                        false,
+                    );
+                }
                 self.pinned_pids.insert(pid);
                 if self.active_config.is_some() {
                     match exclude_pid_in_cgroup(pid) {

@@ -222,7 +222,7 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                                         ui,
                                         "Cancel",
                                         TEXT_SECONDARY,
-                                        pending_open,
+                                        pending_open && !app.mv_busy,
                                     )
                                     .clicked()
                                     {
@@ -429,7 +429,7 @@ fn render_mullvad_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                                                                 && kick_pill_button(
                                                                     ui,
                                                                     "Kick",
-                                                                    devs_open,
+                                                                    devs_open && !app.mv_busy,
                                                                 )
                                                                 .clicked()
                                                             {
@@ -742,8 +742,10 @@ fn render_proton_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                     let add_open = app.proton_add_open || app.proton_pending_2fa.is_some();
                     if add_account_pill(ui, add_open).clicked() {
                         if app.proton_pending_2fa.is_some() {
-                            action_cancel_2fa = true;
-                            app.proton_add_open = false;
+                            if !app.proton_busy {
+                                action_cancel_2fa = true;
+                                app.proton_add_open = false;
+                            }
                         } else {
                             app.proton_add_open = !app.proton_add_open;
                         }
@@ -884,7 +886,12 @@ fn render_proton_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
                                     .color(PROTON_FG),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if small_text_button(ui, "Cancel", TEXT_SECONDARY, pending_2fa)
+                                if small_text_button(
+                                    ui,
+                                    "Cancel",
+                                    TEXT_SECONDARY,
+                                    pending_2fa && !app.proton_busy,
+                                )
                                     .clicked()
                                 {
                                     action_cancel_2fa = true;
@@ -1004,6 +1011,7 @@ fn render_proton_section(app: &mut RelayApp, ui: &mut Ui, card_w: f32) {
     if let Some(idx) = action_select_idx {
         app.persisted.active_proton_idx = idx;
         app.save_state();
+        app.refresh_relays();
         app.set_notice("Switched Proton VPN account");
     }
     if let Some(acc) = action_logout {

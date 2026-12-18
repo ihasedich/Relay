@@ -199,35 +199,47 @@ fn send_netlink(fd: &OwnedFd, data: &[u8]) -> Result<()> {
     let mut dst: libc::sockaddr_nl = unsafe { mem::zeroed() };
     dst.nl_family = libc::AF_NETLINK as u16;
 
-    let sent = unsafe {
-        libc::sendto(
-            fd.as_raw_fd(),
-            data.as_ptr() as *const libc::c_void,
-            data.len(),
-            0,
-            std::ptr::from_ref(&dst).cast::<libc::sockaddr>(),
-            size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-        )
-    };
-    if sent < 0 {
-        return Err(io::Error::last_os_error()).context("Netlink sendto failed");
+    loop {
+        let sent = unsafe {
+            libc::sendto(
+                fd.as_raw_fd(),
+                data.as_ptr() as *const libc::c_void,
+                data.len(),
+                0,
+                std::ptr::from_ref(&dst).cast::<libc::sockaddr>(),
+                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+            )
+        };
+        if sent >= 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).context("Netlink sendto failed");
     }
-    Ok(())
 }
 
 fn recv_netlink(fd: &OwnedFd, buf: &mut [u8]) -> Result<usize> {
-    let n = unsafe {
-        libc::recv(
-            fd.as_raw_fd(),
-            buf.as_mut_ptr() as *mut libc::c_void,
-            buf.len(),
-            0,
-        )
-    };
-    if n < 0 {
-        return Err(io::Error::last_os_error()).context("Netlink recv failed");
+    loop {
+        let n = unsafe {
+            libc::recv(
+                fd.as_raw_fd(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0,
+            )
+        };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err).context("Netlink recv failed");
     }
-    Ok(n as usize)
 }
 
 struct NlaIter<'a> {
@@ -441,6 +453,9 @@ pub fn get_device_stats(ifname: &str) -> Result<WgPeerStats> {
 
     loop {
         let n = recv_netlink(&fd, &mut recv_buf)?;
+        if n == 0 {
+            break;
+        }
         let mut offset = 0usize;
         let mut saw_done = false;
 

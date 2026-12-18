@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::fmt::{self, Write as _};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Default WireGuard interface name used across tunnel configs (overridden on macOS/Windows).
 pub const DEFAULT_TUNNEL_INTERFACE: &str = "relay0";
@@ -142,7 +142,7 @@ impl Relay {
 }
 
 /// Complete WireGuard tunnel specification ready to apply to a Linux kernel WireGuard interface.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TunnelConfig {
     pub provider: Provider,
     pub relay_id: String,
@@ -176,12 +176,48 @@ pub struct TunnelConfig {
     pub split_tunnel_ips: Vec<String>,
 }
 
+impl fmt::Debug for TunnelConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TunnelConfig")
+            .field("provider", &self.provider)
+            .field("relay_id", &self.relay_id)
+            .field("relay_location", &self.relay_location)
+            .field("relay_hostname", &self.relay_hostname)
+            .field("interface_name", &self.interface_name)
+            .field("private_key", &"[REDACTED]")
+            .field("peer_public_key", &self.peer_public_key)
+            .field("endpoint_ip", &self.endpoint_ip)
+            .field("endpoint_port", &self.endpoint_port)
+            .field("address_v4", &self.address_v4)
+            .field("address_v6", &self.address_v6)
+            .field("dns_servers", &self.dns_servers)
+            .field("mtu", &self.mtu)
+            .field("persistent_keepalive", &self.persistent_keepalive)
+            .field("kill_switch", &self.kill_switch)
+            .field("allow_lan", &self.allow_lan)
+            .field("block_ipv6", &self.block_ipv6)
+            .field("split_tunnel_enabled", &self.split_tunnel_enabled)
+            .field("split_tunnel_binaries", &self.split_tunnel_binaries)
+            .field("split_tunnel_ips", &self.split_tunnel_ips)
+            .finish()
+    }
+}
+
+fn sanitize_ini_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, '\r' | '\n' | '\0'))
+        .collect()
+}
+
 impl TunnelConfig {
     /// Generates a standard `wg-quick`-compatible `.conf` file for export or debugging.
     pub fn to_wg_quick_conf(&self) -> String {
-        let mut addrs = vec![self.address_v4.clone()];
+        let mut addrs = vec![sanitize_ini_value(self.address_v4.trim())];
         if let Some(v6) = &self.address_v6 {
-            addrs.push(v6.clone());
+            let clean = sanitize_ini_value(v6.trim());
+            if !clean.is_empty() {
+                addrs.push(clean);
+            }
         }
         let dns_str = self
             .dns_servers
@@ -189,30 +225,31 @@ impl TunnelConfig {
             .map(|ip| ip.to_string())
             .collect::<Vec<_>>()
             .join(", ");
-        let allowed_ips = if self.address_v6.is_some() {
+        let allowed_ips = if self.address_v6.as_deref().is_some_and(|s| !s.trim().is_empty()) {
             "0.0.0.0/0, ::/0"
         } else {
             "0.0.0.0/0"
         };
+        let endpoint = SocketAddr::new(self.endpoint_ip, self.endpoint_port);
 
         let mut out = String::with_capacity(384);
         let _ = writeln!(
             out,
             "# Relay WireGuard Configuration ({} - {})",
             self.provider.full_name(),
-            self.relay_location
+            sanitize_ini_value(&self.relay_location)
         );
         out.push_str("[Interface]\n");
-        let _ = writeln!(out, "PrivateKey = {}", self.private_key);
+        let _ = writeln!(out, "PrivateKey = {}", sanitize_ini_value(self.private_key.trim()));
         let _ = writeln!(out, "Address = {}", addrs.join(", "));
         if !dns_str.is_empty() {
             let _ = writeln!(out, "DNS = {dns_str}");
         }
         let _ = writeln!(out, "MTU = {}\n", self.mtu);
         out.push_str("[Peer]\n");
-        let _ = writeln!(out, "PublicKey = {}", self.peer_public_key);
+        let _ = writeln!(out, "PublicKey = {}", sanitize_ini_value(self.peer_public_key.trim()));
         let _ = writeln!(out, "AllowedIPs = {allowed_ips}");
-        let _ = writeln!(out, "Endpoint = {}:{}", self.endpoint_ip, self.endpoint_port);
+        let _ = writeln!(out, "Endpoint = {endpoint}");
         if self.persistent_keepalive > 0 {
             let _ = writeln!(out, "PersistentKeepalive = {}", self.persistent_keepalive);
         }
@@ -236,7 +273,7 @@ pub struct MullvadDevice {
 
 /// Returned when a Mullvad account already has 5 registered devices during login,
 /// allowing the user to kick an old device directly inside Relay and complete login.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MullvadPendingDeviceLimit {
     pub account_number: String,
     pub access_token: String,
@@ -244,6 +281,19 @@ pub struct MullvadPendingDeviceLimit {
     pub account_expiry: Option<DateTime<Utc>>,
     pub max_devices: Option<u32>,
     pub devices: Vec<MullvadDevice>,
+}
+
+impl fmt::Debug for MullvadPendingDeviceLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MullvadPendingDeviceLimit")
+            .field("account_number", &self.masked_account_number())
+            .field("access_token", &"[REDACTED]")
+            .field("token_expiry", &self.token_expiry)
+            .field("account_expiry", &self.account_expiry)
+            .field("max_devices", &self.max_devices)
+            .field("devices", &self.devices)
+            .finish()
+    }
 }
 
 impl MullvadPendingDeviceLimit {
@@ -270,7 +320,7 @@ pub fn mask_mullvad_number(account_number: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct MullvadAccountState {
     pub account_number: String,
     pub access_token: String,
@@ -286,13 +336,31 @@ pub struct MullvadAccountState {
     pub max_devices: Option<u32>,
 }
 
+impl fmt::Debug for MullvadAccountState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MullvadAccountState")
+            .field("account_number", &self.masked_account_number())
+            .field("access_token", &"[REDACTED]")
+            .field("token_expiry", &self.token_expiry)
+            .field("account_expiry", &self.account_expiry)
+            .field("device_id", &self.device_id)
+            .field("device_name", &self.device_name)
+            .field("wg_private_key", &"[REDACTED]")
+            .field("wg_public_key", &self.wg_public_key)
+            .field("ipv4_address", &self.ipv4_address)
+            .field("ipv6_address", &self.ipv6_address)
+            .field("max_devices", &self.max_devices)
+            .finish()
+    }
+}
+
 impl MullvadAccountState {
     pub fn masked_account_number(&self) -> String {
         mask_mullvad_number(&self.account_number)
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PiaAccountState {
     pub username: String,
     /// Stored locally (0600) so PIA's 24h WireGuard token can refresh seamlessly without re-prompting.
@@ -309,15 +377,30 @@ pub struct PiaAccountState {
     pub recurring: Option<bool>,
 }
 
-impl PiaAccountState {
-    /// PIA tokens expire after 24 hours; proactively refresh after 20 hours.
-    pub fn needs_token_refresh(&self) -> bool {
-        let age = Utc::now().signed_duration_since(self.token_obtained_at);
-        age.num_hours() >= 20
+impl fmt::Debug for PiaAccountState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PiaAccountState")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("token", &"[REDACTED]")
+            .field("token_obtained_at", &self.token_obtained_at)
+            .field("plan", &self.plan)
+            .field("active", &self.active)
+            .field("days_remaining", &self.days_remaining)
+            .field("recurring", &self.recurring)
+            .finish()
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl PiaAccountState {
+    /// PIA tokens expire after 24 hours; proactively refresh after 20 hours (or if clock stepped back).
+    pub fn needs_token_refresh(&self) -> bool {
+        let age = Utc::now().signed_duration_since(self.token_obtained_at);
+        age.num_hours() >= 20 || age.num_seconds() < -300
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ProtonAccountState {
     pub username: String,
     pub uid: String,
@@ -336,12 +419,40 @@ pub struct ProtonAccountState {
     pub max_tier: u8,
 }
 
-#[derive(Debug, Clone)]
+impl fmt::Debug for ProtonAccountState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProtonAccountState")
+            .field("username", &self.username)
+            .field("uid", &self.uid)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .field("ed25519_seed_b64", &"[REDACTED]")
+            .field("x25519_private_key", &"[REDACTED]")
+            .field("ed25519_pubkey_pem", &self.ed25519_pubkey_pem)
+            .field("cert_expires_at", &self.cert_expires_at)
+            .field("plan_title", &self.plan_title)
+            .field("max_tier", &self.max_tier)
+            .finish()
+    }
+}
+
+#[derive(Clone)]
 pub struct ProtonPending2Fa {
     pub username: String,
     pub uid: String,
     pub access_token: String,
     pub refresh_token: String,
+}
+
+impl fmt::Debug for ProtonPending2Fa {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProtonPending2Fa")
+            .field("username", &self.username)
+            .field("uid", &self.uid)
+            .field("access_token", &"[REDACTED]")
+            .field("refresh_token", &"[REDACTED]")
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -784,6 +895,14 @@ impl PersistedState {
                 self.pia_accounts.push(pia);
             }
         }
+        // Migrate legacy `mullvad_wg_port` once into `wireguard_port` and clear it so selecting
+        // Auto (`wireguard_port == 0`) is never overridden by stale persisted values.
+        if self.settings.mullvad_wg_port != 0 {
+            if self.settings.wireguard_port == 0 && self.settings.mullvad_wg_port != 51820 {
+                self.settings.wireguard_port = self.settings.mullvad_wg_port;
+            }
+            self.settings.mullvad_wg_port = 0;
+        }
         self.clamp_indices();
     }
 
@@ -850,7 +969,14 @@ impl PersistedState {
     }
 
     pub fn remove_mullvad_by_device(&mut self, device_id: &str) {
+        let removed_before = self
+            .mullvad_accounts
+            .iter()
+            .take(self.active_mullvad_idx)
+            .filter(|a| a.device_id == device_id)
+            .count();
         self.mullvad_accounts.retain(|a| a.device_id != device_id);
+        self.active_mullvad_idx = self.active_mullvad_idx.saturating_sub(removed_before);
         self.clamp_indices();
     }
 
@@ -879,8 +1005,15 @@ impl PersistedState {
     }
 
     pub fn remove_pia_by_username(&mut self, username: &str) {
+        let removed_before = self
+            .pia_accounts
+            .iter()
+            .take(self.active_pia_idx)
+            .filter(|a| a.username.eq_ignore_ascii_case(username))
+            .count();
         self.pia_accounts
             .retain(|a| !a.username.eq_ignore_ascii_case(username));
+        self.active_pia_idx = self.active_pia_idx.saturating_sub(removed_before);
         self.clamp_indices();
     }
 
@@ -909,8 +1042,15 @@ impl PersistedState {
     }
 
     pub fn remove_proton_by_username(&mut self, username: &str) {
+        let removed_before = self
+            .proton_accounts
+            .iter()
+            .take(self.active_proton_idx)
+            .filter(|a| a.username.eq_ignore_ascii_case(username))
+            .count();
         self.proton_accounts
             .retain(|a| !a.username.eq_ignore_ascii_case(username));
+        self.active_proton_idx = self.active_proton_idx.saturating_sub(removed_before);
         self.clamp_indices();
     }
 
@@ -948,5 +1088,212 @@ impl PersistedState {
         self.recent_relays.retain(|x| x != relay_id);
         self.recent_relays.insert(0, relay_id.to_string());
         self.recent_relays.truncate(8);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn sample_tunnel_config() -> TunnelConfig {
+        TunnelConfig {
+            provider: Provider::Mullvad,
+            relay_id: "mullvad:se-got-wg-001".to_string(),
+            relay_location: "Gothenburg, Sweden
+[Injected]".to_string(),
+            relay_hostname: "se-got-wg-001".to_string(),
+            interface_name: DEFAULT_TUNNEL_INTERFACE.to_string(),
+            private_key: "PRIVATE_KEY_SECRET
+PostUp = evil".to_string(),
+            peer_public_key: "PEER_PUBKEY extra".to_string(),
+            endpoint_ip: IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+            endpoint_port: 51820,
+            address_v4: "10.64.0.1/32
+Bad = 1".to_string(),
+            address_v6: Some("fc00::1/128".to_string()),
+            dns_servers: vec![IpAddr::V4(Ipv4Addr::new(10, 64, 0, 1))],
+            mtu: 1360,
+            persistent_keepalive: 25,
+            kill_switch: true,
+            allow_lan: true,
+            block_ipv6: false,
+            split_tunnel_enabled: false,
+            split_tunnel_binaries: Vec::new(),
+            split_tunnel_ips: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn wg_quick_conf_brackets_ipv6_and_sanitizes_ini_control_chars() {
+        let cfg = sample_tunnel_config();
+        let conf = cfg.to_wg_quick_conf();
+        assert!(conf.contains("Endpoint = [2001:db8::1]:51820
+"));
+        assert!(conf.contains("AllowedIPs = 0.0.0.0/0, ::/0
+"));
+        assert!(!conf.contains("
+[Injected]"));
+        assert!(!conf.contains("
+PostUp = evil"));
+        assert!(!conf.contains("
+Bad = 1"));
+        assert!(!conf.contains(' '));
+    }
+
+    #[test]
+    fn debug_impls_redact_secrets() {
+        let cfg = sample_tunnel_config();
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("PRIVATE_KEY_SECRET"));
+        assert!(dbg.contains("[REDACTED]"));
+
+        let mv = MullvadAccountState {
+            account_number: "1234567890123456".to_string(),
+            access_token: "mv_secret_token".to_string(),
+            token_expiry: None,
+            account_expiry: None,
+            device_id: "dev1".to_string(),
+            device_name: "Calm Fox".to_string(),
+            wg_private_key: "mv_secret_wg_key".to_string(),
+            wg_public_key: "mv_public_key".to_string(),
+            ipv4_address: "10.64.0.1/32".to_string(),
+            ipv6_address: None,
+            max_devices: Some(5),
+        };
+        let mv_dbg = format!("{mv:?}");
+        assert!(!mv_dbg.contains("1234567890123456"));
+        assert!(!mv_dbg.contains("mv_secret_token"));
+        assert!(!mv_dbg.contains("mv_secret_wg_key"));
+
+        let pia = PiaAccountState {
+            username: "p1234567".to_string(),
+            password: "pia_secret_password".to_string(),
+            token: "pia_secret_token".to_string(),
+            token_obtained_at: Utc::now(),
+            plan: None,
+            active: Some(true),
+            days_remaining: Some(30),
+            recurring: None,
+        };
+        let pia_dbg = format!("{pia:?}");
+        assert!(!pia_dbg.contains("pia_secret_password"));
+        assert!(!pia_dbg.contains("pia_secret_token"));
+
+        let proton = ProtonAccountState {
+            username: "user@proton.me".to_string(),
+            uid: "uid-1".to_string(),
+            access_token: "pr_secret_access".to_string(),
+            refresh_token: "pr_secret_refresh".to_string(),
+            ed25519_seed_b64: "pr_secret_seed".to_string(),
+            x25519_private_key: "pr_secret_x25519".to_string(),
+            ed25519_pubkey_pem: "PUBPEM".to_string(),
+            certificate_pem: None,
+            cert_expires_at: None,
+            plan_title: None,
+            max_tier: 2,
+        };
+        let pr_dbg = format!("{proton:?}");
+        assert!(!pr_dbg.contains("pr_secret_access"));
+        assert!(!pr_dbg.contains("pr_secret_refresh"));
+        assert!(!pr_dbg.contains("pr_secret_seed"));
+        assert!(!pr_dbg.contains("pr_secret_x25519"));
+    }
+
+    #[test]
+    fn pia_token_refresh_handles_expiry_and_backwards_clock() {
+        let fresh = PiaAccountState {
+            username: "p1".to_string(),
+            password: "pw".to_string(),
+            token: "tok".to_string(),
+            token_obtained_at: Utc::now() - Duration::hours(1),
+            plan: None,
+            active: None,
+            days_remaining: None,
+            recurring: None,
+        };
+        assert!(!fresh.needs_token_refresh());
+
+        let stale = PiaAccountState {
+            token_obtained_at: Utc::now() - Duration::hours(20),
+            ..fresh.clone()
+        };
+        assert!(stale.needs_token_refresh());
+
+        let future_clock = PiaAccountState {
+            token_obtained_at: Utc::now() + Duration::minutes(10),
+            ..fresh
+        };
+        assert!(future_clock.needs_token_refresh());
+    }
+
+    #[test]
+    fn remove_account_before_active_preserves_active_selection() {
+        let mut state = PersistedState::default();
+        for (i, id) in ["dev-a", "dev-b", "dev-c"].iter().enumerate() {
+            state.mullvad_accounts.push(MullvadAccountState {
+                account_number: format!("100000000000000{i}"),
+                access_token: String::new(),
+                token_expiry: None,
+                account_expiry: None,
+                device_id: (*id).to_string(),
+                device_name: (*id).to_string(),
+                wg_private_key: String::new(),
+                wg_public_key: String::new(),
+                ipv4_address: "10.64.0.1/32".to_string(),
+                ipv6_address: None,
+                max_devices: None,
+            });
+        }
+        state.active_mullvad_idx = 2; // dev-c
+        state.remove_mullvad_by_device("dev-a");
+        assert_eq!(state.active_mullvad_idx, 1);
+        assert_eq!(
+            state.active_mullvad().map(|a| a.device_id.as_str()),
+            Some("dev-c")
+        );
+
+        for user in ["p1", "p2", "p3"] {
+            state.pia_accounts.push(PiaAccountState {
+                username: user.to_string(),
+                password: String::new(),
+                token: String::new(),
+                token_obtained_at: Utc::now(),
+                plan: None,
+                active: None,
+                days_remaining: None,
+                recurring: None,
+            });
+        }
+        state.active_pia_idx = 2; // p3
+        state.remove_pia_by_username("P1");
+        assert_eq!(state.active_pia_idx, 1);
+        assert_eq!(
+            state.active_pia().map(|a| a.username.as_str()),
+            Some("p3")
+        );
+
+        for user in ["u1", "u2", "u3"] {
+            state.proton_accounts.push(ProtonAccountState {
+                username: user.to_string(),
+                uid: user.to_string(),
+                access_token: String::new(),
+                refresh_token: String::new(),
+                ed25519_seed_b64: String::new(),
+                x25519_private_key: String::new(),
+                ed25519_pubkey_pem: String::new(),
+                certificate_pem: None,
+                cert_expires_at: None,
+                plan_title: None,
+                max_tier: 0,
+            });
+        }
+        state.active_proton_idx = 2; // u3
+        state.remove_proton_by_username("U1");
+        assert_eq!(state.active_proton_idx, 1);
+        assert_eq!(
+            state.active_proton().map(|a| a.username.as_str()),
+            Some("u3")
+        );
     }
 }

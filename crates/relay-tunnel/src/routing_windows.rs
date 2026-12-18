@@ -6,11 +6,12 @@ use crate::cidr::{compute_allowed_ipv4_cidrs, compute_allowed_ipv4_cidrs_with_in
 use crate::protocol::TunnelStats;
 use crate::routing::is_vpn_internal_dns_v4;
 use anyhow::{anyhow, Context, Result};
+use relay_core::crypto::decode_wg_key;
 use relay_core::TunnelConfig;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -68,12 +69,48 @@ fn find_wg_exe() -> Option<PathBuf> {
     find_wireguard_tool("wg.exe")
 }
 
+fn run_cmd(program: &str, args: &[&str]) -> Result<()> {
+    let out = Command::new(program)
+        .args(args)
+        .output()
+        .with_context(|| format!("Failed to execute `{program} {}`", args.join(" ")))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(anyhow!(
+            "`{program} {}` failed ({}): {detail}",
+            args.join(" "),
+            out.status
+        ));
+    }
+    Ok(())
+}
+
 fn run_cmd_ignore_err(program: &str, args: &[&str]) {
     let _ = Command::new(program)
         .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
+}
+
+/// Restricts `C:\ProgramData\Relay` ACLs to `SYSTEM` and `Administrators` so unprivileged local
+/// accounts cannot read the WireGuard private key stored in `Relay.conf`.
+fn harden_data_dir_acls(dir: &Path) {
+    if let Some(dir_str) = dir.to_str() {
+        run_cmd_ignore_err(
+            "icacls",
+            &[
+                dir_str,
+                "/inheritance:r",
+                "/grant:r",
+                "*S-1-5-18:(OI)(CI)F",
+                "/grant:r",
+                "*S-1-5-32-544:(OI)(CI)F",
+            ],
+        );
+    }
 }
 
 fn clear_firewall_rules() {
@@ -145,10 +182,56 @@ pub fn teardown_tunnel(ifname: &str) {
     let _ = fs::remove_file(relay_conf_path());
 }
 
-fn build_windows_wg_conf(cfg: &TunnelConfig) -> String {
-    let mut addrs = vec![cfg.address_v4.clone()];
+fn validate_ipv4_cidr(raw: &str) -> Result<String> {
+    let s = raw.trim();
+    if let Some((ip_s, pref_s)) = s.split_once('/') {
+        let ip: Ipv4Addr = ip_s
+            .parse()
+            .with_context(|| format!("Invalid IPv4 tunnel address: '{raw}'"))?;
+        let prefix: u8 = pref_s
+            .parse()
+            .with_context(|| format!("Invalid IPv4 prefix length: '{raw}'"))?;
+        if prefix > 32 {
+            return Err(anyhow!("Invalid IPv4 prefix length in '{raw}'"));
+        }
+        Ok(format!("{ip}/{prefix}"))
+    } else {
+        let ip: Ipv4Addr = s
+            .parse()
+            .with_context(|| format!("Invalid IPv4 tunnel address: '{raw}'"))?;
+        Ok(format!("{ip}/32"))
+    }
+}
+
+fn validate_ipv6_cidr(raw: &str) -> Result<String> {
+    let s = raw.trim();
+    if let Some((ip_s, pref_s)) = s.split_once('/') {
+        let ip: Ipv6Addr = ip_s
+            .parse()
+            .with_context(|| format!("Invalid IPv6 tunnel address: '{raw}'"))?;
+        let prefix: u8 = pref_s
+            .parse()
+            .with_context(|| format!("Invalid IPv6 prefix length: '{raw}'"))?;
+        if prefix > 128 {
+            return Err(anyhow!("Invalid IPv6 prefix length in '{raw}'"));
+        }
+        Ok(format!("{ip}/{prefix}"))
+    } else {
+        let ip: Ipv6Addr = s
+            .parse()
+            .with_context(|| format!("Invalid IPv6 tunnel address: '{raw}'"))?;
+        Ok(format!("{ip}/128"))
+    }
+}
+
+fn build_windows_wg_conf(cfg: &TunnelConfig) -> Result<String> {
+    // Validate WireGuard keys and addresses strictly to prevent INI injection into `Relay.conf`.
+    let _ = decode_wg_key(&cfg.private_key).context("Invalid WireGuard private key")?;
+    let _ = decode_wg_key(&cfg.peer_public_key).context("Invalid WireGuard peer public key")?;
+
+    let mut addrs = vec![validate_ipv4_cidr(&cfg.address_v4)?];
     if let Some(v6) = &cfg.address_v6 {
-        addrs.push(v6.clone());
+        addrs.push(validate_ipv6_cidr(v6)?);
     }
     let dns = cfg
         .dns_servers
@@ -156,10 +239,11 @@ fn build_windows_wg_conf(cfg: &TunnelConfig) -> String {
         .map(|ip| ip.to_string())
         .collect::<Vec<_>>()
         .join(", ");
+    let endpoint = SocketAddr::new(cfg.endpoint_ip, cfg.endpoint_port);
 
     let mut conf = String::with_capacity(512);
     conf.push_str("[Interface]\n");
-    let _ = writeln!(conf, "PrivateKey = {}", cfg.private_key);
+    let _ = writeln!(conf, "PrivateKey = {}", cfg.private_key.trim());
     let _ = writeln!(conf, "Address = {}", addrs.join(", "));
     if !dns.is_empty() {
         let _ = writeln!(conf, "DNS = {dns}");
@@ -167,8 +251,8 @@ fn build_windows_wg_conf(cfg: &TunnelConfig) -> String {
     let _ = writeln!(conf, "MTU = {}\n", cfg.mtu);
 
     conf.push_str("[Peer]\n");
-    let _ = writeln!(conf, "PublicKey = {}", cfg.peer_public_key);
-    let _ = writeln!(conf, "Endpoint = {}:{}", cfg.endpoint_ip, cfg.endpoint_port);
+    let _ = writeln!(conf, "PublicKey = {}", cfg.peer_public_key.trim());
+    let _ = writeln!(conf, "Endpoint = {endpoint}");
 
     // Compute exact AllowedIPs with LAN allowlist + split-tunnel IP/CIDR exclusions subtracted,
     // while ALWAYS preserving VPN internal DNS servers (10.64.0.1, 10.0.0.242, 10.2.0.1, etc.)
@@ -188,7 +272,7 @@ fn build_windows_wg_conf(cfg: &TunnelConfig) -> String {
     }
     if cfg.split_tunnel_enabled {
         for raw in &cfg.split_tunnel_ips {
-            if let Some(c) = Ipv4Cidr::parse(raw) {
+            if let Some(c) = Ipv4Cidr::parse(raw).filter(|c| c.prefix > 0) {
                 excluded.push(c);
             }
         }
@@ -216,23 +300,34 @@ fn build_windows_wg_conf(cfg: &TunnelConfig) -> String {
     if cfg.persistent_keepalive > 0 {
         let _ = writeln!(conf, "PersistentKeepalive = {}", cfg.persistent_keepalive);
     }
-    conf
+    Ok(conf)
 }
 
 pub fn bring_up_tunnel(cfg: &TunnelConfig, _pinned_pids: &HashSet<u32>) -> Result<TunnelStats> {
+    teardown_tunnel(DEFAULT_IFACE);
+    match bring_up_inner(cfg) {
+        Ok(stats) => Ok(stats),
+        Err(err) => {
+            teardown_tunnel(DEFAULT_IFACE);
+            Err(err)
+        }
+    }
+}
+
+fn bring_up_inner(cfg: &TunnelConfig) -> Result<TunnelStats> {
     let wg_exe = find_wireguard_exe().ok_or_else(|| {
         anyhow!(
             "WireGuard for Windows not found. Install it from https://www.wireguard.com/install/ (or `winget install WireGuard.WireGuard`)."
         )
     })?;
 
-    teardown_tunnel(DEFAULT_IFACE);
     let data_dir = relay_data_dir();
     let conf_path = relay_conf_path();
     fs::create_dir_all(&data_dir)
         .with_context(|| format!("Failed to create {}", data_dir.display()))?;
+    harden_data_dir_acls(&data_dir);
 
-    let conf = build_windows_wg_conf(cfg);
+    let conf = build_windows_wg_conf(cfg)?;
     fs::write(&conf_path, &conf).context("Failed to write Relay WireGuard tunnel config")?;
 
     let conf_str = conf_path
@@ -250,25 +345,33 @@ pub fn bring_up_tunnel(cfg: &TunnelConfig, _pinned_pids: &HashSet<u32>) -> Resul
     }
 
     // Wait briefly for WireGuardNT service & adapter to reach RUNNING state
+    let mut running = false;
     for _ in 0..25 {
         if is_windows_tunnel_service_running(DEFAULT_IFACE) {
+            running = true;
             break;
         }
         thread::sleep(Duration::from_millis(100));
     }
+    if !running {
+        return Err(anyhow!(
+            "WireGuardNT tunnel service '{}' failed to reach RUNNING state",
+            tunnel_service_name(DEFAULT_IFACE)
+        ));
+    }
 
-    apply_firewall_rules_only(cfg);
+    apply_firewall_rules_only(cfg)?;
     query_stats(DEFAULT_IFACE)
 }
 
-fn apply_firewall_rules_only(cfg: &TunnelConfig) {
+fn apply_firewall_rules_only(cfg: &TunnelConfig) -> Result<()> {
     clear_firewall_rules();
 
     // Block public global-unicast IPv6 (`2000::/3`) on IPv4-only tunnels (PIA, Proton, or
     // Mullvad with IPv6 off) so dual-stack sites never bypass the VPN over IPv6 while
     // keeping loopback (`::1`), link-local (`fe80::/10`), and ULA (`fc00::/7`) intact.
     if cfg.block_ipv6 {
-        run_cmd_ignore_err(
+        run_cmd(
             "netsh",
             &[
                 "advfirewall",
@@ -281,7 +384,8 @@ fn apply_firewall_rules_only(cfg: &TunnelConfig) {
                 "protocol=any",
                 "remoteip=2000::/3",
             ],
-        );
+        )
+        .context("Failed to apply Windows IPv6 leak-protection firewall rule")?;
     }
 
     // Real outbound IPv4 Kill Switch via exact CIDR complements:
@@ -324,7 +428,7 @@ fn apply_firewall_rules_only(cfg: &TunnelConfig) {
         }
         if cfg.split_tunnel_enabled {
             for raw in &cfg.split_tunnel_ips {
-                if let Some(c) = Ipv4Cidr::parse(raw) {
+                if let Some(c) = Ipv4Cidr::parse(raw).filter(|c| c.prefix > 0) {
                     allowed_remotes.push(c);
                 }
             }
@@ -336,7 +440,7 @@ fn apply_firewall_rules_only(cfg: &TunnelConfig) {
             .join(",");
 
         if !blocked_locals.is_empty() && !blocked_remotes.is_empty() {
-            run_cmd_ignore_err(
+            run_cmd(
                 "netsh",
                 &[
                     "advfirewall",
@@ -350,9 +454,12 @@ fn apply_firewall_rules_only(cfg: &TunnelConfig) {
                     &format!("localip={blocked_locals}"),
                     &format!("remoteip={blocked_remotes}"),
                 ],
-            );
+            )
+            .context("Failed to apply Windows Kill Switch firewall rule")?;
         }
     }
+
+    Ok(())
 }
 
 pub fn apply_firewall_and_split(
@@ -362,21 +469,21 @@ pub fn apply_firewall_and_split(
 ) -> Result<()> {
     // If split-tunnel IP exclusions changed while connected, regenerate Relay.conf and
     // reload the WireGuardNT tunnel service so updated AllowedIPs take effect live.
-    let desired_conf = build_windows_wg_conf(cfg);
+    let desired_conf = build_windows_wg_conf(cfg)?;
     let existing_conf = fs::read_to_string(relay_conf_path()).unwrap_or_default();
     if !existing_conf.is_empty() && existing_conf != desired_conf {
         let _ = bring_up_tunnel(cfg, _pinned_pids)?;
         return Ok(());
     }
 
-    apply_firewall_rules_only(cfg);
-    Ok(())
+    apply_firewall_rules_only(cfg)
 }
 
 pub fn maintain_tunnel(_cfg: &TunnelConfig, _ifname: &str) {}
 
 /// Recovers any leftover WireGuardNT tunnel or firewall rules left behind after an unclean shutdown.
 pub fn cleanup_stale_state() {
+    clear_firewall_rules();
     if relay_conf_path().exists() || is_windows_tunnel_service_present(DEFAULT_IFACE) {
         teardown_tunnel(DEFAULT_IFACE);
     }

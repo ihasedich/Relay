@@ -528,6 +528,8 @@ fn render_appearance_tab(
         if let Some(dock) = egui::panel::PanelState::load(ui.ctx(), "dashboard_dock".into()) {
             dashboard_size.y -= dock.size().y;
         }
+        dashboard_size.x = dashboard_size.x.max(1.0);
+        dashboard_size.y = dashboard_size.y.max(1.0);
         let width = (inner_w - 18.0) * 0.25 - 8.0;
         let height = (width * dashboard_size.y / dashboard_size.x).clamp(48.0, 108.0);
         let size = Vec2::new(width, height);

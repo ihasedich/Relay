@@ -12,7 +12,8 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -23,9 +24,16 @@ const RULE_PREF_DNS: &str = "1000";
 const RULE_PREF_SUPPRESS_MAIN: &str = "1010";
 const RULE_PREF_TUNNEL: &str = "1020";
 const NFT_TABLE: &str = "relay_ks";
-const RESOLV_BACKUP_PATH: &str = "/run/relay-resolv.conf.bak";
-const RESOLV_SYMLINK_BACKUP_PATH: &str = "/run/relay-resolv.conf.link";
-const RESOLV_DESIRED_PATH: &str = "/run/relay-resolv.conf.desired";
+
+/// Persistent state directory for `/etc/resolv.conf` backups so recovery survives reboots
+/// after a power loss or hard crash (falling back to `/run` if `/var/lib/relay` is unwritable).
+const PERSISTENT_STATE_DIR: &str = "/var/lib/relay";
+const RESOLV_BACKUP_NAME: &str = "resolv.conf.bak";
+const RESOLV_SYMLINK_BACKUP_NAME: &str = "resolv.conf.link";
+const RESOLV_DESIRED_NAME: &str = "resolv.conf.desired";
+const LEGACY_RESOLV_BACKUP_PATH: &str = "/run/relay-resolv.conf.bak";
+const LEGACY_RESOLV_SYMLINK_BACKUP_PATH: &str = "/run/relay-resolv.conf.link";
+const LEGACY_RESOLV_DESIRED_PATH: &str = "/run/relay-resolv.conf.desired";
 const RESOLV_TMP_PATH: &str = "/etc/resolv.conf.relay.tmp";
 
 /// Unique `net_cls.classid` tag (`0x00133701` = 1259265) matched by core `nftables` `meta cgroup`.
@@ -45,6 +53,24 @@ pub enum SplitCgroupMode {
     NetCls,
     /// Fallback: unified cgroup v2 + `socket cgroupv2 level 1`.
     CgroupV2,
+}
+
+fn dns_state_dir() -> PathBuf {
+    let persistent = PathBuf::from(PERSISTENT_STATE_DIR);
+    if fs::create_dir_all(&persistent).is_ok() {
+        let _ = fs::set_permissions(&persistent, fs::Permissions::from_mode(0o700));
+        return persistent;
+    }
+    PathBuf::from("/run")
+}
+
+fn persistent_dns_paths() -> (PathBuf, PathBuf, PathBuf) {
+    let dir = Path::new(PERSISTENT_STATE_DIR);
+    (
+        dir.join(RESOLV_BACKUP_NAME),
+        dir.join(RESOLV_SYMLINK_BACKUP_NAME),
+        dir.join(RESOLV_DESIRED_NAME),
+    )
 }
 
 fn run_cmd(program: &str, args: &[&str]) -> Result<String> {
@@ -245,6 +271,9 @@ pub fn cleanup_split_cgroup() {
 /// Moves a single PID into the active split-tunnel exclusion cgroup so it (and any children it spawns)
 /// bypass the VPN tunnel.
 pub fn exclude_pid_in_cgroup(pid: u32) -> Result<()> {
+    if pid <= 2 {
+        return Err(anyhow!("Refusing to exclude system PID {pid}"));
+    }
     let mode = ensure_split_cgroup();
     let Some((_root_procs, excl_procs)) = active_cgroup_paths(mode) else {
         return Err(anyhow!(
@@ -256,8 +285,40 @@ pub fn exclude_pid_in_cgroup(pid: u32) -> Result<()> {
     Ok(())
 }
 
+/// Parses the parent PID (`ppid`) from `/proc/<pid>/stat`, correctly handling process names
+/// that contain spaces or parentheses.
+fn read_ppid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rparen = stat.rfind(')')?;
+    let after = stat.get(rparen + 1..)?;
+    let mut fields = after.split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
+fn is_pinned_or_descendant(pid: u32, pinned_pids: &HashSet<u32>) -> bool {
+    if pinned_pids.is_empty() {
+        return false;
+    }
+    let mut cur = pid;
+    for _ in 0..32 {
+        if pinned_pids.contains(&cur) {
+            return true;
+        }
+        let Some(ppid) = read_ppid(cur) else {
+            break;
+        };
+        if ppid <= 1 || ppid == cur {
+            break;
+        }
+        cur = ppid;
+    }
+    false
+}
+
 /// Scans `/proc` and ensures all running processes matching `binaries` are in the exclusion cgroup.
-/// Any PID previously excluded that is neither matched nor in `pinned_pids` is returned to root.
+/// Any PID previously excluded that is neither matched nor in/descended from `pinned_pids` is
+/// returned to root.
 pub fn sync_excluded_binaries(binaries: &[String], pinned_pids: &HashSet<u32>) {
     if binaries.is_empty() && pinned_pids.is_empty() {
         for mode in [SplitCgroupMode::NetCls, SplitCgroupMode::CgroupV2] {
@@ -329,17 +390,25 @@ pub fn sync_excluded_binaries(binaries: &[String], pinned_pids: &HashSet<u32>) {
     }
 
     // Move back any PID that is no longer excluded and wasn't explicitly launched-excluded
+    // (preserving child processes spawned by a pinned launcher PID).
     for pid in currently_excluded {
-        if !matched_pids.contains(&pid) && !pinned_pids.contains(&pid) {
+        if !matched_pids.contains(&pid) && !is_pinned_or_descendant(pid, pinned_pids) {
             let _ = fs::write(&root_procs, pid.to_string());
         }
     }
 }
 
-fn delete_rules_at_pref(family: &str, pref: &str) {
-    for _ in 0..8 {
+/// Surgically deletes only policy routing rules matching the exact criteria Relay installs,
+/// avoiding accidental deletion of unrelated host rules (e.g. Docker / Tailscale / libvirt).
+fn delete_matching_rules(family: &str, criteria: &[&str]) {
+    let mut args = Vec::with_capacity(criteria.len() + 3);
+    args.push(family);
+    args.push("rule");
+    args.push("del");
+    args.extend_from_slice(criteria);
+    for _ in 0..16 {
         let rc = Command::new("ip")
-            .args([family, "rule", "del", "pref", pref])
+            .args(&args)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -349,9 +418,10 @@ fn delete_rules_at_pref(family: &str, pref: &str) {
     }
 }
 
-fn write_resolv_conf_atomic(content: &str) -> Result<()> {
+fn write_resolv_conf_atomic(content: &[u8]) -> Result<()> {
     fs::write(RESOLV_TMP_PATH, content)
         .with_context(|| format!("Failed to write {RESOLV_TMP_PATH}"))?;
+    let _ = fs::set_permissions(RESOLV_TMP_PATH, fs::Permissions::from_mode(0o644));
     fs::rename(RESOLV_TMP_PATH, "/etc/resolv.conf").with_context(|| {
         let _ = fs::remove_file(RESOLV_TMP_PATH);
         "Failed to atomically replace /etc/resolv.conf for VPN DNS"
@@ -359,25 +429,56 @@ fn write_resolv_conf_atomic(content: &str) -> Result<()> {
     Ok(())
 }
 
-fn restore_resolv_conf() {
-    let _ = fs::remove_file(RESOLV_DESIRED_PATH);
+fn restore_resolv_conf_from(backup: &Path, symlink_backup: &Path, desired: &Path) -> bool {
+    let _ = fs::remove_file(desired);
     let _ = fs::remove_file(RESOLV_TMP_PATH);
 
-    if Path::new(RESOLV_SYMLINK_BACKUP_PATH).exists() {
-        if let Ok(target) = fs::read_to_string(RESOLV_SYMLINK_BACKUP_PATH) {
+    if symlink_backup.exists() {
+        if let Ok(target) = fs::read_to_string(symlink_backup) {
             let target = target.trim();
             if !target.is_empty() {
-                let _ = fs::remove_file("/etc/resolv.conf");
-                let _ = std::os::unix::fs::symlink(target, "/etc/resolv.conf");
+                if std::os::unix::fs::symlink(target, RESOLV_TMP_PATH).is_ok() {
+                    if fs::rename(RESOLV_TMP_PATH, "/etc/resolv.conf").is_err() {
+                        let _ = fs::remove_file(RESOLV_TMP_PATH);
+                        let _ = fs::remove_file("/etc/resolv.conf");
+                        let _ = std::os::unix::fs::symlink(target, "/etc/resolv.conf");
+                    }
+                } else {
+                    let _ = fs::remove_file("/etc/resolv.conf");
+                    let _ = std::os::unix::fs::symlink(target, "/etc/resolv.conf");
+                }
             }
         }
-        let _ = fs::remove_file(RESOLV_SYMLINK_BACKUP_PATH);
-        let _ = fs::remove_file(RESOLV_BACKUP_PATH);
-    } else if Path::new(RESOLV_BACKUP_PATH).exists() {
-        if let Ok(backup) = fs::read(RESOLV_BACKUP_PATH) {
-            let _ = fs::write("/etc/resolv.conf", backup);
+        let _ = fs::remove_file(symlink_backup);
+        let _ = fs::remove_file(backup);
+        return true;
+    }
+
+    if backup.exists() {
+        if let Ok(data) = fs::read(backup) {
+            let _ = write_resolv_conf_atomic(&data);
         }
-        let _ = fs::remove_file(RESOLV_BACKUP_PATH);
+        let _ = fs::remove_file(backup);
+        return true;
+    }
+
+    false
+}
+
+fn restore_resolv_conf() {
+    let (p_bak, p_link, p_desired) = persistent_dns_paths();
+    let restored = restore_resolv_conf_from(&p_bak, &p_link, &p_desired);
+
+    // Also clean up / restore from legacy `/run/relay-resolv.conf.*` paths if present.
+    let l_bak = Path::new(LEGACY_RESOLV_BACKUP_PATH);
+    let l_link = Path::new(LEGACY_RESOLV_SYMLINK_BACKUP_PATH);
+    let l_desired = Path::new(LEGACY_RESOLV_DESIRED_PATH);
+    if !restored {
+        restore_resolv_conf_from(l_bak, l_link, l_desired);
+    } else {
+        let _ = fs::remove_file(l_bak);
+        let _ = fs::remove_file(l_link);
+        let _ = fs::remove_file(l_desired);
     }
 }
 
@@ -394,36 +495,36 @@ pub fn teardown_tunnel(ifname: &str) {
     cleanup_split_cgroup();
     restore_resolv_conf();
 
-    // Remove prioritized policy routing rules (v4 & v6)
-    for fam in ["-4", "-6"] {
-        delete_rules_at_pref(fam, RULE_PREF_DNS);
-        delete_rules_at_pref(fam, RULE_PREF_SUPPRESS_MAIN);
-        delete_rules_at_pref(fam, RULE_PREF_TUNNEL);
-    }
-
-    // Also remove any legacy unprioritized rules left by an older daemon version
+    // Surgically remove only Relay's policy routing rules (v4 & v6)
     let fwmark_str = FWMARK.to_string();
     for fam in ["-4", "-6"] {
-        for _ in 0..4 {
-            let rc = Command::new("ip")
-                .args([fam, "rule", "del", "not", "fwmark", &fwmark_str, "table", ROUTE_TABLE])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if !rc.is_ok_and(|s| s.success()) {
-                break;
-            }
-        }
-        for _ in 0..4 {
-            let rc = Command::new("ip")
-                .args([fam, "rule", "del", "table", "main", "suppress_prefixlength", "0"])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            if !rc.is_ok_and(|s| s.success()) {
-                break;
-            }
-        }
+        delete_matching_rules(fam, &["table", ROUTE_TABLE, "pref", RULE_PREF_DNS]);
+        delete_matching_rules(
+            fam,
+            &[
+                "table",
+                "main",
+                "suppress_prefixlength",
+                "0",
+                "pref",
+                RULE_PREF_SUPPRESS_MAIN,
+            ],
+        );
+        delete_matching_rules(
+            fam,
+            &[
+                "not",
+                "fwmark",
+                &fwmark_str,
+                "table",
+                ROUTE_TABLE,
+                "pref",
+                RULE_PREF_TUNNEL,
+            ],
+        );
+        // Also remove any legacy unprioritized rules left by an older daemon version
+        delete_matching_rules(fam, &["not", "fwmark", &fwmark_str, "table", ROUTE_TABLE]);
+        delete_matching_rules(fam, &["table", "main", "suppress_prefixlength", "0"]);
     }
 
     run_cmd_ignore_err("ip", &["link", "del", "dev", iface]);
@@ -609,12 +710,22 @@ pub fn apply_firewall_and_split(
         .next()
         .unwrap_or(&cfg.address_v4)
         .trim();
+    let tunnel_v6 = cfg
+        .address_v6
+        .as_deref()
+        .and_then(|s| s.split('/').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
+    let mut seen_dns = HashSet::new();
     let vpn_dns_v4: Vec<String> = cfg
         .dns_servers
         .iter()
         .filter_map(|ip| match ip {
-            IpAddr::V4(v4) if is_vpn_internal_dns_v4(*v4) => Some(v4.to_string()),
+            IpAddr::V4(v4) if is_vpn_internal_dns_v4(*v4) => {
+                let s = v4.to_string();
+                seen_dns.insert(s.clone()).then_some(s)
+            }
             _ => None,
         })
         .collect();
@@ -625,6 +736,7 @@ pub fn apply_firewall_and_split(
     let ruleset = build_nft_ruleset(
         ifname,
         tunnel_v4,
+        tunnel_v6,
         Some(endpoint),
         &vpn_dns_v4,
         cfg.kill_switch,
@@ -645,6 +757,7 @@ pub fn apply_firewall_and_split(
             let fallback_no_cg = build_nft_ruleset(
                 ifname,
                 tunnel_v4,
+                tunnel_v6,
                 Some(endpoint),
                 &vpn_dns_v4,
                 cfg.kill_switch,
@@ -671,6 +784,7 @@ pub fn apply_firewall_and_split(
         let minimal = build_nft_ruleset(
             ifname,
             tunnel_v4,
+            tunnel_v6,
             None,
             &vpn_dns_v4,
             cfg.kill_switch,
@@ -694,6 +808,7 @@ pub fn apply_firewall_and_split(
 pub fn build_nft_ruleset(
     ifname: &str,
     tunnel_v4: &str,
+    tunnel_v6: Option<&str>,
     endpoint: Option<SocketAddr>,
     vpn_dns_v4: &[String],
     kill_switch: bool,
@@ -754,8 +869,14 @@ pub fn build_nft_ruleset(
         ruleset.push_str("    type route hook output priority mangle; policy accept;\n");
         // Keep VPN-internal DNS reachable through the tunnel even for split-tunneled apps
         // on systems where `/etc/resolv.conf` points directly to the VPN DNS server.
-        if !vpn_dns_v4.is_empty() {
-            let _ = writeln!(ruleset, "    ip daddr {{ {} }} accept", vpn_dns_v4.join(", "));
+        let mut seen_dns = HashSet::new();
+        let dedup_dns: Vec<&str> = vpn_dns_v4
+            .iter()
+            .map(String::as_str)
+            .filter(|s| seen_dns.insert(*s))
+            .collect();
+        if !dedup_dns.is_empty() {
+            let _ = writeln!(ruleset, "    ip daddr {{ {} }} accept", dedup_dns.join(", "));
         }
         match split_mode {
             SplitCgroupMode::NetCls => {
@@ -772,29 +893,38 @@ pub fn build_nft_ruleset(
             }
             SplitCgroupMode::None => {}
         }
-        if !excl_v4.is_empty() {
-            let _ = writeln!(
-                ruleset,
-                "    ip daddr {{ {} }} meta mark set {FWMARK}",
-                excl_v4.join(", ")
-            );
+        // Emit individual rules rather than anonymous sets so overlapping CIDRs (e.g.
+        // `192.168.1.0/24` and `192.168.1.5`) never trigger nftables `conflicting intervals`.
+        for entry in excl_v4 {
+            let _ = writeln!(ruleset, "    ip daddr {entry} meta mark set {FWMARK}");
         }
-        if !excl_v6.is_empty() && !block_ipv6 {
-            let _ = writeln!(
-                ruleset,
-                "    ip6 daddr {{ {} }} meta mark set {FWMARK}",
-                excl_v6.join(", ")
-            );
+        if !block_ipv6 {
+            for entry in excl_v6 {
+                let _ = writeln!(ruleset, "    ip6 daddr {entry} meta mark set {FWMARK}");
+            }
         }
         ruleset.push_str("  }\n");
 
-        if tunnel_v4.parse::<Ipv4Addr>().is_ok() {
+        let valid_v4 = tunnel_v4.parse::<Ipv4Addr>().is_ok();
+        let valid_v6 = !block_ipv6
+            && tunnel_v6.is_some_and(|v6| v6.parse::<Ipv6Addr>().is_ok());
+        if valid_v4 || valid_v6 {
             ruleset.push_str("  chain split_nat {\n");
             ruleset.push_str("    type nat hook postrouting priority srcnat; policy accept;\n");
-            let _ = writeln!(
-                ruleset,
-                "    ip saddr {tunnel_v4} oifname != \"{ifname}\" oifname != \"lo\" masquerade"
-            );
+            if valid_v4 {
+                let _ = writeln!(
+                    ruleset,
+                    "    ip saddr {tunnel_v4} oifname != \"{ifname}\" oifname != \"lo\" masquerade"
+                );
+            }
+            if valid_v6 {
+                if let Some(v6) = tunnel_v6 {
+                    let _ = writeln!(
+                        ruleset,
+                        "    ip6 saddr {v6} oifname != \"{ifname}\" oifname != \"lo\" masquerade"
+                    );
+                }
+            }
             ruleset.push_str("  }\n");
         }
     }
@@ -803,10 +933,12 @@ pub fn build_nft_ruleset(
         ruleset.push_str("  chain output {\n");
         ruleset.push_str("    type filter hook output priority 0; policy drop;\n");
         ruleset.push_str("    oifname \"lo\" accept\n");
+        // Allow fwmark-tagged packets (WireGuard encrypted transport + explicit split-tunnel
+        // bypass) BEFORE `block_ipv6` so IPv6 WireGuard endpoints still work when IPv6 is blocked.
+        let _ = writeln!(ruleset, "    meta mark {FWMARK} accept");
         if block_ipv6 {
             ruleset.push_str("    meta nfproto ipv6 oifname != \"lo\" drop\n");
         }
-        let _ = writeln!(ruleset, "    meta mark {FWMARK} accept");
         let _ = writeln!(ruleset, "    oifname \"{ifname}\" accept");
         ruleset.push_str("    udp sport 68 udp dport 67 accept\n");
         if !block_ipv6 {
@@ -826,6 +958,7 @@ pub fn build_nft_ruleset(
         ruleset.push_str("  chain output {\n");
         ruleset.push_str("    type filter hook output priority 0; policy accept;\n");
         ruleset.push_str("    oifname \"lo\" accept\n");
+        let _ = writeln!(ruleset, "    meta mark {FWMARK} accept");
         if allow_lan {
             ruleset.push_str("    ip6 daddr { fe80::/10, fc00::/7 } accept\n");
         }
@@ -840,6 +973,10 @@ pub fn build_nft_ruleset(
 fn configure_dns(ifname: &str, dns_servers: &[IpAddr]) -> Result<()> {
     let resolved_active = is_systemd_resolved_active();
     let stub_active = uses_systemd_resolved_stub();
+    let state_dir = dns_state_dir();
+    let backup_path = state_dir.join(RESOLV_BACKUP_NAME);
+    let symlink_backup_path = state_dir.join(RESOLV_SYMLINK_BACKUP_NAME);
+    let desired_path = state_dir.join(RESOLV_DESIRED_NAME);
 
     if resolved_active {
         let mut args: Vec<String> = vec!["dns".into(), ifname.into()];
@@ -852,7 +989,8 @@ fn configure_dns(ifname: &str, dns_servers: &[IpAddr]) -> Result<()> {
             run_cmd_ignore_err("resolvectl", &["default-route", ifname, "true"]);
             run_cmd("resolvectl", &["domain", ifname, "~."])?;
             run_cmd_ignore_err("resolvectl", &["flush-caches"]);
-            let _ = fs::remove_file(RESOLV_DESIRED_PATH);
+            let _ = fs::remove_file(&desired_path);
+            let _ = fs::remove_file(LEGACY_RESOLV_DESIRED_PATH);
             return Ok(());
         } else {
             // Best-effort update resolved too, while managing `/etc/resolv.conf` directly below
@@ -864,14 +1002,14 @@ fn configure_dns(ifname: &str, dns_servers: &[IpAddr]) -> Result<()> {
     }
 
     // Back up `/etc/resolv.conf` (preserving symlink target if it was a symlink)
-    if !Path::new(RESOLV_BACKUP_PATH).exists() && !Path::new(RESOLV_SYMLINK_BACKUP_PATH).exists() {
+    if !backup_path.exists() && !symlink_backup_path.exists() {
         if let Ok(link_target) = fs::read_link("/etc/resolv.conf") {
             let _ = fs::write(
-                RESOLV_SYMLINK_BACKUP_PATH,
+                &symlink_backup_path,
                 link_target.to_string_lossy().as_bytes(),
             );
         } else if let Ok(existing) = fs::read("/etc/resolv.conf") {
-            let _ = fs::write(RESOLV_BACKUP_PATH, existing);
+            let _ = fs::write(&backup_path, existing);
         }
     }
 
@@ -879,8 +1017,8 @@ fn configure_dns(ifname: &str, dns_servers: &[IpAddr]) -> Result<()> {
     for ip in dns_servers {
         let _ = writeln!(content, "nameserver {ip}");
     }
-    write_resolv_conf_atomic(&content)?;
-    let _ = fs::write(RESOLV_DESIRED_PATH, &content);
+    write_resolv_conf_atomic(content.as_bytes())?;
+    let _ = fs::write(&desired_path, &content);
     Ok(())
 }
 
@@ -888,11 +1026,14 @@ fn configure_dns(ifname: &str, dns_servers: &[IpAddr]) -> Result<()> {
 /// Guards `/etc/resolv.conf` against NetworkManager / DHCP overwrites on non-stub systems
 /// so DNS never silently breaks or leaks mid-session.
 pub fn maintain_tunnel(_cfg: &TunnelConfig, _ifname: &str) {
-    if let Ok(desired) = fs::read_to_string(RESOLV_DESIRED_PATH) {
+    let (_p_bak, _p_link, p_desired) = persistent_dns_paths();
+    let desired = fs::read_to_string(&p_desired)
+        .or_else(|_| fs::read_to_string(LEGACY_RESOLV_DESIRED_PATH));
+    if let Ok(desired) = desired {
         if !desired.is_empty() {
             let current = fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
             if current != desired {
-                let _ = write_resolv_conf_atomic(&desired);
+                let _ = write_resolv_conf_atomic(desired.as_bytes());
             }
         }
     }
@@ -901,9 +1042,13 @@ pub fn maintain_tunnel(_cfg: &TunnelConfig, _ifname: &str) {
 /// Recovers stale DNS, interface, or kill-switch state left behind by an unclean shutdown
 /// (e.g. power loss or `SIGKILL` of the daemon).
 pub fn cleanup_stale_state() {
-    let has_stale_dns = Path::new(RESOLV_DESIRED_PATH).exists()
-        || Path::new(RESOLV_BACKUP_PATH).exists()
-        || Path::new(RESOLV_SYMLINK_BACKUP_PATH).exists();
+    let (p_bak, p_link, p_desired) = persistent_dns_paths();
+    let has_stale_dns = p_desired.exists()
+        || p_bak.exists()
+        || p_link.exists()
+        || Path::new(LEGACY_RESOLV_DESIRED_PATH).exists()
+        || Path::new(LEGACY_RESOLV_BACKUP_PATH).exists()
+        || Path::new(LEGACY_RESOLV_SYMLINK_BACKUP_PATH).exists();
     let has_stale_iface = Path::new(&format!("/sys/class/net/{DEFAULT_IFACE}")).exists();
     let has_stale_nft = Command::new("nft")
         .args(["list", "table", "inet", NFT_TABLE])
@@ -952,14 +1097,15 @@ mod tests {
         let ruleset = build_nft_ruleset(
             "relay0",
             "10.101.9.157",
+            Some("fc00:bbbb:bbbb:bb01::1"),
             Some(ep),
-            &["10.64.0.1".into()],
+            &["10.64.0.1".into(), "10.64.0.1".into()],
             true,
             true,
             true,
             true,
             SplitCgroupMode::NetCls,
-            &["1.1.1.1".into(), "192.168.50.0/24".into()],
+            &["1.1.1.1".into(), "192.168.50.0/24".into(), "192.168.50.5".into()],
             &[],
             true,
         );
@@ -968,10 +1114,39 @@ mod tests {
         assert!(ruleset.contains("ct mark 51820 meta mark set 51820"));
         assert!(ruleset.contains("oifname \"relay0\" tcp flags syn / syn,rst tcp option maxseg size set rt mtu"));
         assert!(ruleset.contains("type route hook output priority mangle"));
+        // Deduplicated VPN DNS
         assert!(ruleset.contains("ip daddr { 10.64.0.1 } accept"));
         assert!(ruleset.contains("meta cgroup 0x00133701 meta mark set 51820"));
-        assert!(ruleset.contains("ip daddr { 1.1.1.1, 192.168.50.0/24 } meta mark set 51820"));
+        // Individual rules avoid nftables `conflicting intervals` on overlapping CIDRs
+        assert!(ruleset.contains("ip daddr 1.1.1.1 meta mark set 51820"));
+        assert!(ruleset.contains("ip daddr 192.168.50.0/24 meta mark set 51820"));
+        assert!(ruleset.contains("ip daddr 192.168.50.5 meta mark set 51820"));
         assert!(ruleset.contains("ip saddr 10.101.9.157 oifname != \"relay0\" oifname != \"lo\" masquerade"));
+        // `meta mark 51820 accept` must precede `meta nfproto ipv6 ... drop`
+        let mark_pos = ruleset.find("meta mark 51820 accept").unwrap();
+        let drop_v6_pos = ruleset.find("meta nfproto ipv6 oifname != \"lo\" drop").unwrap();
+        assert!(mark_pos < drop_v6_pos);
+    }
+
+    #[test]
+    fn emits_ipv6_split_nat_when_ipv6_enabled() {
+        let ruleset = build_nft_ruleset(
+            "relay0",
+            "10.101.9.157",
+            Some("fc00:bbbb:bbbb:bb01::1"),
+            None,
+            &[],
+            false,
+            false,
+            false,
+            true,
+            SplitCgroupMode::NetCls,
+            &[],
+            &["2606:4700:4700::1111".into()],
+            false,
+        );
+        assert!(ruleset.contains("ip6 daddr 2606:4700:4700::1111 meta mark set 51820"));
+        assert!(ruleset.contains("ip6 saddr fc00:bbbb:bbbb:bb01::1 oifname != \"relay0\" oifname != \"lo\" masquerade"));
     }
 
     #[test]
@@ -1007,5 +1182,4 @@ mod tests {
             "nameserver 127.0.0.53\n"
         ));
     }
-
 }

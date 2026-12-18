@@ -509,6 +509,8 @@ impl ServerCatalog {
             .collect();
         if let Some(pos) = list.iter().position(|r| r.id == relay.id) {
             list.swap(0, pos);
+        } else {
+            list.insert(0, relay.clone());
         }
         list
     }
@@ -539,7 +541,7 @@ impl ServerCatalog {
         allow_pia: bool,
         allow_proton: bool,
     ) -> Vec<CountryGroup> {
-        let q = query.trim().to_ascii_lowercase();
+        let q = query.trim().to_lowercase();
         let terms: Vec<&str> = q.split_whitespace().collect();
 
         let mut countries: BTreeMap<(String, String), BTreeMap<String, Vec<Relay>>> =
@@ -656,7 +658,7 @@ impl ServerCatalog {
 
 fn matches_query(relay: &Relay, terms: &[&str]) -> bool {
     let haystack = format!(
-        "{} {} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {} {}",
         relay.country_name,
         relay.country_code,
         relay.city,
@@ -669,15 +671,10 @@ fn matches_query(relay: &Relay, terms: &[&str]) -> bool {
         } else {
             ""
         },
-        if relay.owned {
-            "owned ram"
-        } else if relay.daita {
-            "daita"
-        } else {
-            ""
-        }
+        if relay.owned { "owned ram" } else { "" },
+        if relay.daita { "daita" } else { "" }
     )
-    .to_ascii_lowercase();
+    .to_lowercase();
 
     terms.iter().all(|t| haystack.contains(t))
 }

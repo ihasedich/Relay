@@ -7,8 +7,10 @@
 use crate::helper::TunnelRuntimeState;
 use crate::protocol::{HelperCommand, HelperResponse};
 use anyhow::{anyhow, Context, Result};
+#[cfg(unix)]
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -150,7 +152,11 @@ fn configure_socket_permissions(path: &str) {
             }
         }
     }
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666));
+    // Fail closed (root-only 0600) rather than exposing a privileged control socket world-writable.
+    eprintln!(
+        "Warning: failed to resolve/assign daemon socket group for {path}; restricting to mode 0600 (set RELAY_SOCKET_GID to grant group access)"
+    );
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
 }
 
 async fn handle_client_lines<R, W>(
@@ -206,6 +212,25 @@ async fn handle_client_lines<R, W>(
     }
 }
 
+fn spawn_periodic_maintenance(
+    state: &Arc<Mutex<TunnelRuntimeState>>,
+    maintaining: &Arc<AtomicBool>,
+) {
+    if maintaining.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let st = state.clone();
+    let flag = maintaining.clone();
+    tokio::task::spawn_blocking(move || {
+        match st.try_lock() {
+            Ok(mut guard) => guard.periodic_maintain(),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().periodic_maintain(),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        flag.store(false, Ordering::Release);
+    });
+}
+
 /// Runs the persistent privileged background daemon (`relay --daemon`).
 #[cfg(unix)]
 pub fn run_daemon() -> Result<()> {
@@ -238,11 +263,13 @@ pub fn run_daemon() -> Result<()> {
         configure_socket_permissions(DAEMON_SOCKET_PATH);
 
         let state = Arc::new(Mutex::new(TunnelRuntimeState::new()));
+        let maintaining = Arc::new(AtomicBool::new(false));
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let mut sigint =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
         let mut split_tick = tokio::time::interval(Duration::from_millis(1500));
+        split_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
@@ -259,21 +286,15 @@ pub fn run_daemon() -> Result<()> {
                     }
                 }
                 _ = split_tick.tick() => {
-                    let st = state.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Ok(mut guard) = st.lock() {
-                            guard.periodic_maintain();
-                        }
-                    }).await;
+                    spawn_periodic_maintenance(&state, &maintaining);
                 }
                 _ = sigterm.recv() => break,
                 _ = sigint.recv() => break,
             }
         }
 
-        if let Ok(mut guard) = state.lock() {
-            guard.teardown_if_active();
-        }
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.teardown_if_active();
         let _ = std::fs::remove_file(DAEMON_SOCKET_PATH);
         Ok(())
     })
@@ -297,7 +318,9 @@ pub fn run_daemon() -> Result<()> {
             .await
             .with_context(|| format!("Failed to bind {WINDOWS_DAEMON_ADDR}"))?;
         let state = Arc::new(Mutex::new(TunnelRuntimeState::new()));
+        let maintaining = Arc::new(AtomicBool::new(false));
         let mut maintain_tick = tokio::time::interval(Duration::from_millis(1500));
+        maintain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
@@ -311,20 +334,14 @@ pub fn run_daemon() -> Result<()> {
                     }
                 }
                 _ = maintain_tick.tick() => {
-                    let st = state.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if let Ok(mut guard) = st.lock() {
-                            guard.periodic_maintain();
-                        }
-                    }).await;
+                    spawn_periodic_maintenance(&state, &maintaining);
                 }
                 _ = tokio::signal::ctrl_c() => break,
             }
         }
 
-        if let Ok(mut guard) = state.lock() {
-            guard.teardown_if_active();
-        }
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.teardown_if_active();
         Ok(())
     })
 }
@@ -435,7 +452,7 @@ pub fn uninstall_background_service() -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -679,27 +696,77 @@ pub fn install_background_service() -> Result<()> {
     let exe_str = exe
         .to_str()
         .ok_or_else(|| anyhow!("Executable path is not valid UTF-8"))?;
+    let exe_xml = xml_escape(exe_str);
 
-    let _ = std::fs::create_dir_all(windows_data_dir());
-    let tr = format!("\"{exe_str}\" --daemon");
+    let data_dir = windows_data_dir();
+    std::fs::create_dir_all(&data_dir)
+        .with_context(|| format!("Failed to create {}", data_dir.display()))?;
+
+    // Register via XML so the daemon runs indefinitely (`PT0S`), never stops on laptop battery,
+    // and automatically restarts on failure.
+    let task_xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Relay Privileged WireGuard Tunnel Daemon</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <LogonType>ServiceAccount</LogonType>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{exe_xml}</Command>
+      <Arguments>--daemon</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+"#
+    );
+
+    // Windows schtasks /XML expects UTF-16LE with BOM when encoding="UTF-16".
+    let xml_path = data_dir.join("relay-daemon-task.xml");
+    let mut utf16_bytes = Vec::with_capacity(2 + task_xml.len() * 2);
+    utf16_bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in task_xml.encode_utf16() {
+        utf16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    std::fs::write(&xml_path, &utf16_bytes)
+        .with_context(|| format!("Failed to write {}", xml_path.display()))?;
+
+    let xml_str = xml_path
+        .to_str()
+        .ok_or_else(|| anyhow!("Task XML path is not valid UTF-8"))?;
 
     let out = Command::new("schtasks")
-        .args([
-            "/Create",
-            "/TN",
-            WINDOWS_TASK_NAME,
-            "/TR",
-            &tr,
-            "/SC",
-            "ONSTART",
-            "/RU",
-            "SYSTEM",
-            "/RL",
-            "HIGHEST",
-            "/F",
-        ])
+        .args(["/Create", "/TN", WINDOWS_TASK_NAME, "/XML", xml_str, "/F"])
         .output()
         .context("Failed to register RelayDaemon scheduled task")?;
+    let _ = std::fs::remove_file(&xml_path);
     if !out.status.success() {
         return Err(anyhow!(
             "Failed to install RelayDaemon: {}",
@@ -714,7 +781,7 @@ pub fn install_background_service() -> Result<()> {
     Ok(())
 }
 
-/// Stops and removes the Windows background daemon.
+/// Stops and removes the Windows background daemon and tears down any active tunnel.
 #[cfg(target_os = "windows")]
 pub fn uninstall_background_service() -> Result<()> {
     use std::process::Command;
@@ -725,6 +792,7 @@ pub fn uninstall_background_service() -> Result<()> {
     let _ = Command::new("schtasks")
         .args(["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"])
         .status();
+    crate::routing::teardown_tunnel(crate::routing::DEFAULT_IFACE);
     let _ = std::fs::remove_file(windows_marker_path());
     Ok(())
 }

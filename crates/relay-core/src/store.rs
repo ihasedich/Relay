@@ -4,6 +4,7 @@ use directories::ProjectDirs;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Manages persistent app state and credentials at `$XDG_CONFIG_HOME/relay/state.json`
 /// (macOS: `~/Library/Application Support/dev.relayvpn.relay/state.json`,
@@ -66,16 +67,9 @@ impl StateStore {
     /// Preserves an unreadable/corrupt state file beside `state.json` so a subsequent
     /// save with default state cannot silently wipe saved accounts.
     pub fn backup_corrupt(&self) -> Option<PathBuf> {
-        if !self.path.exists() {
-            return None;
-        }
+        let raw = fs::read(&self.path).ok()?;
         let backup = self.path.with_extension("json.corrupt");
-        fs::copy(&self.path, &backup).ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&backup, fs::Permissions::from_mode(0o600));
-        }
+        write_private_atomic(&backup, &raw).ok()?;
         Some(backup)
     }
 
@@ -92,9 +86,22 @@ impl StateStore {
 /// (avoiding any window where credentials exist with default umask), syncs it, and atomically
 /// renames it into `target`.
 fn write_private_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp_path = target.with_extension("json.tmp");
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(
+        ".{}.{pid}.{seq}.tmp",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("state.json")
+    );
+    let tmp_path = target
+        .parent()
+        .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
+
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -104,7 +111,7 @@ fn write_private_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
     let write_res = (|| -> Result<()> {
         let mut file = opts
             .open(&tmp_path)
-            .with_context(|| format!("Failed to open {}", tmp_path.display()))?;
+            .with_context(|| format!("Failed to create {}", tmp_path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

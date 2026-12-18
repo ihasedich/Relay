@@ -366,7 +366,11 @@ fn join_exec_tokens(tokens: &[String]) -> String {
     tokens
         .iter()
         .map(|tok| {
-            if tok.is_empty() || tok.chars().any(|c| c.is_whitespace() || c == '"') {
+            if tok.is_empty()
+                || tok
+                    .chars()
+                    .any(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '\\'))
+            {
                 format!("\"{}\"", tok.replace('\\', "\\\\").replace('"', "\\\""))
             } else {
                 tok.clone()
@@ -948,6 +952,23 @@ fn scan_windows_apps() -> Vec<InstalledApp> {
     by_bin.into_values().collect()
 }
 
+fn finish_spawned_child(mut child: std::process::Child) -> u32 {
+    let pid = child.id();
+    #[cfg(unix)]
+    {
+        // Reap the detached child in a lightweight thread so exited apps never accumulate
+        // as `<defunct>` zombie processes for the lifetime of the GUI.
+        let _ = std::thread::Builder::new()
+            .name("relay-reap".into())
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    let _ = &mut child;
+    pid
+}
+
 /// Spawns a desktop application detached in the current user session and returns its PID
 /// so the privileged daemon can immediately place it into the split-tunnel bypass group.
 pub fn spawn_user_app(exec: &str) -> anyhow::Result<u32> {
@@ -959,7 +980,7 @@ pub fn spawn_user_app(exec: &str) -> anyhow::Result<u32> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        return Ok(child.id());
+        return Ok(finish_spawned_child(child));
     }
 
     #[cfg(target_os = "windows")]
@@ -969,7 +990,7 @@ pub fn spawn_user_app(exec: &str) -> anyhow::Result<u32> {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        return Ok(child.id());
+        return Ok(finish_spawned_child(child));
     }
 
     let tokens = split_exec_tokens(exec);
@@ -984,7 +1005,7 @@ pub fn spawn_user_app(exec: &str) -> anyhow::Result<u32> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
-    Ok(child.id())
+    Ok(finish_spawned_child(child))
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -1121,5 +1142,17 @@ mod tests {
         assert!(apps.is_empty());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn join_exec_tokens_round_trips_quotes_apostrophes_and_backslashes() {
+        let original = vec![
+            "/opt/Bob's App/run".to_string(),
+            "--flag=a\\b".to_string(),
+            "quoted\"arg".to_string(),
+            "plain".to_string(),
+        ];
+        let joined = join_exec_tokens(&original);
+        assert_eq!(split_exec_tokens(&joined), original);
     }
 }

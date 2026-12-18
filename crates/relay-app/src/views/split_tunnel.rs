@@ -924,10 +924,10 @@ fn is_valid_ip_or_cidr(raw: &str) -> bool {
     if let Some((ip, prefix)) = raw.split_once('/') {
         if let Ok(p) = prefix.parse::<u8>() {
             if ip.parse::<std::net::Ipv4Addr>().is_ok() {
-                return p <= 32;
+                return (1..=32).contains(&p);
             }
             if ip.parse::<std::net::Ipv6Addr>().is_ok() {
-                return p <= 128;
+                return (1..=128).contains(&p);
             }
         }
         false

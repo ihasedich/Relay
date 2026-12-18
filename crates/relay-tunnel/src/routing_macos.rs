@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -19,15 +19,24 @@ use std::time::Duration;
 
 pub const DEFAULT_IFACE: &str = "utun";
 const STATE_DIR: &str = "/var/run/relay";
+const PERSISTENT_STATE_DIR: &str = "/Library/Application Support/Relay";
 const IFACE_FILE: &str = "/var/run/relay/active_iface";
 const GW_FILE: &str = "/var/run/relay/orig_gateway";
 const ENDPOINT_FILE: &str = "/var/run/relay/active_endpoint";
-const DNS_BACKUP_FILE: &str = "/var/run/relay/orig_dns.json";
+const PERSISTENT_DNS_BACKUP_FILE: &str = "/Library/Application Support/Relay/orig_dns.json";
+const LEGACY_DNS_BACKUP_FILE: &str = "/var/run/relay/orig_dns.json";
 const DNS_ROUTES_FILE: &str = "/var/run/relay/dns_routes.json";
 const SPLIT_ROUTES_FILE: &str = "/var/run/relay/split_routes.json";
 const PF_RULES_FILE: &str = "/var/run/relay/pf.conf";
 const PF_TOKEN_FILE: &str = "/var/run/relay/pf_token";
 const PF_ANCHOR: &str = "dev.relayvpn";
+
+fn dns_backup_path() -> PathBuf {
+    if fs::create_dir_all(PERSISTENT_STATE_DIR).is_ok() {
+        return PathBuf::from(PERSISTENT_DNS_BACKUP_FILE);
+    }
+    PathBuf::from(LEGACY_DNS_BACKUP_FILE)
+}
 
 fn run_cmd(program: &str, args: &[&str]) -> Result<String> {
     let out = Command::new(program)
@@ -188,21 +197,23 @@ pub fn teardown_tunnel(_ifname: &str) {
         let _ = fs::remove_file(PF_TOKEN_FILE);
     }
 
-    // 2. Restore DNS on network services
-    if let Ok(raw) = fs::read_to_string(DNS_BACKUP_FILE) {
-        if let Ok(saved) = serde_json::from_str::<Vec<(String, Vec<String>)>>(&raw) {
-            for (svc, servers) in saved {
-                if servers.is_empty() {
-                    run_cmd_ignore_err("networksetup", &["-setdnsservers", &svc, "Empty"]);
-                } else {
-                    let mut args = vec!["-setdnsservers".to_string(), svc];
-                    args.extend(servers);
-                    let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-                    run_cmd_ignore_err("networksetup", &refs);
+    // 2. Restore DNS on network services (check persistent backup first, then legacy /var/run)
+    for backup_file in [PERSISTENT_DNS_BACKUP_FILE, LEGACY_DNS_BACKUP_FILE] {
+        if let Ok(raw) = fs::read_to_string(backup_file) {
+            if let Ok(saved) = serde_json::from_str::<Vec<(String, Vec<String>)>>(&raw) {
+                for (svc, servers) in saved {
+                    if servers.is_empty() {
+                        run_cmd_ignore_err("networksetup", &["-setdnsservers", &svc, "Empty"]);
+                    } else {
+                        let mut args = vec!["-setdnsservers".to_string(), svc];
+                        args.extend(servers);
+                        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+                        run_cmd_ignore_err("networksetup", &refs);
+                    }
                 }
             }
+            let _ = fs::remove_file(backup_file);
         }
-        let _ = fs::remove_file(DNS_BACKUP_FILE);
     }
 
     // 3. Remove split routes, DNS host routes, default half-routes, endpoint host route, & utun
@@ -242,8 +253,18 @@ pub fn teardown_tunnel(_ifname: &str) {
     let _ = fs::remove_file(GW_FILE);
 }
 
-pub fn bring_up_tunnel(cfg: &TunnelConfig, _pinned_pids: &HashSet<u32>) -> Result<TunnelStats> {
+pub fn bring_up_tunnel(cfg: &TunnelConfig, pinned_pids: &HashSet<u32>) -> Result<TunnelStats> {
     teardown_tunnel(DEFAULT_IFACE);
+    match bring_up_inner(cfg, pinned_pids) {
+        Ok(stats) => Ok(stats),
+        Err(err) => {
+            teardown_tunnel(DEFAULT_IFACE);
+            Err(err)
+        }
+    }
+}
+
+fn bring_up_inner(cfg: &TunnelConfig, pinned_pids: &HashSet<u32>) -> Result<TunnelStats> {
     fs::create_dir_all(STATE_DIR)?;
 
     let wg_go = find_wireguard_go().ok_or_else(|| {
@@ -286,12 +307,11 @@ pub fn bring_up_tunnel(cfg: &TunnelConfig, _pinned_pids: &HashSet<u32>) -> Resul
     // 2. Configure WireGuard via UAPI socket (pure Rust, zero `wg` CLI required!)
     let priv_key = decode_wg_key(&cfg.private_key)?;
     let peer_key = decode_wg_key(&cfg.peer_public_key)?;
+    let endpoint = SocketAddr::new(cfg.endpoint_ip, cfg.endpoint_port);
     let mut uapi = format!(
-        "set=1\nprivate_key={}\nreplace_peers=true\npublic_key={}\nendpoint={}:{}\nallowed_ip=0.0.0.0/0\n",
+        "set=1\nprivate_key={}\nreplace_peers=true\npublic_key={}\nendpoint={endpoint}\nallowed_ip=0.0.0.0/0\n",
         hex_key(&priv_key),
         hex_key(&peer_key),
-        cfg.endpoint_ip,
-        cfg.endpoint_port
     );
     if cfg.address_v6.is_some() {
         uapi.push_str("allowed_ip=::/0\n");
@@ -303,7 +323,6 @@ pub fn bring_up_tunnel(cfg: &TunnelConfig, _pinned_pids: &HashSet<u32>) -> Resul
 
     let resp = uapi_request(&utun, &uapi)?;
     if !resp.contains("errno=0") {
-        teardown_tunnel(&utun);
         return Err(anyhow!("WireGuard UAPI configuration error: {}", resp.trim()));
     }
 
@@ -361,7 +380,7 @@ pub fn bring_up_tunnel(cfg: &TunnelConfig, _pinned_pids: &HashSet<u32>) -> Resul
     }
 
     // 6. Apply pf kill switch + IP split-tunnel bypass routes
-    apply_firewall_and_split(cfg, &utun, _pinned_pids)?;
+    apply_firewall_and_split(cfg, &utun, pinned_pids)?;
 
     query_stats(&utun)
 }
@@ -386,7 +405,7 @@ fn configure_dns_macos(dns_servers: &[IpAddr]) {
     }
 
     if let Ok(json) = serde_json::to_string(&backup) {
-        let _ = fs::write(DNS_BACKUP_FILE, json);
+        let _ = fs::write(dns_backup_path(), json);
     }
 }
 
@@ -415,12 +434,14 @@ pub fn apply_firewall_and_split(
             let gw = gw.trim();
             let mut added = Vec::new();
             for s in &excl_v4 {
-                if s.contains('/') {
-                    run_cmd_ignore_err("route", &["-n", "add", "-net", s, gw]);
+                let ok = if s.contains('/') {
+                    run_cmd("route", &["-n", "add", "-net", s, gw]).is_ok()
                 } else {
-                    run_cmd_ignore_err("route", &["-n", "add", "-host", s, gw]);
+                    run_cmd("route", &["-n", "add", "-host", s, gw]).is_ok()
+                };
+                if ok {
+                    added.push(s.clone());
                 }
-                added.push(s.clone());
             }
             if let Ok(json) = serde_json::to_string(&added) {
                 let _ = fs::write(SPLIT_ROUTES_FILE, json);
@@ -470,6 +491,13 @@ pub fn apply_firewall_and_split(
         pf.push_str("block drop out all\n");
     } else if cfg.block_ipv6 {
         pf.push_str("pass quick on lo0 all\n");
+        if cfg.endpoint_ip.is_ipv6() {
+            let _ = writeln!(
+                pf,
+                "pass out quick inet6 proto udp to {} port {}",
+                cfg.endpoint_ip, cfg.endpoint_port
+            );
+        }
         if cfg.allow_lan {
             pf.push_str("pass quick inet6 to { fe80::/10, fc00::/7 }\n");
         }
@@ -494,7 +522,13 @@ pub fn apply_firewall_and_split(
     if let Some(mut stdin) = child.stdin.take() {
         stdin.write_all(combined.as_bytes())?;
     }
-    let _ = child.wait_with_output();
+    let out = child.wait_with_output().context("Failed waiting for pfctl")?;
+    if !out.status.success() {
+        return Err(anyhow!(
+            "pfctl failed to load firewall rules: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
 
     // Enable pf with a reference-counted token if we don't already hold one.
     if !Path::new(PF_TOKEN_FILE).exists() {
@@ -557,7 +591,8 @@ pub fn maintain_tunnel(cfg: &TunnelConfig, _ifname: &str) {
 /// Recovers any leftover utun, pf rules, or DNS overrides left behind by an unclean daemon exit.
 pub fn cleanup_stale_state() {
     if Path::new(IFACE_FILE).exists()
-        || Path::new(DNS_BACKUP_FILE).exists()
+        || Path::new(PERSISTENT_DNS_BACKUP_FILE).exists()
+        || Path::new(LEGACY_DNS_BACKUP_FILE).exists()
         || Path::new(PF_RULES_FILE).exists()
         || Path::new(PF_TOKEN_FILE).exists()
     {

@@ -13,6 +13,8 @@ fn exit_ip_http_client() -> Result<&'static reqwest::Client> {
     // always dial fresh sockets over the active tunnel rather than reusing stale pre-VPN sockets.
     let built = reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
         .pool_max_idle_per_host(0)
         .user_agent(APP_USER_AGENT)
         .build()?;
@@ -36,11 +38,22 @@ pub async fn fetch_public_exit_ip() -> Result<String> {
     let mut last_err = None;
     for url in endpoints {
         match client.get(url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(body) = resp.text().await {
-                    let trimmed = body.trim();
-                    if trimmed.parse::<IpAddr>().is_ok() {
-                        return Ok(trimmed.to_string());
+            Ok(mut resp) if resp.status().is_success() => {
+                let mut buf = Vec::with_capacity(64);
+                let mut ok = true;
+                while let Ok(Some(chunk)) = resp.chunk().await {
+                    if buf.len() + chunk.len() > 128 {
+                        ok = false;
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                if ok {
+                    if let Ok(body) = std::str::from_utf8(&buf) {
+                        let trimmed = body.trim();
+                        if trimmed.parse::<IpAddr>().is_ok() {
+                            return Ok(trimmed.to_string());
+                        }
                     }
                 }
             }

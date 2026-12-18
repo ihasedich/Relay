@@ -93,8 +93,9 @@ pub fn select_backup_targets(
         }
     }
 
-    let mut picked_cities: HashSet<(Provider, String, String)> = HashSet::new();
-    let mut backups = Vec::new();
+    type CityKey = (Provider, String, String);
+    type CityCandidate = (bool, u32, String, Ipv4Addr);
+    let mut best_by_city: HashMap<CityKey, CityCandidate> = HashMap::new();
     for relay in relays {
         let allowed = match relay.provider {
             Provider::Mullvad => allow_mv,
@@ -115,11 +116,25 @@ pub fn select_backup_targets(
         if answered_cities.contains(&key) {
             continue;
         }
-        if picked_cities.insert(key) {
-            backups.push((relay.id.clone(), relay.ipv4_addr));
-        }
+        let candidate = (
+            relay.is_standard_routing(),
+            relay.weight,
+            relay.id.clone(),
+            relay.ipv4_addr,
+        );
+        best_by_city
+            .entry(key)
+            .and_modify(|cur| {
+                if (candidate.0, candidate.1) > (cur.0, cur.1) {
+                    *cur = candidate.clone();
+                }
+            })
+            .or_insert(candidate);
     }
-    backups
+    best_by_city
+        .into_values()
+        .map(|(_, _, id, ip)| (id, ip))
+        .collect()
 }
 
 /// Probes a batch of `(relay_id, ipv4)` targets with adaptive pacing, streaming incremental
@@ -342,7 +357,31 @@ fn unix_dgram_icmp_batch(
                     &mut src_len,
                 )
             };
-            if n <= 0 {
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    break;
+                }
+                // Clearing transient ICMP errors (EHOSTUNREACH/ENETUNREACH/EINTR/etc.) from
+                // sk_err must not abort draining valid Echo Replies still queued in the socket.
+                if err.kind() == std::io::ErrorKind::Interrupted
+                    || matches!(
+                        err.raw_os_error(),
+                        Some(
+                            libc::EHOSTUNREACH
+                                | libc::ENETUNREACH
+                                | libc::ECONNREFUSED
+                                | libc::EMSGSIZE
+                                | libc::EACCES
+                                | libc::EPERM
+                        )
+                    )
+                {
+                    continue;
+                }
+                break;
+            }
+            if n == 0 {
                 break;
             }
             let n = n as usize;
@@ -436,7 +475,29 @@ fn unix_dgram_icmp_batch(
             };
             if rc >= 0 {
                 inflight.insert(seq, (ip, sent_at, att));
+            } else if att == 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(libc::ENOBUFS)
+                {
+                    queue.push_back((ip, 1));
+                    gap_ms = (gap_ms * 1.5 + 4.0).min(46.0);
+                }
             }
+
+            let clear_sock_err = || {
+                let mut so_err: libc::c_int = 0;
+                let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+                unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_ERROR,
+                        std::ptr::from_mut(&mut so_err).cast(),
+                        &mut len,
+                    );
+                }
+            };
 
             // Poll for replies during the inter-packet pacing window so RTT timestamps stay exact
             let wait_until = Instant::now() + Duration::from_secs_f64(gap_ms / 1000.0);
@@ -452,7 +513,10 @@ fn unix_dgram_icmp_batch(
                     revents: 0,
                 };
                 let ready = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
-                if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+                if ready > 0 && (pfd.revents & (libc::POLLIN | libc::POLLERR)) != 0 {
+                    if (pfd.revents & libc::POLLERR) != 0 {
+                        clear_sock_err();
+                    }
                     drain_replies(
                         &mut inflight,
                         &mut answered,
@@ -479,7 +543,20 @@ fn unix_dgram_icmp_batch(
                 revents: 0,
             };
             let ready = unsafe { libc::poll(&mut pfd, 1, 25) };
-            if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            if ready > 0 && (pfd.revents & (libc::POLLIN | libc::POLLERR)) != 0 {
+                if (pfd.revents & libc::POLLERR) != 0 {
+                    let mut so_err: libc::c_int = 0;
+                    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+                    unsafe {
+                        libc::getsockopt(
+                            fd,
+                            libc::SOL_SOCKET,
+                            libc::SO_ERROR,
+                            std::ptr::from_mut(&mut so_err).cast(),
+                            &mut len,
+                        );
+                    }
+                }
                 drain_replies(
                     &mut inflight,
                     &mut answered,
@@ -526,13 +603,20 @@ where
     let sem = Arc::new(Semaphore::new(12));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Ipv4Addr, u32)>();
 
+    let mut join_set = tokio::task::JoinSet::new();
     for ip in unique_ips {
         let sem = Arc::clone(&sem);
         let tx = tx.clone();
-        tokio::spawn(async move {
+        join_set.spawn(async move {
+            if tx.is_closed() {
+                return;
+            }
             let Ok(_permit) = sem.acquire_owned().await else {
                 return;
             };
+            if tx.is_closed() {
+                return;
+            }
             if let Some(ms) = subprocess_ping_once(ip, timeout).await {
                 let _ = tx.send((ip, ms));
             }
@@ -568,6 +652,7 @@ async fn subprocess_ping_once(ip: Ipv4Addr, timeout: Duration) -> Option<u32> {
     let timeout_ms = timeout.as_millis().clamp(200, 5000).to_string();
 
     let mut cmd = tokio::process::Command::new("ping");
+    cmd.kill_on_drop(true);
     #[cfg(target_os = "windows")]
     {
         cmd.args(["-n", "1", "-w", &timeout_ms, &ip_str]);
